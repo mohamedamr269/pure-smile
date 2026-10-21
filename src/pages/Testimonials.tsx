@@ -13,7 +13,7 @@ export default function Testimonials() {
     <div className="pt-16 lg:pt-20">
       <PageHero
         title={bilingual(language, 'آراء المرضى', 'Patient Testimonials')}
-        subtitle={bilingual(language, 'تعرف على تجارب زوار عيادات كونيكت والخدمات التي حصلوا عليها.', 'Read about visitors’ experiences at Connect Dental Clinics and the care they received.')}
+        subtitle={bilingual(language, 'تعرف على تجارب زوار عيادات النيل والخدمات التي حصلوا عليها.', 'Read about visitors’ experiences at Nile Dental Clinics and the care they received.')}
         crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'آراء المرضى', 'Testimonials') }]}
       />
 

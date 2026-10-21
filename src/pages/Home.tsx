@@ -59,7 +59,7 @@ export default function Home() {
                   <Calendar className="w-5 h-5" />
                   {bilingual(language, 'احجز موعدك', 'Book an Appointment')}
                 </Link>
-                <a href={whatsappLink(bilingual(language, 'مرحباً، أود حجز موعد في عيادات كونيكت.', 'Hello, I would like to book an appointment at Connect Dental Clinics.'))} target="_blank" rel="noopener noreferrer" className="btn-accent">
+                <a href={whatsappLink(bilingual(language, 'مرحباً، أود حجز موعد في عيادات النيل.', 'Hello, I would like to book an appointment at Nile Dental Clinics.'))} target="_blank" rel="noopener noreferrer" className="btn-accent">
                   <MessageCircle className="w-5 h-5" />
                   {bilingual(language, 'تواصل عبر واتساب', 'Contact via WhatsApp')}
                 </a>
@@ -164,12 +164,12 @@ export default function Home() {
               </div>
             </div>
             <div>
-              <span className="label-eyebrow">{bilingual(language, 'أهلاً بكم في كونيكت', 'Welcome to Connect')}</span>
+              <span className="label-eyebrow">{bilingual(language, 'أهلاً بكم في عيادات النيل', 'Welcome to Nile Dental Clinics')}</span>
               <h2 className="section-title mt-2">
                 {bilingual(language, 'رعاية باهتمام وتقنيات حديثة', 'Compassionate Care Meets Modern Technology')}
               </h2>
               <p className="section-subtitle">
-                {bilingual(language, 'نقدم في عيادات كونيكت رعاية متكاملة للأسرة وخدمات متخصصة في طب الأسنان. نجمع بين الأجهزة الحديثة والاهتمام براحة كل مريض.', 'Connect provides family dental care and specialist treatments, combining modern equipment with a thoughtful, patient-first approach.')}
+                {bilingual(language, 'نقدم في عيادات النيل رعاية متكاملة للأسرة وخدمات متخصصة في طب الأسنان. نجمع بين الأجهزة الحديثة والاهتمام براحة كل مريض.', 'Nile Dental Clinics provides family dental care and specialist treatments, combining modern equipment with a thoughtful, patient-first approach.')}
               </p>
               <div className="grid sm:grid-cols-2 gap-4 mt-8">
                 {[
@@ -249,7 +249,7 @@ export default function Home() {
             {doctors.map((doc, i) => (
               <div key={doc.id} className="card card-hover overflow-hidden animate-fade-in-up" style={{ animationDelay: `${i * 0.1}s` }}>
                 <div className="relative h-64 overflow-hidden">
-                  <img src={doc.image} alt={language === 'ar' ? doc.name : doc.nameEn} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
+                  <img src={doc.image} alt={language === 'ar' ? doc.name : doc.nameEn} className={`w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 ${doc.id === 'dr-youssef-mahmoud' ? 'object-top' : ''}`} />
                   <div className="absolute inset-0 bg-gradient-to-t from-neutral-900/60 to-transparent" />
                   <p className="absolute bottom-3 left-4 text-white font-display font-semibold text-sm">{language === 'ar' ? doc.specialty : doc.specialtyEn}</p>
                 </div>

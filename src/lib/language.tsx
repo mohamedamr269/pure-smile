@@ -15,8 +15,8 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     document.documentElement.lang = language;
     document.documentElement.dir = language === 'ar' ? 'rtl' : 'ltr';
     document.title = language === 'ar'
-      ? 'عيادات كونيكت لطب الأسنان | القاهرة الجديدة'
-      : 'Connect Dental Clinics | New Cairo';
+      ? 'عيادات النيل لطب الأسنان | القاهرة الجديدة'
+      : 'Nile Dental Clinics | New Cairo';
   }, [language]);
 
   const value = useMemo(() => ({ language, setLanguage }), [language]);

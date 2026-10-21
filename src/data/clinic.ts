@@ -1,6 +1,6 @@
 export const clinicInfo = {
-  name: 'عيادات كونيكت لطب الأسنان',
-  nameEn: 'Connect Dental Clinics',
+  name: 'عيادات النيل لطب الأسنان',
+  nameEn: 'Nile Dental Clinics',
   tagline: 'ابتسامتك تبدأ من هنا',
   taglineEn: 'Your smile starts here',
   phone: '+20 2 2516 8400',
@@ -237,7 +237,7 @@ export const testimonials: Testimonial[] = [
     treatment: 'Invisalign Treatment',
     rating: 5,
     review:
-      'My orthodontic treatment was carefully explained and the team was welcoming and professional throughout my visits. I recommend Connect Dental Clinics.',
+      'My orthodontic treatment was carefully explained and the team was welcoming and professional throughout my visits. I recommend Nile Dental Clinics.',
     image:
       'https://images.pexels.com/photos/3042160/pexels-photo-3042160.jpeg?auto=compress&cs=tinysrgb&h=300&w=300',
   },

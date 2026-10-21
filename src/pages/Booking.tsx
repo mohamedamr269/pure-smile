@@ -95,7 +95,7 @@ export default function Booking() {
     }
   };
 
-  const whatsappMessage = `${bilingual(language, 'مرحباً عيادات كونيكت، أود حجز موعد:', 'Hello Connect Dental Clinics, I would like to book an appointment:')}
+  const whatsappMessage = `${bilingual(language, 'مرحباً عيادات النيل، أود حجز موعد:', 'Hello Nile Dental Clinics, I would like to book an appointment:')}
 ${bilingual(language, 'الاسم', 'Name')}: ${form.full_name}
 ${bilingual(language, 'الهاتف', 'Phone')}: ${form.phone}
 ${bilingual(language, 'الخدمة', 'Service')}: ${form.service}

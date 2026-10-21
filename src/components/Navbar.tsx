@@ -32,10 +32,10 @@ export default function Navbar() {
       <nav className="container-page flex items-center justify-between h-16 lg:h-20">
         <Link to="/" className="flex items-center gap-2 group">
           <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-primary-500 to-primary-700 flex items-center justify-center text-white font-display font-bold text-lg shadow-lg shadow-primary-600/20 group-hover:scale-105 transition-transform">
-            C
+            ن
           </div>
           <span className="font-display font-bold text-lg lg:text-xl text-neutral-900 hidden sm:block">
-            {bilingual(language, 'كونيكت', 'Connect')}
+            {bilingual(language, 'النيل', 'Nile')}
           </span>
         </Link>
 
