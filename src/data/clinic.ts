@@ -1,6 +1,6 @@
 export const clinicInfo = {
-  name: 'عيادات النيل لطب الأسنان',
-  nameEn: 'Nile Dental Clinics',
+  name: 'عيادات ابتسامة القاهرة لطب الأسنان',
+  nameEn: 'Cairo Smile Dental Clinics',
   tagline: 'ابتسامتك تبدأ من هنا',
   taglineEn: 'Your smile starts here',
   phone: '+20 2 2516 8400',
@@ -197,7 +197,7 @@ export const doctors: Doctor[] = [
     bioEn: 'Dr. Youssef focuses on preserving natural teeth and clearly explains treatment options while prioritizing patient comfort.',
     // Pexels stock photo; illustrative demo portrait, not the real clinician.
     image:
-      'https://images.pexels.com/photos/37272297/pexels-photo-37272297/free-photo-of-professional-male-doctor-in-white-lab-coat.jpeg?auto=compress&cs=tinysrgb&w=1000',
+      'https://images.pexels.com/photos/37407191/pexels-photo-37407191/free-photo-of-confident-male-doctor-in-white-coat.jpeg?auto=compress&cs=tinysrgb&w=1000',
   },
 ];
 
@@ -237,7 +237,7 @@ export const testimonials: Testimonial[] = [
     treatment: 'Invisalign Treatment',
     rating: 5,
     review:
-      'My orthodontic treatment was carefully explained and the team was welcoming and professional throughout my visits. I recommend Nile Dental Clinics.',
+      'My orthodontic treatment was carefully explained and the team was welcoming and professional throughout my visits. I recommend Cairo Smile Dental Clinics.',
     image:
       'https://images.pexels.com/photos/3042160/pexels-photo-3042160.jpeg?auto=compress&cs=tinysrgb&h=300&w=300',
   },

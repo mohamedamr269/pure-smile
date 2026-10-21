@@ -59,7 +59,7 @@ export default function Home() {
                   <Calendar className="w-5 h-5" />
                   {bilingual(language, 'احجز موعدك', 'Book an Appointment')}
                 </Link>
-                <a href={whatsappLink(bilingual(language, 'مرحباً، أود حجز موعد في عيادات النيل.', 'Hello, I would like to book an appointment at Nile Dental Clinics.'))} target="_blank" rel="noopener noreferrer" className="btn-accent">
+                <a href={whatsappLink(bilingual(language, 'مرحباً، أود حجز موعد في عيادات ابتسامة القاهرة.', 'Hello, I would like to book an appointment at Cairo Smile Dental Clinics.'))} target="_blank" rel="noopener noreferrer" className="btn-accent">
                   <MessageCircle className="w-5 h-5" />
                   {bilingual(language, 'تواصل عبر واتساب', 'Contact via WhatsApp')}
                 </a>
@@ -164,12 +164,12 @@ export default function Home() {
               </div>
             </div>
             <div>
-              <span className="label-eyebrow">{bilingual(language, 'أهلاً بكم في عيادات النيل', 'Welcome to Nile Dental Clinics')}</span>
+              <span className="label-eyebrow">{bilingual(language, 'أهلاً بكم في عيادات ابتسامة القاهرة', 'Welcome to Cairo Smile Dental Clinics')}</span>
               <h2 className="section-title mt-2">
                 {bilingual(language, 'رعاية باهتمام وتقنيات حديثة', 'Compassionate Care Meets Modern Technology')}
               </h2>
               <p className="section-subtitle">
-                {bilingual(language, 'نقدم في عيادات النيل رعاية متكاملة للأسرة وخدمات متخصصة في طب الأسنان. نجمع بين الأجهزة الحديثة والاهتمام براحة كل مريض.', 'Nile Dental Clinics provides family dental care and specialist treatments, combining modern equipment with a thoughtful, patient-first approach.')}
+                {bilingual(language, 'نقدم في عيادات ابتسامة القاهرة رعاية متكاملة للأسرة وخدمات متخصصة في طب الأسنان. نجمع بين الأجهزة الحديثة والاهتمام براحة كل مريض.', 'Cairo Smile Dental Clinics provides family dental care and specialist treatments, combining modern equipment with a thoughtful, patient-first approach.')}
               </p>
               <div className="grid sm:grid-cols-2 gap-4 mt-8">
                 {[
