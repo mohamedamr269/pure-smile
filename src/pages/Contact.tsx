@@ -25,15 +25,10 @@ export default function Contact() {
       return;
     }
     try {
-      const { error: dbError } = await supabase.from('appointments').insert({
+      const { error: dbError } = await supabase.from('contact_messages').insert({
         full_name: form.name,
-        phone: 'N/A',
         email: form.email,
-        service: 'General Inquiry',
-        doctor: 'Any available doctor',
-        appointment_date: new Date().toISOString().split('T')[0],
-        appointment_time: 'N/A',
-        notes: form.message,
+        message: form.message,
       });
       if (dbError) throw dbError;
       setSuccess(true);
