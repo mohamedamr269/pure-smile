@@ -9,8 +9,8 @@ type Props = {
 };
 
 export default function CTASection({
-  title = 'Ready for a Healthier, Brighter Smile?',
-  subtitle = 'Book your appointment today and experience gentle, world-class dental care tailored to you.',
+  title,
+  subtitle,
 }: Props) {
   const { language } = useLanguage();
   return (
@@ -19,10 +19,10 @@ export default function CTASection({
       <div className="container-page relative">
         <div className="max-w-3xl mx-auto text-center">
           <h2 className="font-display text-3xl sm:text-4xl lg:text-5xl font-bold text-white leading-tight">
-            {title}
+            {title ?? bilingual(language, 'ابتسامتك الصحية تبدأ من هنا', 'Ready for a Healthier, Brighter Smile?')}
           </h2>
           <p className="mt-4 text-lg text-primary-100 leading-relaxed">
-            {subtitle}
+            {subtitle ?? bilingual(language, 'احجز موعدك اليوم واستمتع برعاية أسنان مريحة تناسب احتياجاتك.', 'Book your appointment today and experience gentle, world-class dental care tailored to you.')}
           </p>
           <div className="flex flex-col sm:flex-row items-center justify-center gap-4 mt-8">
             <Link to="/booking" className="inline-flex items-center justify-center gap-2 px-7 py-3.5 bg-white text-primary-700 font-semibold rounded-xl hover:bg-primary-50 transition-all duration-300 shadow-lg hover:shadow-xl hover:-translate-y-0.5">

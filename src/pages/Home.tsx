@@ -288,7 +288,7 @@ export default function Home() {
                 </div>
                 <p className="text-sm text-neutral-600 leading-relaxed italic">"{language === 'ar' ? 'فريق محترف واهتمام واضح بالتفاصيل. شرح الطبيب الخطة العلاجية بكل بساطة وكانت الزيارة مريحة.' : t.review}"</p>
                 <div className="flex items-center gap-3 mt-5 pt-5 border-t border-neutral-100">
-                  <img src={t.image} alt={t.name} className="w-10 h-10 rounded-full object-cover" />
+                  <img src={t.image} alt={language === 'ar' ? ['أحمد حسن','مريم علي','محمد محمود'][i] : t.name} className="w-10 h-10 rounded-full object-cover" />
                   <div>
                     <p className="font-semibold text-sm text-neutral-900">{language === 'ar' ? ['أحمد حسن','مريم علي','محمد محمود'][i] : t.name}</p>
                     <p className="text-xs text-neutral-500">{language === 'ar' ? 'رعاية أسنان' : t.treatment}</p>
