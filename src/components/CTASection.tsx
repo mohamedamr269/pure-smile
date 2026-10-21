@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom';
 import { Calendar, MessageCircle, Phone } from 'lucide-react';
 import { whatsappLink, phoneLink } from '../data/clinic';
+import { useLanguage, bilingual } from '../lib/language';
 
 type Props = {
   title?: string;
@@ -11,6 +12,7 @@ export default function CTASection({
   title = 'Ready for a Healthier, Brighter Smile?',
   subtitle = 'Book your appointment today and experience gentle, world-class dental care tailored to you.',
 }: Props) {
+  const { language } = useLanguage();
   return (
     <section className="py-16 lg:py-24 bg-gradient-to-br from-primary-600 via-primary-700 to-primary-800 relative overflow-hidden">
       <div className="absolute inset-0 opacity-10" style={{ backgroundImage: 'radial-gradient(circle at 20% 50%, white 1px, transparent 1px)', backgroundSize: '32px 32px' }} />
@@ -25,15 +27,15 @@ export default function CTASection({
           <div className="flex flex-col sm:flex-row items-center justify-center gap-4 mt-8">
             <Link to="/booking" className="inline-flex items-center justify-center gap-2 px-7 py-3.5 bg-white text-primary-700 font-semibold rounded-xl hover:bg-primary-50 transition-all duration-300 shadow-lg hover:shadow-xl hover:-translate-y-0.5">
               <Calendar className="w-5 h-5" />
-              Book an Appointment
+              {bilingual(language, 'احجز موعدك', 'Book an Appointment')}
             </Link>
-            <a href={whatsappLink('Hello, I would like to book an appointment.')} target="_blank" rel="noopener noreferrer" className="inline-flex items-center justify-center gap-2 px-7 py-3.5 bg-accent-500 text-white font-semibold rounded-xl hover:bg-accent-600 transition-all duration-300 shadow-lg hover:shadow-xl hover:-translate-y-0.5">
+            <a href={whatsappLink(bilingual(language, 'مرحباً، أود حجز موعد.', 'Hello, I would like to book an appointment.'))} target="_blank" rel="noopener noreferrer" className="inline-flex items-center justify-center gap-2 px-7 py-3.5 bg-accent-500 text-white font-semibold rounded-xl hover:bg-accent-600 transition-all duration-300 shadow-lg hover:shadow-xl hover:-translate-y-0.5">
               <MessageCircle className="w-5 h-5" />
-              Contact via WhatsApp
+              {bilingual(language, 'تواصل عبر واتساب', 'Contact via WhatsApp')}
             </a>
             <a href={phoneLink} className="inline-flex items-center justify-center gap-2 px-7 py-3.5 border-2 border-white/30 text-white font-semibold rounded-xl hover:bg-white/10 transition-all duration-300">
               <Phone className="w-5 h-5" />
-              Call Us
+              {bilingual(language, 'اتصل بنا', 'Call Us')}
             </a>
           </div>
         </div>

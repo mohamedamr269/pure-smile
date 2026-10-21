@@ -13,8 +13,10 @@ import {
 } from 'lucide-react';
 import PageHero from '../components/PageHero';
 import CTASection from '../components/CTASection';
+import { useLanguage, bilingual } from '../lib/language';
 
 export default function About() {
+  const { language } = useLanguage();
   const values = [
     { icon: Heart, title: 'Compassion First', text: 'We treat every patient like family, with empathy and genuine care at the heart of everything we do.' },
     { icon: ShieldCheck, title: 'Safety & Trust', text: 'Hospital-grade sterilization, transparent pricing, and honest recommendations you can rely on.' },
@@ -36,9 +38,9 @@ export default function About() {
   return (
     <div className="pt-16 lg:pt-20">
       <PageHero
-        title="About BrightSmile"
-        subtitle="We are more than a dental clinic — we are a team dedicated to building confidence through healthy, beautiful smiles."
-        crumbs={[{ label: 'Home', path: '/' }, { label: 'About' }]}
+        title={bilingual(language, 'عن عيادات كونيكت', 'About Connect')}
+        subtitle={bilingual(language, 'فريق يهتم بصحة أسنانك وراحتك، ويساعدك على اتخاذ قرارات مناسبة لابتسامتك.', 'A dental team focused on your oral health and comfort, helping you make informed choices for your smile.')}
+        crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'عن العيادة', 'About') }]}
       />
 
       {/* Story */}
@@ -48,40 +50,32 @@ export default function About() {
             <div className="relative">
               <img
                 src="https://images.pexels.com/photos/6473194/pexels-photo-6473194.jpeg?auto=compress&cs=tinysrgb&h=700&w=900"
-                alt="BrightSmile Dental Clinic interior"
+                alt={bilingual(language, 'داخل عيادات كونيكت', 'Connect Dental Clinics interior')}
                 className="rounded-3xl shadow-xl object-cover w-full h-[420px] lg:h-[500px]"
               />
               <div className="absolute -bottom-6 -right-6 bg-primary-600 text-white rounded-2xl p-6 shadow-2xl hidden sm:block">
                 <p className="font-display font-bold text-3xl">15+</p>
-                <p className="text-sm text-primary-100">Years of Excellence</p>
+                <p className="text-sm text-primary-100">{bilingual(language, 'سنة من الخبرة', 'Years of Experience')}</p>
               </div>
             </div>
             <div>
-              <span className="label-eyebrow">Our Story</span>
+              <span className="label-eyebrow">{bilingual(language, 'قصتنا', 'Our Story')}</span>
               <h2 className="section-title mt-2">
-                From a Small Practice to a Trusted Dental Home
+                {bilingual(language, 'رعاية أسنان تضع المريض أولاً', 'Dental Care That Puts Patients First')}
               </h2>
               <div className="space-y-4 mt-6 text-neutral-600 leading-relaxed">
                 <p>
-                  BrightSmile Dental Clinic was founded in 2010 with a simple mission: to provide
-                  exceptional dental care in an environment where every patient feels safe, heard,
-                  and valued. What started as a two-chair practice has grown into a full-service
-                  clinic serving over 12,000 patients.
+                  {bilingual(language, 'تقدم عيادات كونيكت خدمات طب الأسنان للأسرة في القاهرة الجديدة. نحرص على أن يشعر كل مريض بالترحيب، وأن يفهم خيارات العلاج المتاحة له.', 'Connect Dental Clinics provides family dental care in New Cairo. We want every patient to feel welcome and understand the treatment options available to them.')}
                 </p>
                 <p>
-                  Through every stage of growth, we have stayed true to our founding values —
-                  compassion, transparency, and clinical excellence. We invest in the latest
-                  technology not because it is new, but because it makes your experience faster,
-                  safer, and more comfortable.
+                  {bilingual(language, 'نؤمن بالوضوح والاهتمام وشرح خطوات العلاج قبل البدء بها. ونستخدم تقنيات حديثة لدعم التشخيص وتجربة علاج مريحة.', 'We value clear communication, thoughtful care, and explaining treatment before it begins. Modern tools support accurate diagnosis and a more comfortable experience.')}
                 </p>
                 <p>
-                  Today, our team of six board-certified specialists works together under one roof
-                  to offer everything from routine cleanings to full smile makeovers, ensuring you
-                  never need to go anywhere else for your dental care.
+                  {bilingual(language, 'يضم فريقنا أطباء مصريين في تخصصات متعددة، من الفحص والتنظيف الدوري إلى التقويم والزراعة وعلاج الجذور.', 'Our Egyptian dental team covers a range of specialties, from checkups and cleanings to orthodontics, implants, and root canal care.')}
                 </p>
               </div>
               <Link to="/doctors" className="inline-flex items-center gap-2 mt-8 text-primary-600 font-semibold hover:gap-3 transition-all">
-                Meet our doctors
+                {bilingual(language, 'تعرف على أطبائنا', 'Meet our doctors')}
                 <ArrowRight className="w-4 h-4" />
               </Link>
             </div>
@@ -153,7 +147,7 @@ export default function About() {
             </div>
             <div>
               <span className="label-eyebrow">Why Choose Us</span>
-              <h2 className="section-title mt-2">The BrightSmile Difference</h2>
+              <h2 className="section-title mt-2">{bilingual(language, 'رعاية كونيكت', 'The Connect Difference')}</h2>
               <p className="section-subtitle">
                 We do not just fix teeth — we build relationships. Here is what sets us apart.
               </p>

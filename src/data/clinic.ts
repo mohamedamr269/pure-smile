@@ -1,14 +1,16 @@
 export const clinicInfo = {
-  name: 'BrightSmile Dental Clinic',
-  tagline: 'Your smile is our passion',
-  phone: '+1 (555) 123-4567',
-  whatsapp: '15551234567',
-  email: 'hello@brightsmiledental.com',
-  address: '123 Wellness Avenue, Suite 200, Springfield, CA 90210',
+  name: 'عيادات كونيكت لطب الأسنان',
+  nameEn: 'Connect Dental Clinics',
+  tagline: 'ابتسامتك تبدأ من هنا',
+  taglineEn: 'Your smile starts here',
+  phone: '+20 2 2516 8400',
+  whatsapp: '201000000000',
+  email: 'hello@clinicconnect.eg',
+  address: 'شارع التسعين، التجمع الخامس، القاهرة الجديدة، مصر',
+  addressEn: '90th Street, Fifth Settlement, New Cairo, Egypt',
   hours: [
-    { day: 'Monday – Friday', time: '8:00 AM – 7:00 PM' },
-    { day: 'Saturday', time: '9:00 AM – 5:00 PM' },
-    { day: 'Sunday', time: 'Closed' },
+    { day: 'السبت – الخميس', dayEn: 'Saturday – Thursday', time: '10:00 ص – 10:00 م', timeEn: '10:00 AM – 10:00 PM' },
+    { day: 'الجمعة', dayEn: 'Friday', time: 'مواعيد بالحجز', timeEn: 'By appointment' },
   ],
   social: {
     facebook: 'https://facebook.com',
@@ -17,7 +19,7 @@ export const clinicInfo = {
     youtube: 'https://youtube.com',
   },
   mapEmbedUrl:
-    'https://www.google.com/maps/embed?pb=!1m18!1m12!1m3!1d3306.033576757654!2d-118.40035968478585!3d34.05032128060506!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!3m3!1m2!1s0x80c2bc1d6f2e9b9b%3A0x0!2sBeverly%20Hills%2C%20CA!5e0!3m2!1sen!2sus!4v1700000000000',
+    'https://maps.google.com/maps?q=New%20Cairo%2C%20Egypt&t=&z=13&ie=UTF8&iwloc=&output=embed',
   stats: {
     yearsExperience: 15,
     patientsServed: '12,000+',
@@ -120,51 +122,76 @@ export const services: Service[] = [
 export type Doctor = {
   id: string;
   name: string;
+  nameEn: string;
   specialty: string;
+  specialtyEn: string;
   experience: string;
+  experienceEn: string;
   certifications: string[];
+  certificationsEn: string[];
   bio: string;
+  bioEn: string;
   image: string;
 };
 
 export const doctors: Doctor[] = [
   {
     id: 'dr-sarah-mitchell',
-    name: 'Dr. Sarah Mitchell',
-    specialty: 'Cosmetic & Restorative Dentistry',
-    experience: '16 years',
-    certifications: ['DDS, UCLA School of Dentistry', 'AACD Accredited Member', 'Invisalign Diamond Provider'],
-    bio: 'Dr. Mitchell believes every smile tells a story. With over a decade of experience in cosmetic dentistry, she combines artistry with precision to create natural, confident smiles. She is passionate about helping anxious patients feel at ease.',
+    name: 'د. مريم أحمد',
+    nameEn: 'Dr. Mariam Ahmed',
+    specialty: 'تجميل وعلاج الأسنان',
+    specialtyEn: 'Cosmetic & Restorative Dentistry',
+    experience: '١٢ سنة خبرة',
+    experienceEn: '12 years',
+    certifications: ['ماجستير طب الأسنان التجميلي', 'عضو الجمعية المصرية لطب الأسنان'],
+    certificationsEn: ['MSc in Cosmetic Dentistry', 'Member, Egyptian Dental Association'],
+    bio: 'تهتم د. مريم بتقديم خطط علاج مخصصة ونتائج طبيعية، وتحرص على شرح كل خطوة ومساعدة المرضى على الشعور بالراحة والثقة.',
+    bioEn: 'Dr. Mariam creates personalized treatment plans and natural-looking results. She explains every step and helps patients feel comfortable and confident.',
     image:
       'https://images.pexels.com/photos/5355864/pexels-photo-5355864.jpeg?auto=compress&cs=tinysrgb&h=650&w=940',
   },
   {
-    id: 'dr-james-chen',
-    name: 'Dr. James Chen',
-    specialty: 'Dental Implants & Oral Surgery',
-    experience: '14 years',
-    certifications: ['DMD, Harvard School of Dental Medicine', 'ICOI Fellow', 'Board-Certified Implantologist'],
-    bio: 'Dr. Chen is a leader in implant dentistry, having placed over 3,000 implants with a 99% success rate. His calm, methodical approach makes even the most complex procedures feel straightforward and stress-free.',
+    id: 'dr-omar-hassan',
+    name: 'د. عمر حسن',
+    nameEn: 'Dr. Omar Hassan',
+    specialty: 'زراعة الأسنان وجراحة الفم',
+    specialtyEn: 'Dental Implants & Oral Surgery',
+    experience: '١٤ سنة خبرة',
+    experienceEn: '14 years',
+    certifications: ['ماجستير جراحة الفم والوجه والفكين', 'عضو الجمعية المصرية لجراحة الفم'],
+    certificationsEn: ['MSc in Oral and Maxillofacial Surgery', 'Member, Egyptian Society of Oral Surgery'],
+    bio: 'يقدم د. عمر خيارات واضحة لعلاج الأسنان المفقودة، مع اهتمام خاص بالتشخيص الدقيق وراحة المريض قبل وأثناء العلاج.',
+    bioEn: 'Dr. Omar offers clear options for replacing missing teeth, with special attention to accurate diagnosis and patient comfort throughout treatment.',
     image:
       'https://images.pexels.com/photos/37458054/pexels-photo-37458054.jpeg?auto=compress&cs=tinysrgb&h=650&w=940',
   },
   {
-    id: 'dr-emily-rodriguez',
-    name: 'Dr. Emily Rodriguez',
-    specialty: 'Orthodontics & Invisalign',
-    experience: '11 years',
-    certifications: ['DDS, NYU College of Dentistry', 'MS Orthodontics, University of Michigan', 'Invisalign Elite Provider'],
-    bio: 'Dr. Rodriguez transforms smiles with a gentle, personalized approach. She specializes in clear aligners and modern braces, helping patients of all ages achieve perfectly aligned teeth without discomfort.',
+    id: 'dr-nour-ali',
+    name: 'د. نور علي',
+    nameEn: 'Dr. Nour Ali',
+    specialty: 'تقويم الأسنان والفكين',
+    specialtyEn: 'Orthodontics & Clear Aligners',
+    experience: '٩ سنوات خبرة',
+    experienceEn: '9 years',
+    certifications: ['ماجستير تقويم الأسنان', 'عضو الجمعية المصرية لتقويم الأسنان'],
+    certificationsEn: ['MSc in Orthodontics', 'Member, Egyptian Orthodontic Society'],
+    bio: 'تساعد د. نور الأطفال والبالغين على اختيار خطة التقويم المناسبة، وتتابع تقدم العلاج خطوة بخطوة.',
+    bioEn: 'Dr. Nour helps children and adults choose the right orthodontic plan and follows their progress at every stage.',
     image:
       'https://images.pexels.com/photos/6627836/pexels-photo-6627836.jpeg?auto=compress&cs=tinysrgb&h=650&w=940',
   },
   {
-    id: 'dr-michael-okafor',
-    name: 'Dr. Michael Okafor',
-    specialty: 'Endodontics & Root Canal Therapy',
-    experience: '13 years',
-    certifications: ['DDS, University of Pennsylvania', 'Endodontic Specialty Certificate', 'AAE Active Member'],
-    bio: 'Dr. Okafor is known for his virtually painless root canal treatments. He uses the latest 3D imaging and rotary technology to make procedures faster, safer, and more comfortable than patients ever expect.',
+    id: 'dr-youssef-mahmoud',
+    name: 'د. يوسف محمود',
+    nameEn: 'Dr. Youssef Mahmoud',
+    specialty: 'علاج الجذور وحشو العصب',
+    specialtyEn: 'Endodontics & Root Canal Therapy',
+    experience: '١١ سنة خبرة',
+    experienceEn: '11 years',
+    certifications: ['ماجستير علاج الجذور', 'عضو الجمعية المصرية لعلاج الجذور'],
+    certificationsEn: ['MSc in Endodontics', 'Member, Egyptian Society of Endodontics'],
+    bio: 'يركز د. يوسف على الحفاظ على الأسنان الطبيعية، ويشرح خيارات العلاج بوضوح مع مراعاة راحة المريض.',
+    bioEn: 'Dr. Youssef focuses on preserving natural teeth and clearly explains treatment options while prioritizing patient comfort.',
     image:
       'https://images.pexels.com/photos/37458046/pexels-photo-37458046.jpeg?auto=compress&cs=tinysrgb&h=650&w=940',
   },
@@ -206,7 +233,7 @@ export const testimonials: Testimonial[] = [
     treatment: 'Invisalign Treatment',
     rating: 5,
     review:
-      'Dr. Rodriguez guided me through 10 months of Invisalign and the results are perfect. The whole team is warm, professional, and always on time. I recommend BrightSmile to everyone I know.',
+      'My orthodontic treatment was carefully explained and the team was welcoming and professional throughout my visits. I recommend Connect Dental Clinics.',
     image:
       'https://images.pexels.com/photos/3042160/pexels-photo-3042160.jpeg?auto=compress&cs=tinysrgb&h=300&w=300',
   },
@@ -338,12 +365,12 @@ export const blogPosts: BlogPost[] = [
 ];
 
 export const navLinks = [
-  { label: 'Home', path: '/' },
-  { label: 'Services', path: '/services' },
-  { label: 'Doctors', path: '/doctors' },
-  { label: 'Gallery', path: '/gallery' },
-  { label: 'Testimonials', path: '/testimonials' },
-  { label: 'Blog', path: '/blog' },
-  { label: 'About', path: '/about' },
-  { label: 'Contact', path: '/contact' },
+  { label: 'الرئيسية', labelEn: 'Home', path: '/' },
+  { label: 'الخدمات', labelEn: 'Services', path: '/services' },
+  { label: 'الأطباء', labelEn: 'Doctors', path: '/doctors' },
+  { label: 'المعرض', labelEn: 'Gallery', path: '/gallery' },
+  { label: 'آراء المرضى', labelEn: 'Testimonials', path: '/testimonials' },
+  { label: 'المقالات', labelEn: 'Blog', path: '/blog' },
+  { label: 'عن العيادة', labelEn: 'About', path: '/about' },
+  { label: 'تواصل معنا', labelEn: 'Contact', path: '/contact' },
 ];

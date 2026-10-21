@@ -12,9 +12,11 @@ import Gallery from './pages/Gallery';
 import About from './pages/About';
 import Blog from './pages/Blog';
 import Contact from './pages/Contact';
+import { LanguageProvider } from './lib/language';
 
 function App() {
   return (
+    <LanguageProvider>
     <BrowserRouter>
       <ScrollToTop />
       <Navbar />
@@ -35,6 +37,7 @@ function App() {
       <Footer />
       <ChatWidget />
     </BrowserRouter>
+    </LanguageProvider>
   );
 }
 

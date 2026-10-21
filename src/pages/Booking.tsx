@@ -13,6 +13,7 @@ import {
 import { services, doctors, whatsappLink, clinicInfo } from '../data/clinic';
 import { supabase } from '../lib/supabase';
 import PageHero from '../components/PageHero';
+import { useLanguage, bilingual } from '../lib/language';
 
 const timeSlots = [
   '08:00 AM', '09:00 AM', '10:00 AM', '11:00 AM',
@@ -43,6 +44,8 @@ const emptyForm: FormData = {
 };
 
 export default function Booking() {
+  const { language } = useLanguage();
+  const english = language === 'en';
   const [form, setForm] = useState<FormData>(emptyForm);
   const [step, setStep] = useState(1);
   const [submitting, setSubmitting] = useState(false);
@@ -62,7 +65,7 @@ export default function Booking() {
 
   const handleSubmit = async () => {
     if (!canSubmit) {
-      setError('Please enter your name and phone number.');
+      setError(bilingual(language, 'من فضلك أدخل الاسم ورقم الهاتف.', 'Please enter your name and phone number.'));
       return;
     }
     setSubmitting(true);
@@ -81,19 +84,19 @@ export default function Booking() {
       if (dbError) throw dbError;
       setSuccess(true);
     } catch (err) {
-      setError('Something went wrong while booking. Please try again or contact us via WhatsApp.');
+      setError(bilingual(language, 'حدثت مشكلة أثناء الحجز. حاول مرة أخرى أو تواصل معنا عبر واتساب.', 'Something went wrong while booking. Please try again or contact us via WhatsApp.'));
     } finally {
       setSubmitting(false);
     }
   };
 
-  const whatsappMessage = `Hello BrightSmile Dental Clinic, I would like to book an appointment:
-Name: ${form.full_name}
-Phone: ${form.phone}
-Service: ${form.service}
-Doctor: ${form.doctor}
-Date: ${form.appointment_date}
-Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
+  const whatsappMessage = `${bilingual(language, 'مرحباً عيادات كونيكت، أود حجز موعد:', 'Hello Connect Dental Clinics, I would like to book an appointment:')}
+${bilingual(language, 'الاسم', 'Name')}: ${form.full_name}
+${bilingual(language, 'الهاتف', 'Phone')}: ${form.phone}
+${bilingual(language, 'الخدمة', 'Service')}: ${form.service}
+${bilingual(language, 'الطبيب', 'Doctor')}: ${form.doctor}
+${bilingual(language, 'التاريخ', 'Date')}: ${form.appointment_date}
+${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time}${form.notes ? `\n${bilingual(language, 'ملاحظات', 'Notes')}: ${form.notes}` : ''}`;
 
   if (success) {
     return (
@@ -138,16 +141,16 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
   return (
     <div className="pt-16 lg:pt-20">
       <PageHero
-        title="Book an Appointment"
-        subtitle="Schedule your visit in three simple steps. Choose your service, pick a time, and we will take care of the rest."
-        crumbs={[{ label: 'Home', path: '/' }, { label: 'Booking' }]}
+        title={bilingual(language, 'احجز موعداً', 'Book an Appointment')}
+        subtitle={bilingual(language, 'احجز زيارتك في ثلاث خطوات بسيطة: اختر الخدمة والموعد، ثم أضف بياناتك.', 'Schedule your visit in three simple steps. Choose a service and time, then add your details.')}
+        crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'الحجز', 'Booking') }]}
       />
 
       <section className="py-12 lg:py-16">
         <div className="container-page max-w-3xl">
           {/* Progress Steps */}
           <div className="flex items-center justify-between mb-10">
-            {['Service & Doctor', 'Date & Time', 'Your Details'].map((label, i) => {
+            {(english ? ['Service & Doctor', 'Date & Time', 'Your Details'] : ['الخدمة والطبيب', 'التاريخ والوقت', 'بياناتك']).map((label, i) => {
               const num = i + 1;
               const active = step === num;
               const done = step > num;
@@ -190,7 +193,7 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
                 <div>
                   <label className="flex items-center gap-2 text-sm font-semibold text-neutral-700 mb-3">
                     <Stethoscope className="w-4 h-4 text-primary-600" />
-                    Select a Service
+                    {bilingual(language, 'اختر الخدمة', 'Select a Service')}
                   </label>
                   <div className="grid sm:grid-cols-2 gap-3">
                     {services.map((s) => (
@@ -213,7 +216,7 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
                 <div>
                   <label className="flex items-center gap-2 text-sm font-semibold text-neutral-700 mb-3">
                     <User className="w-4 h-4 text-primary-600" />
-                    Select a Doctor
+                    {bilingual(language, 'اختر الطبيب', 'Select a Doctor')}
                   </label>
                   <div className="grid sm:grid-cols-2 gap-3">
                     {doctors.map((d) => (
@@ -228,8 +231,8 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
                       >
                         <img src={d.image} alt={d.name} className="w-10 h-10 rounded-full object-cover" />
                         <div>
-                          <p className="font-semibold text-sm text-neutral-900">{d.name}</p>
-                          <p className="text-xs text-neutral-500">{d.specialty}</p>
+                          <p className="font-semibold text-sm text-neutral-900">{english ? d.nameEn : d.name}</p>
+                          <p className="text-xs text-neutral-500">{english ? d.specialtyEn : d.specialty}</p>
                         </div>
                       </button>
                     ))}
@@ -241,7 +244,7 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
                   disabled={!canProceedStep1}
                   className="btn-primary w-full disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:translate-y-0"
                 >
-                  Continue
+                  {bilingual(language, 'متابعة', 'Continue')}
                   <ChevronRight className="w-5 h-5" />
                 </button>
               </div>
@@ -252,7 +255,7 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
                 <div>
                   <label className="flex items-center gap-2 text-sm font-semibold text-neutral-700 mb-3">
                     <Calendar className="w-4 h-4 text-primary-600" />
-                    Select a Date
+                    {bilingual(language, 'اختر التاريخ', 'Select a Date')}
                   </label>
                   <input
                     type="date"
@@ -266,7 +269,7 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
                 <div>
                   <label className="flex items-center gap-2 text-sm font-semibold text-neutral-700 mb-3">
                     <Calendar className="w-4 h-4 text-primary-600" />
-                    Select a Time Slot
+                    {bilingual(language, 'اختر الموعد', 'Select a Time Slot')}
                   </label>
                   <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                     {timeSlots.map((slot) => (
@@ -287,14 +290,14 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
 
                 <div className="flex gap-3">
                   <button onClick={() => setStep(1)} className="btn-outline flex-1">
-                    Back
+                    {bilingual(language, 'رجوع', 'Back')}
                   </button>
                   <button
                     onClick={() => canProceedStep2 && setStep(3)}
                     disabled={!canProceedStep2}
                     className="btn-primary flex-1 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:translate-y-0"
                   >
-                    Continue
+                    {bilingual(language, 'متابعة', 'Continue')}
                     <ChevronRight className="w-5 h-5" />
                   </button>
                 </div>
@@ -305,28 +308,28 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
               <div className="space-y-5 animate-fade-in">
                 <div className="grid sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">Full Name *</label>
+                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">{bilingual(language, 'الاسم بالكامل *', 'Full Name *')}</label>
                     <input
                       type="text"
                       value={form.full_name}
                       onChange={(e) => update('full_name', e.target.value)}
-                      placeholder="John Doe"
+                      placeholder={bilingual(language, 'الاسم بالكامل', 'Full Name')}
                       className="input-field"
                     />
                   </div>
                   <div>
-                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">Phone Number *</label>
+                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">{bilingual(language, 'رقم الهاتف *', 'Phone Number *')}</label>
                     <input
                       type="tel"
                       value={form.phone}
                       onChange={(e) => update('phone', e.target.value)}
-                      placeholder="+1 (555) 123-4567"
+                      placeholder="+20 10 0000 0000"
                       className="input-field"
                     />
                   </div>
                 </div>
                 <div>
-                  <label className="text-sm font-semibold text-neutral-700 mb-2 block">Email (optional)</label>
+                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">{bilingual(language, 'البريد الإلكتروني (اختياري)', 'Email (optional)')}</label>
                   <input
                     type="email"
                     value={form.email}
@@ -336,27 +339,27 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
                   />
                 </div>
                 <div>
-                  <label className="text-sm font-semibold text-neutral-700 mb-2 block">Notes (optional)</label>
+                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">{bilingual(language, 'ملاحظات (اختياري)', 'Notes (optional)')}</label>
                   <textarea
                     value={form.notes}
                     onChange={(e) => update('notes', e.target.value)}
-                    placeholder="Tell us about your symptoms or any concerns..."
+                      placeholder={bilingual(language, 'اكتب الأعراض أو أي استفسار...', 'Tell us about your symptoms or any concerns...')}
                     rows={3}
                     className="input-field resize-none"
                   />
                 </div>
 
                 <div className="bg-neutral-50 rounded-xl p-4 text-sm space-y-2">
-                  <p className="font-semibold text-neutral-900 mb-2">Booking Summary</p>
-                  <div className="flex justify-between text-neutral-600"><span>Service</span><span className="font-medium">{form.service}</span></div>
-                  <div className="flex justify-between text-neutral-600"><span>Doctor</span><span className="font-medium">{form.doctor}</span></div>
-                  <div className="flex justify-between text-neutral-600"><span>Date</span><span className="font-medium">{form.appointment_date}</span></div>
-                  <div className="flex justify-between text-neutral-600"><span>Time</span><span className="font-medium">{form.appointment_time}</span></div>
+                  <p className="font-semibold text-neutral-900 mb-2">{bilingual(language, 'ملخص الحجز', 'Booking Summary')}</p>
+                  <div className="flex justify-between text-neutral-600"><span>{bilingual(language, 'الخدمة', 'Service')}</span><span className="font-medium">{form.service}</span></div>
+                  <div className="flex justify-between text-neutral-600"><span>{bilingual(language, 'الطبيب', 'Doctor')}</span><span className="font-medium">{form.doctor}</span></div>
+                  <div className="flex justify-between text-neutral-600"><span>{bilingual(language, 'التاريخ', 'Date')}</span><span className="font-medium">{form.appointment_date}</span></div>
+                  <div className="flex justify-between text-neutral-600"><span>{bilingual(language, 'الوقت', 'Time')}</span><span className="font-medium">{form.appointment_time}</span></div>
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-3">
                   <button onClick={() => setStep(2)} className="btn-outline flex-1">
-                    Back
+                    {bilingual(language, 'رجوع', 'Back')}
                   </button>
                   <button
                     onClick={handleSubmit}
@@ -364,17 +367,17 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
                     className="btn-primary flex-1 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:translate-y-0"
                   >
                     {submitting ? (
-                      <><Loader2 className="w-5 h-5 animate-spin" /> Booking...</>
+                      <><Loader2 className="w-5 h-5 animate-spin" /> {bilingual(language, 'جارٍ الحجز...', 'Booking...')}</>
                     ) : (
-                      <><CheckCircle2 className="w-5 h-5" /> Confirm Booking</>
+                      <><CheckCircle2 className="w-5 h-5" /> {bilingual(language, 'تأكيد الحجز', 'Confirm Booking')}</>
                     )}
                   </button>
                 </div>
 
                 <div className="text-center text-sm text-neutral-400">
-                  Prefer to talk?{' '}
+                  {bilingual(language, 'تفضل التحدث معنا؟', 'Prefer to talk?')}{' '}
                   <a href={whatsappLink(whatsappMessage)} target="_blank" rel="noopener noreferrer" className="text-accent-600 font-semibold hover:underline">
-                    Book via WhatsApp
+                    {bilingual(language, 'احجز عبر واتساب', 'Book via WhatsApp')}
                   </a>
                 </div>
               </div>
@@ -382,7 +385,7 @@ Time: ${form.appointment_time}${form.notes ? `\nNotes: ${form.notes}` : ''}`;
           </div>
 
           <p className="text-center text-sm text-neutral-400 mt-6">
-            Need help? Call us at <a href={`tel:${clinicInfo.phone}`} className="text-primary-600 font-medium">{clinicInfo.phone}</a>
+            {bilingual(language, 'تحتاج مساعدة؟ اتصل بنا على', 'Need help? Call us at')} <a href={`tel:${clinicInfo.phone}`} className="text-primary-600 font-medium">{clinicInfo.phone}</a>
           </p>
         </div>
       </section>

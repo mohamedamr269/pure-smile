@@ -13,6 +13,7 @@ import {
 import { services, type Service } from '../data/clinic';
 import PageHero from '../components/PageHero';
 import CTASection from '../components/CTASection';
+import { useLanguage, bilingual } from '../lib/language';
 
 const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
   Sparkles,
@@ -46,6 +47,9 @@ function PainIndicator({ level }: { level: number }) {
 }
 
 function ServiceCard({ service, index }: { service: Service; index: number }) {
+  const { language } = useLanguage();
+  const english = language === 'en';
+  const serviceNames: Record<string, string> = { 'Teeth Cleaning': 'تنظيف الأسنان', 'Teeth Whitening': 'تبييض الأسنان', 'Dental Implants': 'زراعة الأسنان', Orthodontics: 'تقويم الأسنان', 'Root Canal Treatment': 'علاج الجذور وحشو العصب', 'Cosmetic Dentistry (Hollywood Smile)': 'تجميل الأسنان والابتسامة' };
   const Icon = iconMap[service.icon] ?? Sparkles;
   return (
     <article
@@ -65,32 +69,32 @@ function ServiceCard({ service, index }: { service: Service; index: number }) {
           </div>
         </div>
         <div className="p-6 lg:p-7 flex flex-col">
-          <h3 className="font-display font-bold text-xl text-neutral-900 mb-2">{service.title}</h3>
-          <p className="text-sm text-neutral-500 leading-relaxed">{service.description}</p>
+          <h3 className="font-display font-bold text-xl text-neutral-900 mb-2">{english ? service.title : (serviceNames[service.title] ?? service.title)}</h3>
+          <p className="text-sm text-neutral-500 leading-relaxed">{english ? service.description : 'خطة علاج مناسبة لاحتياجاتك يقدمها فريقنا باستخدام تقنيات حديثة، مع الاهتمام براحتك في كل خطوة.'}</p>
 
           <div className="grid grid-cols-2 gap-3 mt-5">
             <div className="bg-neutral-50 rounded-xl p-3">
               <div className="flex items-center gap-1.5 text-xs text-neutral-400 mb-1">
                 <Clock className="w-3.5 h-3.5" />
-                Duration
+                {bilingual(language, 'المدة', 'Duration')}
               </div>
               <p className="text-sm font-semibold text-neutral-900">{service.duration}</p>
             </div>
             <div className="bg-neutral-50 rounded-xl p-3">
               <div className="flex items-center gap-1.5 text-xs text-neutral-400 mb-1">
                 <HeartPulse className="w-3.5 h-3.5" />
-                Pain Level
+                {bilingual(language, 'مستوى الألم', 'Pain Level')}
               </div>
               <div className="flex items-center gap-2">
                 <PainIndicator level={service.painScale} />
-                <span className="text-sm font-semibold text-neutral-900">{service.painLevel}</span>
+                <span className="text-sm font-semibold text-neutral-900">{english ? service.painLevel : ({Painless: 'بدون ألم', Mild: 'بسيط', Moderate: 'متوسط'}[service.painLevel])}</span>
               </div>
             </div>
           </div>
 
           <Link to="/booking" className="btn-primary mt-5 text-sm py-2.5 self-start">
             <Calendar className="w-4 h-4" />
-            Book Now
+            {bilingual(language, 'احجز الآن', 'Book Now')}
           </Link>
         </div>
       </div>
@@ -99,21 +103,22 @@ function ServiceCard({ service, index }: { service: Service; index: number }) {
 }
 
 export default function Services() {
+  const { language } = useLanguage();
   return (
     <div className="pt-16 lg:pt-20">
       <PageHero
-        title="Our Dental Services"
-        subtitle="From routine cleanings to complete smile transformations, we offer a full spectrum of dental treatments using the latest technology and gentle techniques."
-        crumbs={[{ label: 'Home', path: '/' }, { label: 'Services' }]}
+        title={bilingual(language, 'خدمات طب الأسنان', 'Our Dental Services')}
+        subtitle={bilingual(language, 'من التنظيف الدوري إلى تجميل الابتسامة، نقدم مجموعة متكاملة من علاجات الأسنان بتقنيات حديثة وخطوات تراعي راحتك.', 'From routine cleanings to complete smile transformations, we offer a full spectrum of dental treatments using modern technology and gentle techniques.')}
+        crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'الخدمات', 'Services') }]}
       />
 
       <section className="py-12 lg:py-16">
         <div className="container-page">
           <div className="grid lg:grid-cols-3 gap-6 mb-12">
             {[
-              { icon: ShieldCheck, title: 'Safe & Sterile', text: 'Hospital-grade sterilization for your safety' },
-              { icon: HeartPulse, title: 'Pain-Free Care', text: 'Gentle techniques for anxious patients' },
-              { icon: Star, title: 'Expert Specialists', text: 'Board-certified doctors for every treatment' },
+              { icon: ShieldCheck, title: bilingual(language, 'تعقيم آمن', 'Safe & Sterile'), text: bilingual(language, 'إجراءات تعقيم للحفاظ على سلامتك', 'Sterilization procedures for your safety') },
+              { icon: HeartPulse, title: bilingual(language, 'رعاية مريحة', 'Comfortable Care'), text: bilingual(language, 'خطوات لطيفة تراعي راحة المريض', 'Gentle techniques centered on comfort') },
+              { icon: Star, title: bilingual(language, 'أطباء متخصصون', 'Specialist Dentists'), text: bilingual(language, 'خبرات متخصصة في علاجات الأسنان', 'Specialist experience across dental treatments') },
             ].map((item, i) => (
               <div key={i} className="flex items-start gap-4 card p-6 animate-fade-in-up" style={{ animationDelay: `${i * 0.1}s` }}>
                 <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-primary-50 to-accent-50 flex items-center justify-center flex-shrink-0">

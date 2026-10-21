@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=Inter:wght@300;400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 
 @tailwind base;
 @tailwind components;
@@ -13,6 +13,9 @@ body {
   color: #0f172a;
   background-color: #f8fafc;
 }
+
+html[lang='ar'] body { font-family: 'Cairo', 'Inter', system-ui, sans-serif; }
+html[lang='ar'] .font-display { font-family: 'Cairo', 'Plus Jakarta Sans', sans-serif; }
 
 ::selection {
   background-color: #00a3f1;

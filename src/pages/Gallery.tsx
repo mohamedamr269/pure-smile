@@ -3,10 +3,12 @@ import { X, ZoomIn } from 'lucide-react';
 import { galleryItems, type GalleryItem } from '../data/clinic';
 import PageHero from '../components/PageHero';
 import CTASection from '../components/CTASection';
+import { useLanguage, bilingual } from '../lib/language';
 
 const categories: (GalleryItem['category'] | 'All')[] = ['All', 'Clinic', 'Equipment', 'Treatment', 'Smiles'];
 
 export default function Gallery() {
+  const { language } = useLanguage();
   const [activeCategory, setActiveCategory] = useState<typeof categories[number]>('All');
   const [lightbox, setLightbox] = useState<GalleryItem | null>(null);
 
@@ -18,9 +20,9 @@ export default function Gallery() {
   return (
     <div className="pt-16 lg:pt-20">
       <PageHero
-        title="Clinic Gallery"
-        subtitle="Take a visual tour of our modern clinic, advanced equipment, and the beautiful smiles we have helped create."
-        crumbs={[{ label: 'Home', path: '/' }, { label: 'Gallery' }]}
+        title={bilingual(language, 'معرض العيادة', 'Clinic Gallery')}
+        subtitle={bilingual(language, 'جولة مصورة في العيادة وأجهزة طب الأسنان ومساحات الرعاية.', 'Take a visual tour of our clinic, dental equipment, and patient care spaces.')}
+        crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'المعرض', 'Gallery') }]}
       />
 
       <section className="py-12 lg:py-16">
@@ -36,7 +38,7 @@ export default function Gallery() {
                     : 'bg-white border border-neutral-200 text-neutral-600 hover:border-primary-200 hover:text-primary-700'
                 }`}
               >
-                {cat}
+                {language === 'ar' ? ({All:'الكل',Clinic:'العيادة',Equipment:'الأجهزة',Treatment:'العلاج',Smiles:'الابتسامات'}[cat] ?? cat) : cat}
               </button>
             ))}
           </div>
@@ -91,7 +93,7 @@ export default function Gallery() {
 
       <CTASection
         title="Come See Our Clinic in Person"
-        subtitle="Schedule a tour or book your appointment to experience the BrightSmile difference."
+        subtitle={bilingual(language, 'تعرف على أجواء عيادات كونيكت واحجز موعدك لزيارتنا.', 'Get to know Connect Dental Clinics and book your visit.')}
       />
     </div>
   );
