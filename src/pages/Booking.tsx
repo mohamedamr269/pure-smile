@@ -11,7 +11,7 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { services, doctors, whatsappLink, clinicInfo } from '../data/clinic';
-import { supabase } from '../lib/supabase';
+import { supabase, isDemoMode } from '../lib/supabase';
 import PageHero from '../components/PageHero';
 import { useLanguage, bilingual } from '../lib/language';
 
@@ -70,6 +70,11 @@ export default function Booking() {
     }
     setSubmitting(true);
     setError(null);
+    if (isDemoMode || !supabase) {
+      setSuccess(true);
+      setSubmitting(false);
+      return;
+    }
     try {
       const { error: dbError } = await supabase.from('appointments').insert({
         full_name: form.full_name,
@@ -107,16 +112,16 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time}${form.not
               <CheckCircle2 className="w-10 h-10 text-accent-600" />
             </div>
             <h1 className="font-display text-3xl font-bold text-neutral-900 mb-3">
-              Booking Confirmed!
+              {bilingual(language, isDemoMode ? 'تم تجهيز طلب الحجز التجريبي' : 'تم استلام طلب الحجز', isDemoMode ? 'Demo Booking Ready' : 'Booking Request Received')}
             </h1>
             <p className="text-neutral-600 leading-relaxed mb-8">
-              Thank you, {form.full_name}. Your appointment request for{' '}
+              {isDemoMode ? bilingual(language, `شكراً ${form.full_name}. هذا عرض تجريبي؛ لم يتم إرسال الطلب أو حفظه. يمكنك متابعة الحجز عبر واتساب.`, `Thank you, ${form.full_name}. This is a demo: your request was not sent or saved. Continue through WhatsApp to contact the clinic.`) : <>Thank you, {form.full_name}. Your appointment request for{' '}
               <span className="font-semibold text-neutral-900">{form.service}</span> with{' '}
               <span className="font-semibold text-neutral-900">{form.doctor}</span> on{' '}
               <span className="font-semibold text-neutral-900">
                 {form.appointment_date} at {form.appointment_time}
               </span>{' '}
-              has been received. We will confirm via WhatsApp or SMS shortly.
+              has been received. We will confirm via WhatsApp or SMS shortly.</>}
             </p>
             <div className="flex flex-col sm:flex-row gap-3 justify-center">
               <a
@@ -126,10 +131,10 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time}${form.not
                 className="btn-accent"
               >
                 <MessageCircle className="w-5 h-5" />
-                Confirm via WhatsApp
+                {bilingual(language, 'تأكيد عبر واتساب', 'Confirm via WhatsApp')}
               </a>
               <Link to="/" className="btn-outline">
-                Back to Home
+                {bilingual(language, 'العودة للرئيسية', 'Back to Home')}
               </Link>
             </div>
           </div>

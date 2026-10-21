@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Phone, Mail, MapPin, Clock, MessageCircle, Send, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
 import { clinicInfo, whatsappLink, phoneLink } from '../data/clinic';
 import PageHero from '../components/PageHero';
-import { supabase } from '../lib/supabase';
+import { supabase, isDemoMode } from '../lib/supabase';
 
 export default function Contact() {
   const [form, setForm] = useState({ name: '', email: '', message: '' });
@@ -18,6 +18,12 @@ export default function Contact() {
     }
     setSubmitting(true);
     setError(null);
+    if (isDemoMode || !supabase) {
+      setSuccess(true);
+      setForm({ name: '', email: '', message: '' });
+      setSubmitting(false);
+      return;
+    }
     try {
       const { error: dbError } = await supabase.from('appointments').insert({
         full_name: form.name,
