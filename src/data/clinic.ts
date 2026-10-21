@@ -147,8 +147,9 @@ export const doctors: Doctor[] = [
     certificationsEn: ['MSc in Cosmetic Dentistry', 'Member, Egyptian Dental Association'],
     bio: 'تهتم د. مريم بتقديم خطط علاج مخصصة ونتائج طبيعية، وتحرص على شرح كل خطوة ومساعدة المرضى على الشعور بالراحة والثقة.',
     bioEn: 'Dr. Mariam creates personalized treatment plans and natural-looking results. She explains every step and helps patients feel comfortable and confident.',
+    // Pexels stock photo; illustrative demo portrait, not the real clinician.
     image:
-      'https://images.pexels.com/photos/5355864/pexels-photo-5355864.jpeg?auto=compress&cs=tinysrgb&h=650&w=940',
+      'https://images.pexels.com/photos/37272329/pexels-photo-37272329/free-photo-of-portrait-of-confident-female-doctor-with-hijab.png?auto=compress&cs=tinysrgb&w=1000',
   },
   {
     id: 'dr-omar-hassan',
@@ -162,8 +163,9 @@ export const doctors: Doctor[] = [
     certificationsEn: ['MSc in Oral and Maxillofacial Surgery', 'Member, Egyptian Society of Oral Surgery'],
     bio: 'يقدم د. عمر خيارات واضحة لعلاج الأسنان المفقودة، مع اهتمام خاص بالتشخيص الدقيق وراحة المريض قبل وأثناء العلاج.',
     bioEn: 'Dr. Omar offers clear options for replacing missing teeth, with special attention to accurate diagnosis and patient comfort throughout treatment.',
+    // Pexels stock photo; illustrative demo portrait, not the real clinician.
     image:
-      'https://images.pexels.com/photos/37458054/pexels-photo-37458054.jpeg?auto=compress&cs=tinysrgb&h=650&w=940',
+      'https://images.pexels.com/photos/37272298/pexels-photo-37272298/free-photo-of-professional-doctor-portrait-in-white-coat.jpeg?auto=compress&cs=tinysrgb&w=1000',
   },
   {
     id: 'dr-nour-ali',
@@ -177,8 +179,9 @@ export const doctors: Doctor[] = [
     certificationsEn: ['MSc in Orthodontics', 'Member, Egyptian Orthodontic Society'],
     bio: 'تساعد د. نور الأطفال والبالغين على اختيار خطة التقويم المناسبة، وتتابع تقدم العلاج خطوة بخطوة.',
     bioEn: 'Dr. Nour helps children and adults choose the right orthodontic plan and follows their progress at every stage.',
+    // Pexels stock photo; illustrative demo portrait, not the real clinician.
     image:
-      'https://images.pexels.com/photos/6627836/pexels-photo-6627836.jpeg?auto=compress&cs=tinysrgb&h=650&w=940',
+      'https://images.pexels.com/photos/32254660/pexels-photo-32254660/free-photo-of-young-female-doctor-holding-medical-book.jpeg?auto=compress&cs=tinysrgb&w=1000',
   },
   {
     id: 'dr-youssef-mahmoud',
@@ -192,8 +195,9 @@ export const doctors: Doctor[] = [
     certificationsEn: ['MSc in Endodontics', 'Member, Egyptian Society of Endodontics'],
     bio: 'يركز د. يوسف على الحفاظ على الأسنان الطبيعية، ويشرح خيارات العلاج بوضوح مع مراعاة راحة المريض.',
     bioEn: 'Dr. Youssef focuses on preserving natural teeth and clearly explains treatment options while prioritizing patient comfort.',
+    // Pexels stock photo; illustrative demo portrait, not the real clinician.
     image:
-      'https://images.pexels.com/photos/37458046/pexels-photo-37458046.jpeg?auto=compress&cs=tinysrgb&h=650&w=940',
+      'https://images.pexels.com/photos/37272297/pexels-photo-37272297/free-photo-of-professional-male-doctor-in-white-lab-coat.jpeg?auto=compress&cs=tinysrgb&w=1000',
   },
 ];
 

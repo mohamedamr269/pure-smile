@@ -15,7 +15,7 @@ function DoctorCard({ doctor, index, language }: { doctor: Doctor; index: number
       <div className="relative h-80 overflow-hidden">
         <img
           src={doctor.image}
-          alt={doctor.name}
+          alt={bilingual(language, `صورة توضيحية للدكتور ${doctor.name}`, `Illustrative stock photo for ${doctor.nameEn}`)}
           className="w-full h-full object-cover hover:scale-105 transition-transform duration-500"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-neutral-900/70 via-neutral-900/10 to-transparent" />
@@ -65,6 +65,7 @@ export default function Doctors() {
 
       <section className="py-12 lg:py-16">
         <div className="container-page">
+          <p className="text-center text-sm text-neutral-500 mb-6">{bilingual(language, 'صور توضيحية للديمو وليست صورًا حقيقية لأطباء العيادة.', 'Demo portraits for illustration; these are not photos of the clinic’s actual doctors.')}</p>
           <div className="grid sm:grid-cols-2 lg:grid-cols-2 gap-6 lg:gap-8 max-w-5xl mx-auto">
             {doctors.map((doc, i) => (
               <DoctorCard key={doc.id} doctor={doc} index={i} language={language} />
@@ -94,8 +95,8 @@ export default function Doctors() {
       </section>
 
       <CTASection
-        title="Find the Right Doctor for You"
-        subtitle="Book a consultation with any of our specialists and take the first step toward your best smile."
+        title={bilingual(language, 'اختر الطبيب المناسب لك', 'Find the Right Doctor for You')}
+        subtitle={bilingual(language, 'احجز استشارة مع أحد أطباء التخصص وابدأ أول خطوة نحو ابتسامة صحية.', 'Book a consultation with any of our specialists and take the first step toward your best smile.')}
       />
     </div>
   );

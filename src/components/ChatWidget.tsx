@@ -8,7 +8,9 @@ import {
   Stethoscope,
   Clock,
   Sparkles,
+  MessageCircle,
 } from 'lucide-react';
+import { useLanguage } from '../lib/language';
 
 type Message = {
   id: string;
@@ -63,6 +65,8 @@ function getBotResponse(text: string): string {
 }
 
 export default function ChatWidget() {
+  const { language } = useLanguage();
+  const isArabic = language === 'ar';
   const [isOpen, setIsOpen] = useState(false);
   const [messages, setMessages] = useState<Message[]>([welcomeMessage]);
   const [input, setInput] = useState('');
@@ -255,10 +259,10 @@ export default function ChatWidget() {
             </button>
             <div className="flex items-center gap-2 mb-1">
               <Sparkles className="w-4 h-4 text-primary-500" />
-              <span className="font-semibold text-sm text-neutral-900">Dr. Bright</span>
+              <span className="font-semibold text-sm text-neutral-900">{isArabic ? 'مساعد كونيكت' : 'Connect Assistant'}</span>
             </div>
             <p className="text-xs text-neutral-500 leading-relaxed">
-              Hi! Need help with a dental question? I'm here to chat!
+              {isArabic ? 'أهلاً بك، هل تحتاج مساعدة بخصوص أسنانك؟' : 'Need help with a dental question? I’m here to chat.'}
             </p>
           </div>
         )}
@@ -266,31 +270,13 @@ export default function ChatWidget() {
         <button
           onClick={() => setIsOpen(!isOpen)}
           className="relative w-16 h-16 rounded-full bg-gradient-to-br from-primary-500 to-primary-700 flex items-center justify-center shadow-2xl shadow-primary-600/30 hover:scale-105 transition-all duration-300 group"
-          aria-label="Open chat assistant"
+          aria-label={isArabic ? 'افتح المساعد' : 'Open chat assistant'}
         >
-          {/* Doctor Avatar SVG */}
+          {/* Simple clinic-branded chat icon */}
           {isOpen ? (
             <X className="w-7 h-7 text-white" />
           ) : (
-            <svg viewBox="0 0 64 64" className="w-10 h-10 group-hover:scale-110 transition-transform">
-              {/* Head */}
-              <circle cx="32" cy="26" r="16" fill="#FFD8B5" />
-              {/* Hair */}
-              <path d="M16 24 Q16 8 32 8 Q48 8 48 24 Q48 18 40 16 Q36 10 32 12 Q28 10 24 16 Q16 18 16 24 Z" fill="#3B2F2F" />
-              {/* Eyes */}
-              <circle cx="26" cy="26" r="2" fill="#1E293B" />
-              <circle cx="38" cy="26" r="2" fill="#1E293B" />
-              {/* Smile */}
-              <path d="M26 31 Q32 35 38 31" stroke="#C0563B" strokeWidth="2" strokeLinecap="round" fill="none" />
-              {/* Doctor coat */}
-              <path d="M14 48 Q14 42 22 40 L42 40 Q50 42 50 48 L50 62 L14 62 Z" fill="white" stroke="#E2E8F0" strokeWidth="1" />
-              {/* Stethoscope */}
-              <path d="M24 40 Q24 50 28 52 Q32 54 36 52 Q40 50 40 44" stroke="#0EA5E9" strokeWidth="2.5" fill="none" strokeLinecap="round" />
-              <circle cx="40" cy="46" r="3" fill="#0EA5E9" />
-              {/* Badge */}
-              <rect x="28" y="46" width="8" height="6" rx="1" fill="#00A3F1" />
-              <path d="M30 47 L31.5 49 L34 46.5" stroke="white" strokeWidth="1" fill="none" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+            <MessageCircle className="w-7 h-7 text-white group-hover:scale-105 transition-transform" strokeWidth={1.8} />
           )}
 
           {/* Pulsing ring */}
@@ -319,21 +305,15 @@ export default function ChatWidget() {
           <div className="bg-gradient-to-r from-primary-600 to-primary-700 px-5 py-4 flex items-center gap-3 flex-shrink-0">
             <div className="relative">
               <div className="w-11 h-11 rounded-full bg-white/20 flex items-center justify-center backdrop-blur-sm">
-                <svg viewBox="0 0 64 64" className="w-8 h-8">
-                  <circle cx="32" cy="26" r="16" fill="#FFD8B5" />
-                  <path d="M16 24 Q16 8 32 8 Q48 8 48 24 Q48 18 40 16 Q36 10 32 12 Q28 10 24 16 Q16 18 16 24 Z" fill="#3B2F2F" />
-                  <circle cx="26" cy="26" r="2" fill="#1E293B" />
-                  <circle cx="38" cy="26" r="2" fill="#1E293B" />
-                  <path d="M26 31 Q32 35 38 31" stroke="#C0563B" strokeWidth="2" strokeLinecap="round" fill="none" />
-                </svg>
+                <MessageCircle className="w-5 h-5 text-white" strokeWidth={1.8} />
               </div>
               <span className="absolute bottom-0 right-0 w-3 h-3 bg-accent-400 rounded-full border-2 border-primary-700" />
             </div>
             <div className="flex-1">
-              <h3 className="font-display font-bold text-white text-base">Dr. Bright</h3>
+              <h3 className="font-display font-bold text-white text-base">{isArabic ? 'مساعد كونيكت' : 'Connect Assistant'}</h3>
               <p className="text-xs text-primary-100 flex items-center gap-1">
                 <span className="w-1.5 h-1.5 bg-accent-400 rounded-full" />
-                Online — Virtual Dental Assistant
+                {isArabic ? 'مساعد العيادة الإلكتروني' : 'Online — Virtual Dental Assistant'}
               </p>
             </div>
             <button onClick={() => setIsOpen(false)} className="w-8 h-8 rounded-lg hover:bg-white/10 flex items-center justify-center transition-colors">
@@ -349,13 +329,7 @@ export default function ChatWidget() {
             {typing && (
               <div className="flex items-end gap-2">
                 <div className="w-8 h-8 rounded-full bg-primary-100 flex items-center justify-center flex-shrink-0">
-                  <svg viewBox="0 0 64 64" className="w-5 h-5">
-                    <circle cx="32" cy="26" r="16" fill="#FFD8B5" />
-                    <path d="M16 24 Q16 8 32 8 Q48 8 48 24 Q48 18 40 16 Q36 10 32 12 Q28 10 24 16 Q16 18 16 24 Z" fill="#3B2F2F" />
-                    <circle cx="26" cy="26" r="2" fill="#1E293B" />
-                    <circle cx="38" cy="26" r="2" fill="#1E293B" />
-                    <path d="M26 31 Q32 35 38 31" stroke="#C0563B" strokeWidth="2" strokeLinecap="round" fill="none" />
-                  </svg>
+                  <MessageCircle className="w-4 h-4 text-primary-600" strokeWidth={1.8} />
                 </div>
                 <div className="bg-white rounded-2xl rounded-bl-md px-4 py-3 shadow-sm border border-neutral-100">
                   <div className="flex gap-1">
@@ -475,13 +449,7 @@ function MessageBubble({ message }: { message: Message }) {
       {/* Avatar */}
       {!isUser && (
         <div className="w-8 h-8 rounded-full bg-primary-100 flex items-center justify-center flex-shrink-0">
-          <svg viewBox="0 0 64 64" className="w-5 h-5">
-            <circle cx="32" cy="26" r="16" fill="#FFD8B5" />
-            <path d="M16 24 Q16 8 32 8 Q48 8 48 24 Q48 18 40 16 Q36 10 32 12 Q28 10 24 16 Q16 18 16 24 Z" fill="#3B2F2F" />
-            <circle cx="26" cy="26" r="2" fill="#1E293B" />
-            <circle cx="38" cy="26" r="2" fill="#1E293B" />
-            <path d="M26 31 Q32 35 38 31" stroke="#C0563B" strokeWidth="2" strokeLinecap="round" fill="none" />
-          </svg>
+          <MessageCircle className="w-4 h-4 text-primary-600" strokeWidth={1.8} />
         </div>
       )}
 
