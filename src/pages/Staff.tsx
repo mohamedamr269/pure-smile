@@ -1,0 +1,1282 @@
+import { useEffect, useState, useCallback, useMemo } from 'react';
+import {
+  Calendar,
+  Clock,
+  UserCheck,
+  Stethoscope,
+  CheckCircle2,
+  XCircle,
+  AlertCircle,
+  Loader2,
+  LogOut,
+  Plus,
+  Trash2,
+  Phone,
+  ShieldCheck,
+  KeyRound,
+} from 'lucide-react';
+import { supabase, isDemoMode } from '../lib/supabase';
+import { useLanguage, bilingual } from '../lib/language';
+import PageHero from '../components/PageHero';
+
+type StaffMember = {
+  user_id: string;
+  display_name: string;
+  is_active: boolean;
+};
+
+type DoctorRow = {
+  slug: string;
+  name_ar: string;
+  name_en: string;
+  is_active: boolean;
+};
+
+type ServiceRow = {
+  slug: string;
+  name_ar: string;
+  name_en: string;
+  duration_minutes: number | null;
+  buffer_minutes: number | null;
+  is_active: boolean;
+};
+
+type WeeklyHourRow = {
+  id: string;
+  doctor_slug: string;
+  weekday: number;
+  starts_at_local: string;
+  ends_at_local: string;
+};
+
+type ScheduleExceptionRow = {
+  id: string;
+  doctor_slug: string;
+  exception_date: string;
+  kind: 'closed' | 'hours';
+  starts_at_local: string | null;
+  ends_at_local: string | null;
+  reason_ar: string;
+  reason_en: string;
+};
+
+type AppointmentRow = {
+  id: string;
+  doctor: string;
+  service: string;
+  appointment_date: string;
+  appointment_time: string;
+  starts_at: string | null;
+  duration_minutes: number | null;
+  buffer_minutes: number | null;
+  full_name: string;
+  phone: string;
+  email: string | null;
+  notes: string | null;
+  status: 'pending' | 'confirmed' | 'cancelled' | 'completed';
+  needs_reconciliation: boolean;
+  created_at: string;
+};
+
+const WEEKDAYS = [
+  { val: 0, ar: 'الأحد', en: 'Sunday' },
+  { val: 1, ar: 'الإثنين', en: 'Monday' },
+  { val: 2, ar: 'الثلاثاء', en: 'Tuesday' },
+  { val: 3, ar: 'الأربعاء', en: 'Wednesday' },
+  { val: 4, ar: 'الخميس', en: 'Thursday' },
+  { val: 5, ar: 'الجمعة', en: 'Friday' },
+  { val: 6, ar: 'السبت', en: 'Saturday' },
+];
+
+export default function Staff() {
+  const { language } = useLanguage();
+  const english = language === 'en';
+
+  const [authChecking, setAuthChecking] = useState(true);
+  const [sessionUser, setSessionUser] = useState<string | null>(null);
+  const [isStaffAuthorized, setIsStaffAuthorized] = useState(false);
+  const [staffInfo, setStaffInfo] = useState<StaffMember | null>(null);
+
+  // Sign-in form state
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  // Tab navigation
+  const [currentTab, setCurrentTab] = useState<'appointments' | 'weekly' | 'exceptions' | 'services'>('appointments');
+
+  // Shared clinic state
+  const [doctors, setDoctors] = useState<DoctorRow[]>([]);
+  const [services, setServices] = useState<ServiceRow[]>([]);
+  const [doctorServices, setDoctorServices] = useState<{ doctor_slug: string; service_slug: string }[]>([]);
+
+  // Appointments tab state
+  const [appointments, setAppointments] = useState<AppointmentRow[]>([]);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'confirmed' | 'cancelled' | 'completed'>('all');
+  const [loadingData, setLoadingData] = useState(false);
+
+  // Selected doctor for hours/exceptions
+  const [selectedDoctorSlug, setSelectedDoctorSlug] = useState<string>('');
+  const [weeklyHours, setWeeklyHours] = useState<WeeklyHourRow[]>([]);
+  const [exceptions, setExceptions] = useState<ScheduleExceptionRow[]>([]);
+
+  // Add weekly hours form
+  const [newWeekday, setNewWeekday] = useState<number>(0);
+  const [newStartsAt, setNewStartsAt] = useState('09:00');
+  const [newEndsAt, setNewEndsAt] = useState('17:00');
+
+  // Add exception form
+  const [newExDate, setNewExDate] = useState('');
+  const [newExKind, setNewExKind] = useState<'closed' | 'hours'>('closed');
+  const [newExStartsAt, setNewExStartsAt] = useState('10:00');
+  const [newExEndsAt, setNewExEndsAt] = useState('14:00');
+  const [newExReasonAr, setNewExReasonAr] = useState('');
+  const [newExReasonEn, setNewExReasonEn] = useState('');
+
+  // Status message
+  const [bannerMessage, setBannerMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Check auth & staff role
+  const checkStaffStatus = useCallback(async () => {
+    if (isDemoMode || !supabase) {
+      setAuthChecking(false);
+      return;
+    }
+
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const user = sessionData?.session?.user;
+      if (!user) {
+        setSessionUser(null);
+        setIsStaffAuthorized(false);
+        setStaffInfo(null);
+        setAuthChecking(false);
+        return;
+      }
+
+      setSessionUser(user.email || user.id);
+
+      // Verify staff role in staff_members
+      const { data: staffData, error: staffError } = await supabase
+        .from('staff_members')
+        .select('*')
+        .eq('user_id', user.id)
+        .eq('is_active', true)
+        .maybeSingle();
+
+      if (staffError || !staffData) {
+        setIsStaffAuthorized(false);
+        setStaffInfo(null);
+      } else {
+        setIsStaffAuthorized(true);
+        setStaffInfo(staffData);
+      }
+    } catch (e) {
+      console.error('Staff auth check error:', e);
+      setIsStaffAuthorized(false);
+    } finally {
+      setAuthChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    checkStaffStatus();
+  }, [checkStaffStatus]);
+
+  // Load clinic data once staff authorized
+  const loadDashboardData = useCallback(async () => {
+    if (!supabase || !isStaffAuthorized) return;
+    setLoadingData(true);
+    try {
+      const [docRes, srvRes, dsRes, apptRes, whRes, exRes] = await Promise.all([
+        supabase.from('doctors').select('*').order('name_en'),
+        supabase.from('services').select('*').order('name_en'),
+        supabase.from('doctor_services').select('*'),
+        supabase.from('appointments').select('*').order('starts_at', { ascending: false, nullsFirst: false }),
+        supabase.from('doctor_weekly_hours').select('*').order('weekday'),
+        supabase.from('schedule_exceptions').select('*').order('exception_date', { ascending: false }),
+      ]);
+
+      if (docRes.data) {
+        setDoctors(docRes.data);
+        if (!selectedDoctorSlug && docRes.data.length > 0) {
+          setSelectedDoctorSlug(docRes.data[0].slug);
+        }
+      }
+      if (srvRes.data) setServices(srvRes.data);
+      if (dsRes.data) setDoctorServices(dsRes.data);
+      if (apptRes.data) setAppointments(apptRes.data);
+      if (whRes.data) setWeeklyHours(whRes.data);
+      if (exRes.data) setExceptions(exRes.data);
+    } catch (e) {
+      console.error('Error loading dashboard data:', e);
+      setBannerMessage({
+        type: 'error',
+        text: bilingual(language, 'حدث خطأ أثناء تحميل بيانات لوحة التحكم.', 'Failed to load dashboard data.'),
+      });
+    } finally {
+      setLoadingData(false);
+    }
+  }, [isStaffAuthorized, selectedDoctorSlug, language]);
+
+  useEffect(() => {
+    if (isStaffAuthorized) {
+      loadDashboardData();
+    }
+  }, [isStaffAuthorized, loadDashboardData]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supabase) return;
+    setLoginLoading(true);
+    setLoginError(null);
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: loginEmail,
+        password: loginPassword,
+      });
+      if (error) throw error;
+      if (data.session) {
+        await checkStaffStatus();
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Login failed';
+      setLoginError(msg);
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+    setIsStaffAuthorized(false);
+    setSessionUser(null);
+    setStaffInfo(null);
+  };
+
+  // Appointment Status Update
+  const updateAppointmentStatus = async (id: string, newStatus: 'confirmed' | 'cancelled' | 'completed') => {
+    if (!supabase) return;
+    try {
+      const { error } = await supabase.from('appointments').update({ status: newStatus }).eq('id', id);
+      if (error) throw error;
+      setAppointments((prev) =>
+        prev.map((a) => (a.id === id ? { ...a, status: newStatus } : a)),
+      );
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, `تم تحديث حالة الموعد إلى ${newStatus}.`, `Appointment updated to ${newStatus}.`),
+      });
+    } catch (err) {
+      console.error('Update appointment status error:', err);
+      setBannerMessage({
+        type: 'error',
+        text: bilingual(language, 'فشل تحديث حالة الموعد.', 'Failed to update appointment status.'),
+      });
+    }
+  };
+
+  // Weekly Hours Actions
+  const handleAddWeeklyHour = async () => {
+    if (!supabase || !selectedDoctorSlug) return;
+    try {
+      const { data, error } = await supabase
+        .from('doctor_weekly_hours')
+        .insert({
+          doctor_slug: selectedDoctorSlug,
+          weekday: newWeekday,
+          starts_at_local: newStartsAt,
+          ends_at_local: newEndsAt,
+        })
+        .select()
+        .single();
+      if (error) throw error;
+      if (data) setWeeklyHours((prev) => [...prev, data]);
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, 'تمت إضافة ساعات العمل بنجاح.', 'Weekly hours added successfully.'),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error adding weekly hours';
+      setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  const handleDeleteWeeklyHour = async (id: string) => {
+    if (!supabase) return;
+    try {
+      const { error } = await supabase.from('doctor_weekly_hours').delete().eq('id', id);
+      if (error) throw error;
+      setWeeklyHours((prev) => prev.filter((h) => h.id !== id));
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, 'تم حذف ساعات العمل.', 'Weekly hours deleted.'),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error deleting weekly hours';
+      setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  // Schedule Exception Actions
+  const handleAddException = async () => {
+    if (!supabase || !selectedDoctorSlug || !newExDate) return;
+    try {
+      const { data, error } = await supabase
+        .from('schedule_exceptions')
+        .upsert(
+          {
+            doctor_slug: selectedDoctorSlug,
+            exception_date: newExDate,
+            kind: newExKind,
+            starts_at_local: newExKind === 'hours' ? newExStartsAt : null,
+            ends_at_local: newExKind === 'hours' ? newExEndsAt : null,
+            reason_ar: newExReasonAr,
+            reason_en: newExReasonEn,
+          },
+          { onConflict: 'doctor_slug,exception_date' },
+        )
+        .select()
+        .single();
+      if (error) throw error;
+      if (data) {
+        setExceptions((prev) => [
+          data,
+          ...prev.filter(
+            (e) => !(e.doctor_slug === selectedDoctorSlug && e.exception_date === newExDate),
+          ),
+        ]);
+      }
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, 'تم حفظ استثناء اليوم بنجاح.', 'Schedule exception saved.'),
+      });
+      setNewExDate('');
+      setNewExReasonAr('');
+      setNewExReasonEn('');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error adding exception';
+      setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  const handleDeleteException = async (id: string) => {
+    if (!supabase) return;
+    try {
+      const { error } = await supabase.from('schedule_exceptions').delete().eq('id', id);
+      if (error) throw error;
+      setExceptions((prev) => prev.filter((e) => e.id !== id));
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, 'تم حذف الاستثناء.', 'Exception deleted.'),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error deleting exception';
+      setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  // Service Configuration (duration, buffer, eligibility)
+  const handleSaveService = async (service: ServiceRow) => {
+    if (!supabase) return;
+    try {
+      const { error } = await supabase
+        .from('services')
+        .update({
+          duration_minutes: service.duration_minutes,
+          buffer_minutes: service.buffer_minutes,
+        })
+        .eq('slug', service.slug);
+      if (error) throw error;
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(
+          language,
+          `تم حفظ إعدادات الخدمة: ${service.name_ar}`,
+          `Saved settings for: ${service.name_en}`,
+        ),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error saving service';
+      setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  const toggleDoctorService = async (doctorSlug: string, serviceSlug: string, isAssigned: boolean) => {
+    if (!supabase) return;
+    try {
+      if (isAssigned) {
+        const { error } = await supabase
+          .from('doctor_services')
+          .delete()
+          .match({ doctor_slug: doctorSlug, service_slug: serviceSlug });
+        if (error) throw error;
+        setDoctorServices((prev) =>
+          prev.filter((ds) => !(ds.doctor_slug === doctorSlug && ds.service_slug === serviceSlug)),
+        );
+      } else {
+        const { error } = await supabase
+          .from('doctor_services')
+          .insert({ doctor_slug: doctorSlug, service_slug: serviceSlug });
+        if (error) throw error;
+        setDoctorServices((prev) => [...prev, { doctor_slug: doctorSlug, service_slug: serviceSlug }]);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error updating doctor eligibility';
+      setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  // Filtered appointments
+  const filteredAppointments = useMemo(() => {
+    if (statusFilter === 'all') return appointments;
+    return appointments.filter((a) => a.status === statusFilter);
+  }, [appointments, statusFilter]);
+
+  // Filtered doctor hours and exceptions
+  const currentDoctorWeekly = useMemo(() => {
+    return weeklyHours.filter((h) => h.doctor_slug === selectedDoctorSlug);
+  }, [weeklyHours, selectedDoctorSlug]);
+
+  const currentDoctorExceptions = useMemo(() => {
+    return exceptions.filter((e) => e.doctor_slug === selectedDoctorSlug);
+  }, [exceptions, selectedDoctorSlug]);
+
+  return (
+    <div className="pt-16 lg:pt-20 min-h-screen bg-neutral-100 pb-16">
+      <PageHero
+        title={bilingual(language, 'لوحة إدارة العيادة والمواعيد', 'Clinic & Staff Management')}
+        subtitle={bilingual(
+          language,
+          'إدارة المواعيد المؤكدة، ساعات العمل الأسبوعية، الاستثناءات، وتأهيل الأطباء للخدمات.',
+          'Manage confirmed visits, recurring weekly hours, date exceptions, and doctor-service eligibility.',
+        )}
+        crumbs={[
+          { label: bilingual(language, 'الرئيسية', 'Home'), path: '/' },
+          { label: bilingual(language, 'لوحة الموظفين', 'Staff') },
+        ]}
+      />
+
+      <div className="container-page py-8">
+        {/* Banner Alert */}
+        {bannerMessage && (
+          <div
+            className={`p-4 mb-6 rounded-xl text-sm flex items-center justify-between border ${
+              bannerMessage.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {bannerMessage.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              )}
+              <span>{bannerMessage.text}</span>
+            </div>
+            <button
+              onClick={() => setBannerMessage(null)}
+              className="text-xs font-semibold opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        {/* Auth Check Spinner */}
+        {authChecking ? (
+          <div className="card p-12 text-center flex flex-col items-center justify-center gap-3">
+            <Loader2 className="w-8 h-8 text-primary-600 animate-spin" />
+            <p className="text-neutral-500 text-sm">
+              {bilingual(language, 'جارٍ التحقق من صلاحيات الموظف...', 'Checking staff authorization...')}
+            </p>
+          </div>
+        ) : isDemoMode || !supabase ? (
+          /* Safe Unconfigured State */
+          <div className="card p-8 sm:p-10 max-w-xl mx-auto text-center border-amber-200 bg-amber-50/50">
+            <ShieldCheck className="w-12 h-12 text-amber-600 mx-auto mb-4" />
+            <h3 className="text-xl font-bold text-neutral-900 mb-2">
+              {bilingual(language, 'يلزم ربط قاعدة بيانات الموظفين', 'Backend Authentication Required')}
+            </h3>
+            <p className="text-neutral-600 text-sm leading-relaxed mb-6">
+              {bilingual(
+                language,
+                'لوحة إدارة المواعيد وجدول العمل مخصصة لموظفي العيادة المصرح لهم فقط وتعتمد على مصادقة Supabase. في بيئة التشغيل، يجب ضبط المتغيرات VITE_SUPABASE_URL و VITE_SUPABASE_ANON_KEY وإضافة حساب الموظف في جدول staff_members.',
+                'The staff scheduling portal is restricted to authorized clinic employees and uses Supabase authentication. In production, configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, and ensure employee accounts are registered in the staff_members table.',
+              )}
+            </p>
+            <div className="text-left bg-white p-4 rounded-xl border border-amber-200 text-xs font-mono text-neutral-800 space-y-1 mb-6">
+              <p># Required deployment secrets:</p>
+              <p>VITE_SUPABASE_URL=https://your-project.supabase.co</p>
+              <p>VITE_SUPABASE_ANON_KEY=eyJ...</p>
+              <p># Register authorized employee in SQL:</p>
+              <p>insert into public.staff_members (user_id, display_name)</p>
+              <p>values ('user-uuid', 'Staff Member');</p>
+            </div>
+          </div>
+        ) : !isStaffAuthorized ? (
+          /* Staff Login Form */
+          <div className="card p-8 sm:p-10 max-w-md mx-auto">
+            <div className="text-center mb-6">
+              <div className="w-12 h-12 rounded-2xl bg-primary-100 flex items-center justify-center mx-auto mb-3">
+                <KeyRound className="w-6 h-6 text-primary-600" />
+              </div>
+              <h3 className="font-display font-bold text-xl text-neutral-900">
+                {bilingual(language, 'تسجيل دخول موظفي العيادة', 'Clinic Staff Sign In')}
+              </h3>
+              <p className="text-neutral-500 text-xs mt-1">
+                {bilingual(
+                  language,
+                  'أدخل بيانات حساب الموظف للوصول إلى لوحة إدارة المواعيد والجداول.',
+                  'Enter employee credentials to manage schedules and bookings.',
+                )}
+              </p>
+            </div>
+
+            {sessionUser && (
+              <div className="p-3 mb-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                {bilingual(
+                  language,
+                  `أنت مسجل بحساب (${sessionUser}) لكنه غير مدرج ضمن جدول الموظفين المصرح لهم (staff_members).`,
+                  `Signed in as (${sessionUser}) but this account is not registered in the staff_members table.`,
+                )}
+              </div>
+            )}
+
+            {loginError && (
+              <div className="p-3 mb-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                <span>{loginError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div>
+                <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
+                  {bilingual(language, 'البريد الإلكتروني', 'Email')}
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={loginEmail}
+                  onChange={(e) => setLoginEmail(e.target.value)}
+                  placeholder="staff@clinicconnect.eg"
+                  className="input-field text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
+                  {bilingual(language, 'كلمة المرور', 'Password')}
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="input-field text-sm"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loginLoading}
+                className="btn-primary w-full py-2.5 text-sm disabled:opacity-50"
+              >
+                {loginLoading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    {bilingual(language, 'جارٍ التحقق...', 'Signing in...')}
+                  </>
+                ) : (
+                  bilingual(language, 'تسجيل الدخول', 'Sign In')
+                )}
+              </button>
+
+              {sessionUser && (
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="btn-outline w-full py-2 text-xs text-neutral-600"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  {bilingual(language, 'تسجيل الخروج', 'Sign Out')}
+                </button>
+              )}
+            </form>
+          </div>
+        ) : (
+          /* Authenticated Staff Portal */
+          <div className="space-y-6">
+            {/* Staff Header bar */}
+            <div className="card p-4 sm:p-5 flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-accent-100 flex items-center justify-center text-accent-700">
+                  <UserCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-semibold text-neutral-900 text-sm sm:text-base">
+                    {staffInfo?.display_name || sessionUser}
+                  </h3>
+                  <span className="text-xs text-emerald-600 font-medium flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {bilingual(language, 'حساب موظف معتمد', 'Authorized Staff Member')}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={loadDashboardData}
+                  disabled={loadingData}
+                  className="btn-outline text-xs py-2 px-3"
+                >
+                  <Loader2 className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} />
+                  {bilingual(language, 'تحديث البيانات', 'Refresh')}
+                </button>
+                <button
+                  onClick={handleSignOut}
+                  className="btn-outline text-xs py-2 px-3 text-red-600 hover:text-red-700 hover:border-red-200"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  {bilingual(language, 'تسجيل الخروج', 'Sign Out')}
+                </button>
+              </div>
+            </div>
+
+            {/* Navigation Tabs */}
+            <div className="flex border-b border-neutral-200 bg-white rounded-t-2xl px-4 overflow-x-auto">
+              {[
+                { id: 'appointments', labelAr: 'المواعيد والحجوزات', labelEn: 'Appointments', icon: Calendar },
+                { id: 'weekly', labelAr: 'ساعات العمل الأسبوعية', labelEn: 'Weekly Hours', icon: Clock },
+                { id: 'exceptions', labelAr: 'الاستثناءات والإجازات', labelEn: 'Schedule Exceptions', icon: ShieldCheck },
+                { id: 'services', labelAr: 'الخدمات والتأهيل والمدد', labelEn: 'Services & Durations', icon: Stethoscope },
+              ].map((tab) => {
+                const Icon = tab.icon;
+                const active = currentTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setCurrentTab(tab.id as typeof currentTab)}
+                    className={`flex items-center gap-2 py-4 px-4 text-sm font-semibold border-b-2 transition-all whitespace-nowrap ${
+                      active
+                        ? 'border-primary-600 text-primary-700'
+                        : 'border-transparent text-neutral-500 hover:text-neutral-800'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                    <span>{bilingual(language, tab.labelAr, tab.labelEn)}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* TAB 1: Appointments List */}
+            {currentTab === 'appointments' && (
+              <div className="card p-6 rounded-t-none space-y-5 animate-fade-in">
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-neutral-100 pb-4">
+                  <h4 className="font-bold text-neutral-900 text-base">
+                    {bilingual(language, 'قائمة المواعيد', 'Appointment Roster')}
+                  </h4>
+                  <div className="flex items-center gap-1.5 bg-neutral-100 p-1 rounded-xl text-xs">
+                    {(['all', 'confirmed', 'cancelled', 'completed'] as const).map((s) => (
+                      <button
+                        key={s}
+                        onClick={() => setStatusFilter(s)}
+                        className={`px-3 py-1.5 rounded-lg capitalize font-medium transition-all ${
+                          statusFilter === s
+                            ? 'bg-white shadow text-neutral-900 font-semibold'
+                            : 'text-neutral-500 hover:text-neutral-800'
+                        }`}
+                      >
+                        {bilingual(
+                          language,
+                          s === 'all'
+                            ? 'الكل'
+                            : s === 'confirmed'
+                              ? 'المؤكدة'
+                              : s === 'cancelled'
+                                ? 'الملغاة'
+                                : 'المكتملة',
+                          s,
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {filteredAppointments.length === 0 ? (
+                  <p className="text-center py-8 text-neutral-400 text-sm">
+                    {bilingual(language, 'لا توجد مواعيد مسجلة ضمن هذا التصنيف.', 'No appointments in this category.')}
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left rtl:text-right text-xs">
+                      <thead className="bg-neutral-50 text-neutral-500 uppercase font-semibold">
+                        <tr>
+                          <th className="p-3">{bilingual(language, 'المريض', 'Patient')}</th>
+                          <th className="p-3">{bilingual(language, 'التاريخ والوقت (القاهرة)', 'Date & Time')}</th>
+                          <th className="p-3">{bilingual(language, 'الطبيب والخدمة', 'Doctor & Service')}</th>
+                          <th className="p-3">{bilingual(language, 'الحالة', 'Status')}</th>
+                          <th className="p-3 text-center">{bilingual(language, 'إجراءات الموظف', 'Staff Actions')}</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-100">
+                        {filteredAppointments.map((a) => (
+                          <tr key={a.id} className="hover:bg-neutral-50/80">
+                            <td className="p-3 font-medium text-neutral-900">
+                              <div>{a.full_name}</div>
+                              <div className="text-neutral-400 font-normal">{a.phone}</div>
+                              {a.email && <div className="text-neutral-400 font-normal">{a.email}</div>}
+                              {a.needs_reconciliation && (
+                                <div
+                                  className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-semibold max-w-full"
+                                  title={bilingual(
+                                    language,
+                                    'موعد قديم لم يمكن ربطه إلكترونياً؛ راجعه مع إدارة العيادة قبل اعتماده.',
+                                    'Legacy appointment that could not be mapped automatically; review manually before trusting it.',
+                                  )}
+                                >
+                                  <AlertCircle className="w-3 h-3 flex-shrink-0" />
+                                  <span className="truncate">
+                                    {bilingual(
+                                      language,
+                                      'يحتاج مراجعة يدوية',
+                                      'Needs manual review',
+                                    )}
+                                  </span>
+                                </div>
+                              )}
+                            </td>
+                            <td className="p-3 text-neutral-700">
+                              <div className="font-semibold">{a.appointment_date}</div>
+                              <div>{a.appointment_time}</div>
+                            </td>
+                            <td className="p-3 text-neutral-700">
+                              <div className="font-medium text-neutral-900">{a.doctor}</div>
+                              <div className="text-neutral-500">{a.service}</div>
+                            </td>
+                            <td className="p-3">
+                              <span
+                                className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                                  a.status === 'confirmed'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : a.status === 'cancelled'
+                                      ? 'bg-red-100 text-red-800'
+                                      : a.status === 'completed'
+                                        ? 'bg-primary-100 text-primary-800'
+                                        : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {a.status}
+                              </span>
+                            </td>
+                            <td className="p-3">
+                              <div className="flex items-center justify-center gap-1.5">
+                                {a.status === 'confirmed' && (
+                                  <>
+                                    <button
+                                      onClick={() => updateAppointmentStatus(a.id, 'completed')}
+                                      title={bilingual(language, 'اكتمال الزيارة', 'Mark Completed')}
+                                      className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                                    >
+                                      <CheckCircle2 className="w-4 h-4" />
+                                    </button>
+                                    <button
+                                      onClick={() => updateAppointmentStatus(a.id, 'cancelled')}
+                                      title={bilingual(language, 'إلغاء الموعد', 'Cancel Appointment')}
+                                      className="p-1.5 rounded-lg bg-red-50 text-red-700 hover:bg-red-100"
+                                    >
+                                      <XCircle className="w-4 h-4" />
+                                    </button>
+                                  </>
+                                )}
+                                <a
+                                  href={`tel:${a.phone.replace(/[^+\d]/g, '')}`}
+                                  title={bilingual(language, 'اتصال بالمريض', 'Call Patient')}
+                                  className="p-1.5 rounded-lg bg-neutral-100 text-neutral-700 hover:bg-neutral-200"
+                                >
+                                  <Phone className="w-4 h-4" />
+                                </a>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* TAB 2: Doctor Weekly Hours */}
+            {currentTab === 'weekly' && (
+              <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
+                {/* Doctor Picker */}
+                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-neutral-100 pb-4">
+                  <div className="flex items-center gap-3">
+                    <label className="text-xs font-semibold text-neutral-700">
+                      {bilingual(language, 'اختر الطبيب:', 'Select Doctor:')}
+                    </label>
+                    <select
+                      value={selectedDoctorSlug}
+                      onChange={(e) => setSelectedDoctorSlug(e.target.value)}
+                      className="input-field py-1.5 text-xs max-w-xs"
+                    >
+                      {doctors.map((d) => (
+                        <option key={d.slug} value={d.slug}>
+                          {english ? d.name_en : d.name_ar}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Add Weekly Hour Row */}
+                <div className="bg-neutral-50 p-4 rounded-xl border border-neutral-200 space-y-3">
+                  <h5 className="font-semibold text-xs text-neutral-800">
+                    {bilingual(language, 'إضافة فترة عمل جديدة لهذا الطبيب', 'Add Recurring Weekly Working Window')}
+                  </h5>
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'اليوم', 'Day of Week')}
+                      </label>
+                      <select
+                        value={newWeekday}
+                        onChange={(e) => setNewWeekday(parseInt(e.target.value, 10))}
+                        className="input-field py-1.5 text-xs"
+                      >
+                        {WEEKDAYS.map((w) => (
+                          <option key={w.val} value={w.val}>
+                            {english ? w.en : w.ar}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'بداية الوردية', 'Shift Start')}
+                      </label>
+                      <input
+                        type="time"
+                        value={newStartsAt}
+                        onChange={(e) => setNewStartsAt(e.target.value)}
+                        className="input-field py-1.5 text-xs"
+                      >
+                      </input>
+                    </div>
+
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'نهاية الوردية', 'Shift End')}
+                      </label>
+                      <input
+                        type="time"
+                        value={newEndsAt}
+                        onChange={(e) => setNewEndsAt(e.target.value)}
+                        className="input-field py-1.5 text-xs"
+                      >
+                      </input>
+                    </div>
+
+                    <div className="flex items-end">
+                      <button
+                        onClick={handleAddWeeklyHour}
+                        className="btn-primary w-full py-1.5 text-xs flex items-center justify-center gap-1"
+                      >
+                        <Plus className="w-4 h-4" />
+                        {bilingual(language, 'إضافة الفترة', 'Add Window')}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Existing Hours */}
+                <div>
+                  <h5 className="font-bold text-neutral-900 text-sm mb-3">
+                    {bilingual(language, 'ساعات العمل المسجلة', 'Current Weekly Hours')}
+                  </h5>
+                  {currentDoctorWeekly.length === 0 ? (
+                    <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs text-center">
+                      {bilingual(
+                        language,
+                        'لا توجد ساعات عمل مسجلة لهذا الطبيب. يبقى الحجز التلقائي معطلاً حتى يتم إدخال ساعات عمل صالحة.',
+                        'No weekly hours configured for this doctor. Automatic booking remains disabled until valid hours are entered.',
+                      )}
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left rtl:text-right text-xs">
+                        <thead className="bg-neutral-50 text-neutral-500 uppercase">
+                          <tr>
+                            <th className="p-3">{bilingual(language, 'اليوم', 'Day')}</th>
+                            <th className="p-3">{bilingual(language, 'من (توقيت محلي)', 'Start Time')}</th>
+                            <th className="p-3">{bilingual(language, 'إلى (توقيت محلي)', 'End Time')}</th>
+                            <th className="p-3 text-center">{bilingual(language, 'إجراء', 'Action')}</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-neutral-100">
+                          {currentDoctorWeekly.map((h) => {
+                            const dayObj = WEEKDAYS.find((w) => w.val === h.weekday);
+                            return (
+                              <tr key={h.id}>
+                                <td className="p-3 font-semibold text-neutral-800">
+                                  {english ? dayObj?.en : dayObj?.ar}
+                                </td>
+                                <td className="p-3 text-neutral-700">{h.starts_at_local}</td>
+                                <td className="p-3 text-neutral-700">{h.ends_at_local}</td>
+                                <td className="p-3 text-center">
+                                  <button
+                                    onClick={() => handleDeleteWeeklyHour(h.id)}
+                                    className="p-1.5 rounded-lg bg-red-50 text-red-600 hover:bg-red-100"
+                                    title={bilingual(language, 'حذف', 'Delete')}
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 3: Schedule Exceptions */}
+            {currentTab === 'exceptions' && (
+              <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
+                {/* Doctor Picker */}
+                <div className="flex items-center gap-3 border-b border-neutral-100 pb-4">
+                  <label className="text-xs font-semibold text-neutral-700">
+                    {bilingual(language, 'اختر الطبيب:', 'Select Doctor:')}
+                  </label>
+                  <select
+                    value={selectedDoctorSlug}
+                    onChange={(e) => setSelectedDoctorSlug(e.target.value)}
+                    className="input-field py-1.5 text-xs max-w-xs"
+                  >
+                    {doctors.map((d) => (
+                      <option key={d.slug} value={d.slug}>
+                        {english ? d.name_en : d.name_ar}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Add Exception Form */}
+                <div className="bg-neutral-50 p-4 rounded-xl border border-neutral-200 space-y-3">
+                  <h5 className="font-semibold text-xs text-neutral-800">
+                    {bilingual(language, 'إضافة استثناء أو إجازة لطبيب', 'Add Date-Specific Exception / Closure')}
+                  </h5>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'التاريخ', 'Date')}
+                      </label>
+                      <input
+                        type="date"
+                        value={newExDate}
+                        onChange={(e) => setNewExDate(e.target.value)}
+                        className="input-field py-1.5 text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'النوع', 'Kind')}
+                      </label>
+                      <select
+                        value={newExKind}
+                        onChange={(e) => setNewExKind(e.target.value as 'closed' | 'hours')}
+                        className="input-field py-1.5 text-xs"
+                      >
+                        <option value="closed">{bilingual(language, 'إغلاق كامل (إجازة)', 'Full Day Closure')}</option>
+                        <option value="hours">{bilingual(language, 'ساعات مخصصة لهذا اليوم', 'Custom Adjusted Hours')}</option>
+                      </select>
+                    </div>
+
+                    {newExKind === 'hours' && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="text-xs text-neutral-500 mb-1 block">
+                            {bilingual(language, 'من', 'From')}
+                          </label>
+                          <input
+                            type="time"
+                            value={newExStartsAt}
+                            onChange={(e) => setNewExStartsAt(e.target.value)}
+                            className="input-field py-1.5 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-xs text-neutral-500 mb-1 block">
+                            {bilingual(language, 'إلى', 'To')}
+                          </label>
+                          <input
+                            type="time"
+                            value={newExEndsAt}
+                            onChange={(e) => setNewExEndsAt(e.target.value)}
+                            className="input-field py-1.5 text-xs"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'سبب الاستثناء (عربي)', 'Reason (Arabic)')}
+                      </label>
+                      <input
+                        type="text"
+                        value={newExReasonAr}
+                        onChange={(e) => setNewExReasonAr(e.target.value)}
+                        placeholder="إجازة سنوية / مؤتمر طبي"
+                        className="input-field py-1.5 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'سبب الاستثناء (إنجليزي)', 'Reason (English)')}
+                      </label>
+                      <input
+                        type="text"
+                        value={newExReasonEn}
+                        onChange={(e) => setNewExReasonEn(e.target.value)}
+                        placeholder="Annual leave / Medical conference"
+                        className="input-field py-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    onClick={handleAddException}
+                    disabled={!newExDate}
+                    className="btn-primary py-1.5 px-4 text-xs flex items-center gap-1 disabled:opacity-40"
+                  >
+                    <Plus className="w-4 h-4" />
+                    {bilingual(language, 'حفظ الاستثناء', 'Save Exception')}
+                  </button>
+                </div>
+
+                {/* Existing Exceptions */}
+                <div>
+                  <h5 className="font-bold text-neutral-900 text-sm mb-3">
+                    {bilingual(language, 'الاستثناءات المسجلة لهذا الطبيب', 'Registered Schedule Exceptions')}
+                  </h5>
+                  {currentDoctorExceptions.length === 0 ? (
+                    <p className="text-neutral-400 text-xs py-4">
+                      {bilingual(language, 'لا توجد استثناءات مسجلة.', 'No exceptions configured.')}
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left rtl:text-right text-xs">
+                        <thead className="bg-neutral-50 text-neutral-500 uppercase">
+                          <tr>
+                            <th className="p-3">{bilingual(language, 'التاريخ', 'Date')}</th>
+                            <th className="p-3">{bilingual(language, 'النوع', 'Kind')}</th>
+                            <th className="p-3">{bilingual(language, 'التوقيت', 'Times')}</th>
+                            <th className="p-3">{bilingual(language, 'السبب', 'Reason')}</th>
+                            <th className="p-3 text-center">{bilingual(language, 'إجراء', 'Action')}</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-neutral-100">
+                          {currentDoctorExceptions.map((ex) => (
+                            <tr key={ex.id}>
+                              <td className="p-3 font-semibold text-neutral-900">{ex.exception_date}</td>
+                              <td className="p-3">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-xs font-semibold ${
+                                    ex.kind === 'closed'
+                                      ? 'bg-red-100 text-red-800'
+                                      : 'bg-primary-100 text-primary-800'
+                                  }`}
+                                >
+                                  {ex.kind === 'closed' ? 'Closed' : 'Custom Hours'}
+                                </span>
+                              </td>
+                              <td className="p-3 text-neutral-600">
+                                {ex.kind === 'closed'
+                                  ? '-'
+                                  : `${ex.starts_at_local} - ${ex.ends_at_local}`}
+                              </td>
+                              <td className="p-3 text-neutral-600">
+                                {english ? ex.reason_en || ex.reason_ar : ex.reason_ar || ex.reason_en || '-'}
+                              </td>
+                              <td className="p-3 text-center">
+                                <button
+                                  onClick={() => handleDeleteException(ex.id)}
+                                  className="p-1.5 rounded-lg bg-red-50 text-red-600 hover:bg-red-100"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 4: Services Durations, Buffers & Doctor Eligibility */}
+            {currentTab === 'services' && (
+              <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
+                <div>
+                  <h4 className="font-bold text-neutral-900 text-base mb-1">
+                    {bilingual(language, 'إعدادات الخدمات وتأهيل الأطباء', 'Service Durations & Doctor Eligibility')}
+                  </h4>
+                  <p className="text-xs text-neutral-500 mb-4">
+                    {bilingual(
+                      language,
+                      'حدد مدة كل خدمة بالدقائق وفترة الفاصل (Buffer). الخدمات التي لا تحتوي على مدة محددة يتم تعطيل حجزها الإلكتروني تلقائياً. كما يمكنك تحديد أي الأطباء يقدم هذه الخدمة.',
+                      'Configure service duration and post-service buffer in minutes. Services without a duration cannot be booked online. Check boxes to assign doctors to services.',
+                    )}
+                  </p>
+                </div>
+
+                <div className="space-y-4">
+                  {services.map((s) => {
+                    const isBookable =
+                      s.duration_minutes !== null &&
+                      s.duration_minutes > 0 &&
+                      s.buffer_minutes !== null &&
+                      s.buffer_minutes >= 0;
+                    return (
+                      <div
+                        key={s.slug}
+                        className={`p-4 rounded-xl border-2 transition-all ${
+                          isBookable
+                            ? 'border-neutral-200 bg-white'
+                            : 'border-amber-200 bg-amber-50/40'
+                        }`}
+                      >
+                        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-b border-neutral-100 pb-3 mb-3">
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold text-sm text-neutral-900">
+                                {english ? s.name_en : s.name_ar}
+                              </span>
+                              {!isBookable ? (
+                                <span className="px-2 py-0.5 rounded text-xs bg-amber-100 text-amber-800 font-medium">
+                                  {bilingual(
+                                    language,
+                                    'غير متاح للحجز الإلكتروني (المدة أو الفاصل غير محدد)',
+                                    'Not Bookable (Duration or Buffer Unset)',
+                                  )}
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-800 font-medium">
+                                  {bilingual(
+                                    language,
+                                    s.buffer_minutes === 0 ? 'متاح (فاصل: ٠ د)' : `متاح (فاصل: ${s.buffer_minutes} د)`,
+                                    s.buffer_minutes === 0 ? 'Bookable (0 min buffer)' : `Bookable (${s.buffer_minutes}m buffer)`,
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-xs text-neutral-400 font-mono">{s.slug}</span>
+                          </div>
+
+                          <div className="flex items-center gap-3">
+                            <div className="flex items-center gap-1.5 text-xs">
+                              <span className="text-neutral-500">{bilingual(language, 'المدة (د):', 'Duration (m):')}</span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="5"
+                                placeholder={bilingual(language, 'غير محدد', 'Unset')}
+                                value={s.duration_minutes ?? ''}
+                                onChange={(e) => {
+                                  const val = e.target.value === '' ? null : parseInt(e.target.value, 10);
+                                  setServices((prev) =>
+                                    prev.map((item) => (item.slug === s.slug ? { ...item, duration_minutes: val } : item)),
+                                  );
+                                }}
+                                className="input-field w-20 py-1 text-xs"
+                              />
+                            </div>
+
+                            <div className="flex items-center gap-1.5 text-xs">
+                              <span className="text-neutral-500">{bilingual(language, 'فاصل (د):', 'Buffer (m):')}</span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="5"
+                                placeholder={bilingual(language, 'غير محدد', 'Unset')}
+                                value={s.buffer_minutes === null ? '' : s.buffer_minutes}
+                                onChange={(e) => {
+                                  const val = e.target.value === '' ? null : Math.max(0, parseInt(e.target.value, 10));
+                                  setServices((prev) =>
+                                    prev.map((item) => (item.slug === s.slug ? { ...item, buffer_minutes: isNaN(val as number) ? null : val } : item)),
+                                  );
+                                }}
+                                className="input-field w-20 py-1 text-xs"
+                              />
+                            </div>
+
+                            <button
+                              onClick={() => handleSaveService(s)}
+                              className="btn-primary py-1 px-3 text-xs"
+                            >
+                              {bilingual(language, 'حفظ', 'Save')}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Doctor Eligibility Checkboxes for this service */}
+                        <div>
+                          <label className="text-xs font-semibold text-neutral-600 block mb-2">
+                            {bilingual(language, 'الأطباء المؤهلون لتقديم هذه الخدمة:', 'Eligible Doctors for this Service:')}
+                          </label>
+                          <div className="flex flex-wrap gap-2">
+                            {doctors.map((d) => {
+                              const isAssigned = doctorServices.some(
+                                (ds) => ds.doctor_slug === d.slug && ds.service_slug === s.slug,
+                              );
+                              return (
+                                <button
+                                  key={d.slug}
+                                  type="button"
+                                  onClick={() => toggleDoctorService(d.slug, s.slug, isAssigned)}
+                                  className={`px-3 py-1 rounded-lg text-xs font-medium border transition-all flex items-center gap-1.5 ${
+                                    isAssigned
+                                      ? 'bg-primary-50 border-primary-400 text-primary-800'
+                                      : 'bg-neutral-50 border-neutral-200 text-neutral-500 hover:border-neutral-300'
+                                  }`}
+                                >
+                                  <span
+                                    className={`w-2.5 h-2.5 rounded-full ${
+                                      isAssigned ? 'bg-primary-600' : 'bg-neutral-300'
+                                    }`}
+                                  />
+                                  <span>{english ? d.name_en : d.name_ar}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

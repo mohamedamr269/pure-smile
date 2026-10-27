@@ -8,7 +8,8 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit -p tsconfig.app.json"
+    "typecheck": "tsc --noEmit -p tsconfig.app.json",
+    "test:integration": "node --test --test-concurrency=1 \"tests/integration/*.test.mjs\""
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.4",

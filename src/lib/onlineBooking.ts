@@ -1,0 +1,331 @@
+// Client-side bindings for the online booking backend (issue #1).
+//
+// All booking behavior is server-authoritative through Supabase RPCs; the
+// browser never supplies a booking status and can never read appointment
+// rows directly. This module only marshals calls and shapes.
+
+import { supabase } from './supabase';
+
+export type SlotDay = {
+  ok: boolean;
+  code: string | null;
+  slots: { start: string; label: string }[];
+};
+
+export type BookResult = {
+  ok: boolean;
+  code: string | null;
+  id?: string;
+};
+
+export type Catalog = {
+  doctors: { slug: string; name_ar: string; name_en: string; specialty_ar: string; specialty_en: string }[];
+  services: {
+    slug: string;
+    name_ar: string;
+    name_en: string;
+    duration_minutes: number | null;
+    buffer_minutes: number | null;
+  }[];
+  eligibility: { doctors: string[]; services_by_doctor: Record<string, string[]> };
+};
+
+export type CatalogEntry = Catalog['services'][number];
+
+const toCatalog = (rows: {
+  services: CatalogCatalogRow[];
+  doctors: CatalogDoctorRow[];
+  doctor_services: { doctor_slug: string; service_slug: string }[];
+}): Catalog => {
+  const services_by_doctor: Record<string, string[]> = {};
+  for (const e of rows.doctor_services) {
+    (services_by_doctor[e.doctor_slug] ??= []).push(e.service_slug);
+  }
+  return {
+    doctors: rows.doctors.map((d) => ({
+      slug: d.slug,
+      name_ar: d.name_ar,
+      name_en: d.name_en,
+      specialty_ar: d.specialty_ar,
+      specialty_en: d.specialty_en,
+    })),
+    services: rows.services.map((s) => ({
+      slug: s.slug,
+      name_ar: s.name_ar,
+      name_en: s.name_en,
+      duration_minutes: s.duration_minutes,
+      buffer_minutes: s.buffer_minutes,
+    })),
+    eligibility: { doctors: Object.keys(services_by_doctor), services_by_doctor },
+  };
+};
+
+type CatalogCatalogRow = {
+  slug: string;
+  name_ar: string;
+  name_en: string;
+  duration_minutes: number | null;
+  buffer_minutes: number | null;
+};
+
+type CatalogDoctorRow = {
+  slug: string;
+  name_ar: string;
+  name_en: string;
+  specialty_ar: string;
+  specialty_en: string;
+};
+
+// Public catalogs used in the booking flow. Returns null when the backend is
+// not configured (demo mode) or unreachable; callers fall back safely.
+export async function fetchBookingCatalog(): Promise<Catalog | null> {
+  if (!supabase) return null;
+  const [servicesRes, doctorsRes, eligibilityRes] = await Promise.all([
+    supabase.from('services').select('slug, name_ar, name_en, duration_minutes, buffer_minutes').eq('is_active', true),
+    supabase
+      .from('doctors')
+      .select('slug, name_ar, name_en, specialty_ar, specialty_en')
+      .eq('is_active', true),
+    supabase.from('doctor_services').select('doctor_slug, service_slug'),
+  ]);
+  for (const r of [servicesRes, doctorsRes, eligibilityRes]) {
+    if (r.error) return null;
+  }
+  return toCatalog({
+    services: servicesRes.data as CatalogCatalogRow[],
+    doctors: doctorsRes.data as CatalogDoctorRow[],
+    doctor_services: eligibilityRes.data as { doctor_slug: string; service_slug: string }[],
+  });
+}
+
+export async function fetchSlots(doctor: string, service: string, day: string): Promise<SlotDay> {
+  if (!supabase) return { ok: false, code: 'unavailable', slots: [] };
+  const { data, error } = await supabase.rpc('available_slots', {
+    p_doctor: doctor,
+    p_service: service,
+    p_day: day,
+  });
+  if (error || !data) return { ok: false, code: 'unavailable', slots: [] };
+  const parsed = data as SlotDay;
+  return {
+    ok: Boolean(parsed.ok),
+    code: parsed.code ?? null,
+    slots: Array.isArray(parsed.slots) ? parsed.slots : [],
+  };
+}
+
+export async function bookAppointment(input: {
+  doctor: string;
+  service: string;
+  start: string; // ISO instant (UTC)
+  fullName: string;
+  phone: string;
+  email?: string | null;
+  notes?: string | null;
+}): Promise<BookResult> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('book_appointment', {
+    p_doctor: input.doctor,
+    p_service: input.service,
+    p_start: input.start,
+    p_full_name: input.fullName,
+    p_phone: input.phone,
+    p_email: input.email || null,
+    p_notes: input.notes || null,
+  });
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  const parsed = data as BookResult;
+  return { ok: Boolean(parsed.ok), code: parsed.code ?? null, id: parsed.id };
+}
+
+// Fire-and-forget confirmation e-mail (optional, deployment-only). This must
+// never affect the booking result: a `sent: false` means the patient simply
+// contacts the clinic for changes.
+export async function sendConfirmationEmail(appointmentId: string): Promise<boolean> {
+  if (!supabase) return false;
+  try {
+    const { data: fn } = await supabase.functions.invoke('appointment-confirmation', {
+      body: { appointmentId },
+    });
+    return Boolean(fn && typeof fn === 'object' && 'sent' in fn && fn.sent);
+  } catch {
+    return false;
+  }
+}
+
+// --- Self-service (token delivered by e-mail only) -------------------------
+
+export type SelfServiceInfo = {
+  ok: boolean;
+  code: string | null;
+  appointment: {
+    status: string;
+    patient_name: string;
+    doctor_slug: string;
+    service_slug: string;
+    service: string;
+    service_l10n: { ar: string | null; en: string | null };
+    doctor: string;
+    doctor_l10n: { ar: string | null; en: string | null };
+    starts_at: string;
+    local_date: string;
+    local_time: string;
+    editable: boolean;
+  } | null;
+};
+
+export async function selfServiceGet(token: string): Promise<SelfServiceInfo> {
+  if (!supabase) return { ok: false, code: 'unavailable', appointment: null };
+  const { data, error } = await supabase.rpc('self_service_get', { p_token: token });
+  if (error || !data) return { ok: false, code: 'unavailable', appointment: null };
+  return data as SelfServiceInfo;
+}
+
+export async function selfServiceCancel(token: string): Promise<{ ok: boolean; code: string | null }> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('self_service_cancel', { p_token: token });
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  return { ok: Boolean(data.ok), code: data.code ?? null };
+}
+
+export async function selfServiceReschedule(
+  token: string,
+  start: string,
+): Promise<{ ok: boolean; code: string | null }> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('self_service_reschedule', {
+    p_token: token,
+    p_start: start,
+  });
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  return { ok: Boolean(data.ok), code: data.code ?? null };
+}
+
+// --- Staff panel helpers ---------------------------------------------------
+
+export async function staffReschedule(
+  id: string,
+  start: string,
+): Promise<{ ok: boolean; code: string | null }> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('staff_reschedule', {
+    p_id: id,
+    p_start: start,
+  });
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  return { ok: Boolean(data.ok), code: data.code ?? null };
+}
+
+// --- Small display helpers -------------------------------------------------
+
+// Today's date in Africa/Cairo as YYYY-MM-DD (used by date pickers).
+export function cairoToday(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+export function addCairoDays(days: number): string {
+  // The clinic horizon is measured in Cairo days; building the boundary date
+  // from Cairo's today keeps the picker aligned with the server.
+  const [y, m, d] = cairoToday().split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().split('T')[0];
+}
+
+// Slot labels come from the server already as Cairo 'HH24:MI'; render them
+// for the active language (12h in English, 24h in Arabic).
+export function formatSlotLabel(label: string, language: 'ar' | 'en'): string {
+  const [h, m] = label.split(':').map(Number);
+  if (language === 'ar') return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  const period = h >= 12 ? 'PM' : 'AM';
+  const hour12 = h % 12 === 0 ? 12 : h % 12;
+  return `${hour12}:${String(m).padStart(2, '0')} ${period}`;
+}
+
+export function formatInstantLabel(iso: string, language: 'ar' | 'en'): string {
+  const d = new Date(iso);
+  return new Intl.DateTimeFormat(language === 'ar' ? 'ar-EG' : 'en-GB', {
+    timeZone: 'Africa/Cairo',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: language === 'en',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  }).format(d);
+}
+
+// Localized message for the server's availability codes (bilingual).
+export function bookingCodeMessage(
+  code: string | null,
+  language: 'ar' | 'en',
+): string {
+  const m = (ar: string, en: string) => (language === 'ar' ? ar : en);
+  switch (code) {
+    case 'conflict':
+      return m(
+        'للأسف تم حجز هذا الموعد للتو. اختر موعداً آخر.',
+        'That time was just booked by someone else. Please choose another time.',
+      );
+    case 'too_soon':
+      return m(
+        'المواعيد متاحة قبلها ساعتين على الأقل. اختر موعداً لاحقاً.',
+        'Appointments require at least two hours lead time. Please choose a later time.',
+      );
+    case 'out_of_range':
+      return m(
+        'الحجز متاح خلال ٣٠ يوماً فقط. اختر تاريخاً أقرب.',
+        'Online booking covers the next 30 days only. Please choose a closer date.',
+      );
+    case 'no_duration':
+      return m(
+        'لا يمكن حجز هذه الخدمة إلكترونياً؛ تواصل مع العيادة.',
+        'This service cannot be booked online; please contact the clinic.',
+      );
+    case 'not_configured':
+      return m(
+        'لا يمكن نقل هذا الموعد حتى تُستكمل مدة الخدمة؛ تواصل مع العيادة.',
+        'This appointment cannot be moved until its service duration is configured; please contact the clinic.',
+      );
+    case 'not_offered':
+      return m('هذا الطبيب لا يقدم هذه الخدمة عبر الحجز الإلكتروني.', 'The doctor does not offer this service online.');
+    case 'not_published':
+      return m(
+        'لم تنشر إدارة العيادة مواعيد هذا الطبيب بعد؛ تواصل معنا لتحديد موعد.',
+        'The clinic has not published this doctor’s times yet; please contact us to book.',
+      );
+    case 'closed':
+      return m('العيادة مغلقة في هذا التاريخ.', 'The clinic is closed on this date.');
+    case 'no_slots':
+      return m('لا توجد مواعد متاحة في هذا التاريخ. جرّب تاريخاً آخر.', 'No times available on this date. Try another date.');
+    case 'outside_hours':
+      return m('هذا الوقت خارج ساعات العمل المتاحة.', 'This time is outside the available working hours.');
+    case 'unavailable':
+      return m('خدمة الحجز غير متاحة الآن. حاول لاحقاً أو راسلنا عبر واتساب.', 'Online booking is unavailable right now. Try later or contact us via WhatsApp.');
+    case 'cutoff':
+      return m(
+        'لا يمكن التعديل قبل أقل من ٢٤ ساعة من الموعد؛ تواصل مع العيادة.',
+        'Changes are not possible within 24 hours of the appointment; please contact the clinic.',
+      );
+    case 'not_found':
+      return m('هذه البيانات غير موجودة أو تم استخدام الرابط مسبقاً.', 'This record no longer exists or the link was already used.');
+    case 'invalid_name':
+      return m('من فضلك أدخل الاسم بالكامل.', 'Please enter your full name.');
+    case 'invalid_phone':
+      return m('من فضلك أدخل رقم هاتف صحيح.', 'Please enter a valid phone number.');
+    case 'invalid_email':
+      return m('من فضلك أدخل بريداً إلكترونياً صحيحاً.', 'Please enter a valid e-mail address.');
+    case 'misaligned':
+      return m('وقت البداية غير صالح، اختر موعداً من القائمة.', 'Invalid start time, please pick a time from the list.');
+    case 'holiday':
+      return m('العيادة في إجازة في هذا التاريخ.', 'The clinic is on leave on this date.');
+    default:
+      return m('حدث خطأ أثناء الحجز. حاول مرة أخرى أو تواصل معنا.', 'Something went wrong. Please try again or contact us.');
+  }
+}
