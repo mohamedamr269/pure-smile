@@ -137,6 +137,25 @@ export function makeHandler(deps = {}) {
         return json({ sent: false, reason: 'too_late' });
       }
 
+      const serviceHeaders = {
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+      };
+
+      // One live self-service token and one confirmation e-mail per
+      // appointment. A repeat request (double submit, client retry) must not
+      // mint another usable token or send another message. The raw token is
+      // not recoverable, so an existing row means delivery already happened.
+      const existing = await fetchImpl(
+        `${SUPABASE_URL}/rest/v1/appointment_access_tokens?appointment_id=eq.${encodeURIComponent(appointment.id)}&select=token_hash&limit=1`,
+        { headers: serviceHeaders },
+      );
+      if (!existing.ok) return json({ sent: false, reason: 'token_failed' });
+      const existingRows = await existing.json();
+      if (Array.isArray(existingRows) && existingRows.length > 0) {
+        return json({ sent: true });
+      }
+
       // Generate + store the hashed self-service token. The raw token is
       // never stored server-side; it exists only inside the mailed link.
       const token = makeToken();
@@ -144,14 +163,29 @@ export function makeHandler(deps = {}) {
       const insert = await fetchImpl(`${SUPABASE_URL}/rest/v1/appointment_access_tokens`, {
         method: 'POST',
         headers: {
-          apikey: SUPABASE_SERVICE_ROLE_KEY,
-          Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+          ...serviceHeaders,
           'content-type': 'application/json',
           Prefer: 'return=minimal',
         },
         body: JSON.stringify({ token_hash: tokenHash, appointment_id: appointment.id }),
       });
-      if (!insert.ok) return json({ sent: false, reason: 'token_failed' });
+      if (!insert.ok) {
+        // Unique appointment_id: a concurrent request already stored the one
+        // live token. Do not mint another or send a second e-mail.
+        if (insert.status === 409) {
+          const concurrent = await fetchImpl(
+            `${SUPABASE_URL}/rest/v1/appointment_access_tokens?appointment_id=eq.${encodeURIComponent(appointment.id)}&select=token_hash&limit=1`,
+            { headers: serviceHeaders },
+          );
+          if (concurrent.ok) {
+            const concurrentRows = await concurrent.json();
+            if (Array.isArray(concurrentRows) && concurrentRows.length > 0) {
+              return json({ sent: true });
+            }
+          }
+        }
+        return json({ sent: false, reason: 'token_failed' });
+      }
 
       // Bilingual doctor/service display names for the e-mail body.
       const [doctorName, serviceName] = await Promise.all([
@@ -184,7 +218,21 @@ export function makeHandler(deps = {}) {
           ].join('\n'),
         }),
       });
-      if (!send.ok) return json({ sent: false, reason: 'smtp_failed' });
+      if (!send.ok) {
+        // The raw token lived only in this undelivered message. Drop the row
+        // so a later retry can deliver once, and so a failed send does not
+        // leave a live token that blocks that retry.
+        try {
+          await fetchImpl(
+            `${SUPABASE_URL}/rest/v1/appointment_access_tokens?token_hash=eq.${encodeURIComponent(tokenHash)}`,
+            { method: 'DELETE', headers: serviceHeaders },
+          );
+        } catch {
+          // Still report the provider failure. A leftover row makes a later
+          // retry idempotent (no second token, no second e-mail).
+        }
+        return json({ sent: false, reason: 'smtp_failed' });
+      }
 
       return json({ sent: true });
     } catch {
