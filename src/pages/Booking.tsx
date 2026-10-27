@@ -29,6 +29,7 @@ import {
   type Catalog,
   type SlotDay,
 } from '../lib/onlineBooking';
+import { attemptBooking } from '../lib/bookingFlow';
 
 type FormData = {
   doctor_slug: string;
@@ -238,43 +239,38 @@ export default function Booking() {
     setError(null);
 
     try {
-      const result = await bookAppointment({
-        doctor: form.doctor_slug,
-        service: form.service_slug,
-        start: form.start,
-        fullName: form.full_name,
-        phone: form.phone,
-        email: form.email.trim() ? form.email.trim() : null,
-        notes: form.notes.trim() ? form.notes.trim() : null,
-      });
-
-      if (!result.ok) {
-        setError(bookingCodeMessage(result.code, language));
-        if (result.code === 'conflict' || result.code === 'outside_hours') {
-          // Send patient back to step 2 to choose another time
+      const { outcome, emailFollowup } = await attemptBooking({
+        input: {
+          doctor: form.doctor_slug,
+          service: form.service_slug,
+          start: form.start,
+          fullName: form.full_name,
+          phone: form.phone,
+          email: form.email.trim() ? form.email.trim() : null,
+          notes: form.notes.trim() ? form.notes.trim() : null,
+        },
+        book: bookAppointment,
+        send: sendConfirmationEmail,
+        onRetry: () => {
+          // Conflict/outside hours: send the patient back to step 2 so they
+          // can choose another time from fresh availability.
           setStep(2);
           loadSlotsForDate(form.doctor_slug, form.service_slug, form.appointment_date);
-        }
+        },
+      });
+
+      if (!outcome.confirmed) {
+        setError(bookingCodeMessage(outcome.code, language));
         return;
       }
 
-      // Reservation confirmed immediately! Show success without waiting for email
-      const appointmentId = result.id;
+      // Reservation confirmed immediately! Show success without waiting for
+      // email (the followup resolves independently whenever it settles).
       setSuccess(true);
       setSubmitting(false);
 
-      if (form.email.trim() && appointmentId) {
-        Promise.race([
-          sendConfirmationEmail(appointmentId),
-          new Promise<boolean>((_, reject) =>
-            setTimeout(() => reject(new Error('timeout')), 4000),
-          ),
-        ])
-          .then((sent) => setEmailDelivered(Boolean(sent)))
-          .catch((err) => {
-            console.warn('Confirmation email dispatch timed out or skipped:', err);
-            setEmailDelivered(false);
-          });
+      if (emailFollowup) {
+        emailFollowup.then((state) => setEmailDelivered(state === 'notified'));
       } else {
         setEmailDelivered(false);
       }

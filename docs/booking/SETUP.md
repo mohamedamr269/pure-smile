@@ -68,7 +68,9 @@ cancelling until **24 hours before** the start. When no e-mail is given, or
 the e-mail setup is missing/failed, the booking **stays confirmed**, the site
 shows the confirmation on screen, and the patient is directed to contact the
 clinic by phone for changes. The raw self-service token is only sent by
-e-mail; it is stored server-side as a SHA-256 hash and is single-use.
+e-mail; only its SHA-256 hash is stored server-side. The link can be used to
+view the appointment, while changes are allowed only before the 24-hour
+cutoff. Cancelling the appointment invalidates the link.
 
 E-mail delivery is fire-and-forget on the site: the browser calls the Edge
 Function after the booking is already confirmed and never lets a slow or

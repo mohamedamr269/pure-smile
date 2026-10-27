@@ -9,7 +9,8 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
-    "test:integration": "node --test --test-concurrency=1 \"tests/integration/*.test.mjs\""
+    "test:integration": "node --test --test-concurrency=1 \"tests/integration/*.test.mjs\"",
+    "test:unit": "node --experimental-strip-types --test --test-concurrency=1 \"tests/unit/*.test.mjs\""
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.4",
