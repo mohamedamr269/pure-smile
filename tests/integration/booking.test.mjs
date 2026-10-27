@@ -39,6 +39,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
+import { createServer as createViteServer } from 'vite';
 
 const URL = process.env.SUPABASE_TEST_URL;
 const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
@@ -81,6 +82,12 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
   let anon;
   let anon2;
   let staff;
+  let appServer;
+  let appBooking;
+  const originalViteSupabaseEnv = {
+    url: process.env.VITE_SUPABASE_URL,
+    anonKey: process.env.VITE_SUPABASE_ANON_KEY,
+  };
 
   const DOCTOR = 'dr-mariam-ahmed';
   const QUIET_DOCTOR = 'dr-omar-hassan'; // has no weekly hours: not published
@@ -234,6 +241,19 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
   };
 
   before(async () => {
+    // Load the production browser bindings through Vite's transform pipeline,
+    // pointed only at this isolated local stack. This exercises the exact
+    // catalog/slot/booking functions the patient page calls, rather than
+    // recreating those requests with a test-only Supabase client.
+    process.env.VITE_SUPABASE_URL = URL;
+    process.env.VITE_SUPABASE_ANON_KEY = ANON_KEY;
+    appServer = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'custom',
+      logLevel: 'silent',
+    });
+    appBooking = await appServer.ssrLoadModule('/src/lib/onlineBooking.ts');
+
     service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
     anon = createClient(URL, ANON_KEY);
     anon2 = createClient(URL, ANON_KEY);
@@ -288,29 +308,35 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
   });
 
   after(async () => {
-    if (!service) return;
     suiteErrors = [];
     const track = async (name, fn) => {
       try { await fn(); } catch (e) { suiteErrors.push(`${name}: ${e?.message ?? e}`); }
     };
-    // Order matters: tokens -> appointments -> exceptions -> hours -> eligibility -> service.
-    await track('appointments+tokens', () => cleanupOwnedAppointments());
-    await track('exceptions', () => restoreExceptions(suiteExceptionDates));
-    await track('weekly hours', () => restoreWeeklyHours());
-    await track('eligibility', () => restoreEligibility());
-    if (snapshot?.serviceRow) {
-      await track('service duration/buffer', () => service
-        .from('services')
-        .update({
-          duration_minutes: snapshot.serviceRow.duration_minutes,
-          buffer_minutes: snapshot.serviceRow.buffer_minutes,
-        })
-        .eq('slug', SERVICE)
-        .then((r) => { assert.ifError(r.error); }));
+    if (service) {
+      // Order matters: tokens -> appointments -> exceptions -> hours -> eligibility -> service.
+      await track('appointments+tokens', () => cleanupOwnedAppointments());
+      await track('exceptions', () => restoreExceptions(suiteExceptionDates));
+      await track('weekly hours', () => restoreWeeklyHours());
+      await track('eligibility', () => restoreEligibility());
+      if (snapshot?.serviceRow) {
+        await track('service duration/buffer', () => service
+          .from('services')
+          .update({
+            duration_minutes: snapshot.serviceRow.duration_minutes,
+            buffer_minutes: snapshot.serviceRow.buffer_minutes,
+          })
+          .eq('slug', SERVICE)
+          .then((r) => { assert.ifError(r.error); }));
+      }
+      for (const id of createdUserIds) {
+        await track(`auth user ${id}`, () => service.auth.admin.deleteUser(id));
+      }
     }
-    for (const id of createdUserIds) {
-      await track(`auth user ${id}`, () => service.auth.admin.deleteUser(id));
-    }
+    if (appServer) await track('Vite SSR test server', () => appServer.close());
+    if (originalViteSupabaseEnv.url === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = originalViteSupabaseEnv.url;
+    if (originalViteSupabaseEnv.anonKey === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = originalViteSupabaseEnv.anonKey;
     if (suiteErrors.length > 0) {
       console.error(`[booking tests] restoration problems (fixture values ${PHONE_PREFIX} / ${RUN_TAG}):`,
         suiteErrors);
@@ -543,6 +569,77 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     });
     assert.ifError(third.error);
     assert.equal(third.data.ok, true);
+  });
+
+  test('patient application bindings book, report conflict, and use self-service with Supabase', async () => {
+    const catalog = await appBooking.fetchBookingCatalog();
+    assert.ok(catalog, 'the patient app loads its public catalog');
+    assert.ok(catalog.eligibility.doctors.includes(DOCTOR));
+    assert.ok(catalog.eligibility.services_by_doctor[DOCTOR].includes(SERVICE));
+
+    const targetDay = addDays(cairoToday(), 7);
+    const listing = await appBooking.fetchSlots(DOCTOR, SERVICE, targetDay);
+    assert.equal(listing.ok, true);
+    assert.ok(listing.slots.length > 0);
+
+    const slot = listing.slots[0];
+    const booked = await appBooking.bookAppointment({
+      doctor: DOCTOR,
+      service: SERVICE,
+      start: slot.start,
+      fullName: 'Application Integration Patient',
+      phone: FIXTURE_PHONE(83),
+      email: null,
+      notes: null,
+    });
+    assert.equal(booked.ok, true);
+    assert.equal(booked.code, null);
+    assert.ok(booked.id, 'the app receives the persisted appointment id');
+
+    const persisted = await service
+      .from('appointments')
+      .select('status, doctor, service, starts_at')
+      .eq('id', booked.id)
+      .single();
+    assert.ifError(persisted.error);
+    assert.equal(persisted.data.status, 'confirmed');
+    assert.equal(persisted.data.doctor, DOCTOR);
+    assert.equal(persisted.data.service, SERVICE);
+    assert.equal(new Date(persisted.data.starts_at).toISOString(), new Date(slot.start).toISOString());
+
+    const conflict = await appBooking.bookAppointment({
+      doctor: DOCTOR,
+      service: SERVICE,
+      start: slot.start,
+      fullName: 'Conflicting Application Patient',
+      phone: FIXTURE_PHONE(84),
+      email: null,
+      notes: null,
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.code, 'conflict');
+    assert.equal(conflict.id, undefined);
+
+    const token = tokenFor();
+    const tokenInsert = await service.from('appointment_access_tokens').insert({
+      token_hash: hashOf(token),
+      appointment_id: booked.id,
+    });
+    assert.ifError(tokenInsert.error);
+
+    const selfService = await appBooking.selfServiceGet(token);
+    assert.equal(selfService.ok, true);
+    assert.equal(selfService.appointment.status, 'confirmed');
+    assert.ok(!('phone' in selfService.appointment) && !('notes' in selfService.appointment));
+
+    const cancelled = await appBooking.selfServiceCancel(token);
+    assert.deepEqual(cancelled, { ok: true, code: null });
+    const afterCancel = await appBooking.selfServiceGet(token);
+    assert.equal(afterCancel.ok, false, 'cancellation invalidates the self-service token');
+
+    const cancelledRow = await service.from('appointments').select('status').eq('id', booked.id).single();
+    assert.ifError(cancelledRow.error);
+    assert.equal(cancelledRow.data.status, 'cancelled');
   });
 
   test('separate doctors may hold simultaneous reservations', async () => {
