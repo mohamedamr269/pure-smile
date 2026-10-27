@@ -692,11 +692,23 @@ describeHelper('legacy appointment migration (issue #2) against isolated Supabas
 });
 
 if (!tested) {
+  // MISSING ENVIRONMENT MUST FAIL, not skip: a skipped suite could be mistaken
+  // for a passing one, and issue #3 forbids coverage that "passes" via an
+  // unconfigured database. With Docker unavailable the suite is simply
+  // UNAVAILABLE — the command must exit non-zero so this is unmistakable.
+  // Never point the variables below at a production project: only an isolated
+  // local/test stack (`supabase start`, Docker) is supported.
   test(
-    'integration environment not configured: skipped (skipped is not a pass). Prerequisites: an isolated '
-      + 'Supabase stack (`supabase start`, Docker) plus SUPABASE_TEST_URL, SUPABASE_TEST_SERVICE_KEY, '
-      + 'SUPABASE_TEST_ANON_KEY (that stack\'s keys only — never production).',
-    { skip: 'unconfigured integration environment' },
-    () => {},
+    'integration environment not configured -> UNAVAILABLE (reported as a failure, never a skip or pass). '
+      + 'Prerequisites: an isolated local Supabase stack (`supabase start`, Docker) plus '
+      + 'SUPABASE_TEST_URL, SUPABASE_TEST_SERVICE_KEY, SUPABASE_TEST_ANON_KEY (that stack\'s keys only '
+      + '— never production).',
+    () => {
+      throw new Error(
+        'Integration environment unavailable: SUPABASE_TEST_URL / SUPABASE_TEST_SERVICE_KEY / '
+          + 'SUPABASE_TEST_ANON_KEY are not set (requires an isolated Supabase stack; Docker daemon '
+          + 'appears unavailable in this run). Nothing connected anywhere.',
+      );
+    },
   );
 }

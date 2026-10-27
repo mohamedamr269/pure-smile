@@ -657,6 +657,17 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     });
     assert.ifError(result.error);
     assert.equal(result.data.ok, true, 'a booking without an email still confirms');
+
+    // Email-absent behavior at the data layer: nothing may have created a
+    // self-service access token for this appointment (only the deployed
+    // confirmation Edge Function creates tokens, and only when an email was
+    // given). The patient manages this booking by contacting the clinic.
+    const { data: tokRows, error: tokErr } = await service
+      .from('appointment_access_tokens')
+      .select('appointment_id')
+      .eq('appointment_id', result.data.id);
+    assert.ifError(tokErr);
+    assert.equal(tokRows.length, 0, 'no self-service token exists for an email-less booking');
   });
 
   test('2-hour lead time is enforced at booking time', async () => {
@@ -950,11 +961,23 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
 });
 
 if (!tested) {
+  // MISSING ENVIRONMENT MUST FAIL, not skip: a skipped suite could be mistaken
+  // for a passing one, and issue #3 forbids coverage that "passes" via an
+  // unconfigured database. With Docker unavailable the suite is simply
+  // UNAVAILABLE — the command must exit non-zero so this is unmistakable.
+  // Never point the variables below at a production project: only an isolated
+  // local/test stack (`supabase start`, Docker) is supported.
   test(
-    'integration environment not configured: skipped (skipped is not a pass). Prerequisites: an isolated '
-      + 'Supabase stack (`supabase start`, Docker) plus SUPABASE_TEST_URL (e.g. http://127.0.0.1:54321), '
-      + 'SUPABASE_TEST_SERVICE_KEY (that stack print service_role), SUPABASE_TEST_ANON_KEY (that stack anon key).',
-    { skip: 'unconfigured integration environment' },
-    () => {},
+    'integration environment not configured -> UNAVAILABLE (reported as a failure, never a skip or pass). '
+      + 'Prerequisites: an isolated local Supabase stack (`supabase start`, Docker) plus '
+      + 'SUPABASE_TEST_URL (e.g. http://127.0.0.1:54321), SUPABASE_TEST_SERVICE_KEY (that stack print '
+      + 'service_role), SUPABASE_TEST_ANON_KEY (that stack anon key).',
+    () => {
+      throw new Error(
+        'Integration environment unavailable: SUPABASE_TEST_URL / SUPABASE_TEST_SERVICE_KEY / '
+          + 'SUPABASE_TEST_ANON_KEY are not set (requires an isolated Supabase stack; Docker daemon '
+          + 'appears unavailable in this run). Nothing connected anywhere.',
+      );
+    },
   );
 }

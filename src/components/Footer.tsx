@@ -57,6 +57,11 @@ export default function Footer() {
                   </Link>
                 </li>
               ))}
+              <li>
+                <Link to="/staff" className="text-sm text-neutral-400 hover:text-primary-400 transition-colors">
+                  {english ? 'Staff Portal' : 'بوابة الموظفين'}
+                </Link>
+              </li>
             </ul>
           </div>
 

@@ -136,7 +136,7 @@ export type Doctor = {
 
 export const doctors: Doctor[] = [
   {
-    id: 'dr-sarah-mitchell',
+    id: 'dr-mariam-ahmed',
     name: 'د. مريم أحمد',
     nameEn: 'Dr. Mariam Ahmed',
     specialty: 'تجميل وعلاج الأسنان',
