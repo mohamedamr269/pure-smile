@@ -70,7 +70,12 @@ const APPOINTMENT = {
 /** Explicit routing table for a complete successful run. */
 const successRoutes = ({ appointments = [APPOINTMENT], doctors, services, insert = 201, resend = 200 } = {}) => [
   ['/rest/v1/appointments?', () => ({ status: 200, body: appointments })],
-  [`/rest/v1/appointment_access_tokens`, () => ({ status: insert, body: {} })],
+  ['/rest/v1/appointment_access_tokens', (init) => {
+    const method = String(init.method ?? 'GET').toUpperCase();
+    // Existence check is empty unless a test supplies its own route.
+    if (method === 'GET') return { status: 200, body: [] };
+    return { status: insert, body: {} };
+  }],
   [`/rest/v1/doctors?`, () => ({ status: 200, body: [doctors ?? { name_ar: 'د. مريم أحمد', name_en: 'Dr. Mariam Ahmed' }] })],
   [`/rest/v1/services?`, () => ({ status: 200, body: [services ?? { name_ar: 'تنظيف الأسنان', name_en: 'Teeth Cleaning' }] })],
   ['https://api.resend.com/emails', () => ({ status: resend, body: { id: 'mail-1' } })],
@@ -178,7 +183,9 @@ describe('appointment-confirmation handler (Node 22, mocked HTTP)', () => {
     assert.equal((await res.json()).sent, true);
 
     // Token insert: hashed, never raw; scoped to the appointment.
-    const insert = fetchImpl.calls.find((c) => c.url.includes('appointment_access_tokens'));
+    const insert = fetchImpl.calls.find(
+      (c) => c.url.includes('appointment_access_tokens') && String(c.init.method ?? '').toUpperCase() === 'POST',
+    );
     const insertBody = JSON.parse(insert.init.body);
     assert.equal(insertBody.token_hash, sha256Hex(TOKEN), 'stored value is the SHA-256 hash of the token');
     assert.ok(!insert.init.body.includes(TOKEN), 'raw token is never stored server-side');
@@ -209,6 +216,136 @@ describe('appointment-confirmation handler (Node 22, mocked HTTP)', () => {
     assert.equal((await res.json()).reason, 'smtp_failed');
     assert.ok(fetchImpl.calls.some((c) => c.url.startsWith('https://api.resend.com/emails')),
       'a provider attempt happened before failing');
+  });
+
+  test('repeat confirmation is idempotent: one token and one e-mail', async () => {
+    const tokens = [];
+    let emails = 0;
+    const fetchImpl = mockFetch([
+      ['/rest/v1/appointments?', () => ({ status: 200, body: [APPOINTMENT] })],
+      ['/rest/v1/appointment_access_tokens', (init) => {
+        const method = String(init.method ?? 'GET').toUpperCase();
+        if (method === 'GET') {
+          return { status: 200, body: tokens.map((token_hash) => ({ token_hash })) };
+        }
+        if (method === 'POST') {
+          tokens.push(JSON.parse(init.body).token_hash);
+          return { status: 201, body: {} };
+        }
+        return { status: 204, body: {} };
+      }],
+      ['/rest/v1/doctors?', () => ({ status: 200, body: [{ name_en: 'Dr. Mariam Ahmed', name_ar: 'د. مريم أحمد' }] })],
+      ['/rest/v1/services?', () => ({ status: 200, body: [{ name_en: 'Teeth Cleaning', name_ar: 'تنظيف الأسنان' }] })],
+      ['https://api.resend.com/emails', () => {
+        emails += 1;
+        return { status: 200, body: { id: 'mail-1' } };
+      }],
+    ]);
+    let n = 0;
+    const handler = makeHandler({
+      env: ENV,
+      fetchImpl,
+      randomToken: () => `replay-token-${++n}-0123456789abcdef`,
+      nowMs: () => NOW,
+    });
+
+    const first = await handler(postRequest({ appointmentId: APPOINTMENT.id }));
+    const second = await handler(postRequest({ appointmentId: APPOINTMENT.id }));
+
+    assert.equal((await first.json()).sent, true);
+    assert.equal((await second.json()).sent, true);
+    assert.equal(tokens.length, 1, 'replay does not mint another usable token');
+    assert.equal(emails, 1, 'replay does not send another confirmation e-mail');
+    assert.equal(
+      fetchImpl.calls.filter((c) => c.url.includes('appointment_access_tokens') && String(c.init.method ?? 'GET').toUpperCase() === 'POST').length,
+      1,
+    );
+  });
+
+  test('provider failure drops the undelivered token so a retry can still deliver once', async () => {
+    const tokens = [];
+    let emails = 0;
+    const fetchImpl = mockFetch([
+      ['/rest/v1/appointments?', () => ({ status: 200, body: [APPOINTMENT] })],
+      ['/rest/v1/appointment_access_tokens', (init) => {
+        const method = String(init.method ?? 'GET').toUpperCase();
+        if (method === 'GET') {
+          return { status: 200, body: tokens.map((token_hash) => ({ token_hash })) };
+        }
+        if (method === 'POST') {
+          tokens.push(JSON.parse(init.body).token_hash);
+          return { status: 201, body: {} };
+        }
+        if (method === 'DELETE') {
+          tokens.length = 0;
+          return { status: 204, body: {} };
+        }
+        return { status: 200, body: {} };
+      }],
+      ['/rest/v1/doctors?', () => ({ status: 200, body: [] })],
+      ['/rest/v1/services?', () => ({ status: 200, body: [] })],
+      ['https://api.resend.com/emails', () => {
+        emails += 1;
+        return { status: emails === 1 ? 503 : 200, body: { id: 'mail-1' } };
+      }],
+    ]);
+    const handler = makeHandler({
+      env: ENV,
+      fetchImpl,
+      randomToken: () => 'smtp-retry-token-0123456789abcdefghij',
+      nowMs: () => NOW,
+    });
+
+    const failed = await handler(postRequest({ appointmentId: APPOINTMENT.id }));
+    assert.equal((await failed.json()).reason, 'smtp_failed');
+    assert.equal(tokens.length, 0, 'undelivered token is not left live');
+
+    const retried = await handler(postRequest({ appointmentId: APPOINTMENT.id }));
+    assert.equal((await retried.json()).sent, true);
+    assert.equal(tokens.length, 1);
+    assert.equal(emails, 2);
+  });
+
+  test('unique-constraint loser does not e-mail or keep a second token', async () => {
+    let emails = 0;
+    let concurrentTokenExists = false;
+    const fetchImpl = mockFetch([
+      ['/rest/v1/appointments?', () => ({ status: 200, body: [APPOINTMENT] })],
+      ['/rest/v1/appointment_access_tokens', (init) => {
+        const method = String(init.method ?? 'GET').toUpperCase();
+        if (method === 'GET') {
+          return { status: 200, body: concurrentTokenExists ? [{ token_hash: 'winner-hash' }] : [] };
+        }
+        if (method === 'POST') {
+          concurrentTokenExists = true;
+          return { status: 409, body: { code: '23505', message: 'duplicate key value' } };
+        }
+        return { status: 204, body: {} };
+      }],
+      ['/rest/v1/doctors?', () => ({ status: 200, body: [] })],
+      ['/rest/v1/services?', () => ({ status: 200, body: [] })],
+      ['https://api.resend.com/emails', () => {
+        emails += 1;
+        return { status: 200, body: { id: 'mail-1' } };
+      }],
+    ]);
+    const handler = makeHandler({
+      env: ENV,
+      fetchImpl,
+      randomToken: () => 'loser-token-0123456789abcdefghijklmnop',
+      nowMs: () => NOW,
+    });
+    const res = await handler(postRequest({ appointmentId: APPOINTMENT.id }));
+    assert.equal((await res.json()).sent, true);
+    assert.equal(emails, 0, 'the request that lost the unique race does not send mail');
+    assert.equal(
+      fetchImpl.calls.filter((c) => c.url.includes('appointment_access_tokens') && String(c.init.method ?? 'GET').toUpperCase() === 'POST').length,
+      1,
+    );
+    assert.ok(
+      !fetchImpl.calls.some((c) => String(c.init.method ?? '').toUpperCase() === 'DELETE'),
+      'the rejected insert is not a stored token to delete',
+    );
   });
 
   test('token insert failure: { sent: false } reason token_failed, no provider call', async () => {

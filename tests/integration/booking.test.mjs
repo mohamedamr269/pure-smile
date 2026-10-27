@@ -721,6 +721,35 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     assert.equal(sameStart.length, 1);
   });
 
+  test('access tokens: concurrent inserts keep one row per appointment', async () => {
+    const day = addDays(cairoToday(), 8);
+    const { data: listing } = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: day });
+    assert.ok(listing.ok && listing.slots.length > 0);
+    const booked = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: listing.slots[0].start,
+      p_full_name: 'Token Race', p_phone: FIXTURE_PHONE(12), p_email: 'token-race@example.com', p_notes: null,
+    });
+    assert.ifError(booked.error);
+    assert.equal(booked.data.ok, true);
+
+    const [first, second] = await Promise.all([
+      service.from('appointment_access_tokens').insert({
+        token_hash: hashOf(tokenFor()), appointment_id: booked.data.id,
+      }),
+      service.from('appointment_access_tokens').insert({
+        token_hash: hashOf(tokenFor()), appointment_id: booked.data.id,
+      }),
+    ]);
+    const outcomes = [first, second];
+    assert.equal(outcomes.filter((r) => !r.error).length, 1, 'exactly one concurrent token insert is stored');
+    const loser = outcomes.find((r) => r.error);
+    assert.equal(loser.error.code, '23505');
+
+    const stored = await service.from('appointment_access_tokens').select('token_hash').eq('appointment_id', booked.data.id);
+    assert.ifError(stored.error);
+    assert.equal(stored.data.length, 1);
+  });
+
   test('privacy: anonymous users cannot insert appointments or read patient data', async () => {
     const { error } = await anon.from('appointments').insert({
       full_name: 'Evil', phone: '123', service: SERVICE, doctor: DOCTOR,
