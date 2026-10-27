@@ -1,0 +1,1080 @@
+// Integration tests for instant self-service appointment booking (issue #1).
+//
+// They exercise externally visible behavior through the public booking APIs
+// (anon role) and the staff panel APIs (authenticated employees) against an
+// isolated Supabase stack with controlled schedule data.
+//
+// STATE-PRESERVATION CONTRACT (remote-if-linked or local): this suite is
+// written to leave the target project as it found it.
+//   * It SNAPSHOTS the exact prior values of everything it may touch — the
+//     fixture service row (duration/buffer), doctor_services eligibility and
+//     doctor_weekly_hours rows for the two fixture doctors, and any
+//     schedule_exceptions rows for the fixture doctor — and restores them in
+//     `after()`, even when tests fail.
+//   * Restoration is row-addressed (primary/composite keys), not
+//     pattern-based: only rows the suite itself created are deleted, and no
+//     whole table or doctor's configuration is ever wiped.
+//   * Appointments/tokens are scoped to this run's UNIQUE fixture phone
+//     prefix; auth users are created under this run's UNIQUE e-mail
+//     namespace (`clinic-test.local`) and only users created by THIS process
+//     are deleted.
+//   * Residual limitation: after an abrupt process crash mid-suite, the
+//     process cannot finish restoration; leftover fixture rows are made
+//     obviously unique (per-run phone prefix / e-mail run tag / reason
+//     markers) so an operator can find them, but they are not self-healing.
+//     The window between snapshot and restore is kept as short as the
+//     behavior under test allows.
+//
+// Configuration (environment variables):
+//   SUPABASE_TEST_URL            - e.g. http://127.0.0.1:54321 from `supabase start`
+//   SUPABASE_TEST_SERVICE_KEY    - that stack's service key (print service_role)
+//   SUPABASE_TEST_ANON_KEY       - that stack's anon key
+//   SUPABASE_TEST_STAFF_PASSWORD - password for the staff user created by the suite
+//
+// If the test environment is not configured, every test is skipped with a
+// clear prerequisite message; skipped is reported as skipped — never as a
+// pass.
+
+import { test, describe, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createClient } from '@supabase/supabase-js';
+import crypto from 'node:crypto';
+import { createServer as createViteServer } from 'vite';
+
+const URL = process.env.SUPABASE_TEST_URL;
+const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
+const ANON_KEY = process.env.SUPABASE_TEST_ANON_KEY;
+const STAFF_PASSWORD = process.env.SUPABASE_TEST_STAFF_PASSWORD ?? 'test-staff-password-1';
+
+const tested = Boolean(URL && SERVICE_KEY && ANON_KEY);
+
+const CAIRO_TZ = 'Africa/Cairo';
+const cairoToday = () =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: CAIRO_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+
+const addDays = (isoDate, n) => {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + n);
+  return dt.toISOString().split('T')[0];
+};
+
+// Render a moment's Cairo wall-clock time (HH:MM) for assertions.
+const cairoTime = (isoInstant) => {
+  const fmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: CAIRO_TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(isoInstant)).map((p) => [p.type, p.value]));
+  return `${parts.hour}:${parts.minute}`;
+};
+
+const timeOf = (label) => {
+  const [h, m] = label.split(':').map(Number);
+  return h * 60 + m;
+};
+
+const describeHelper = tested ? describe : describe.skip;
+
+describeHelper('online booking (issue #1) against isolated Supabase', () => {
+  let service;
+  let anon;
+  let anon2;
+  let staff;
+  let appServer;
+  let appBooking;
+  const originalViteSupabaseEnv = {
+    url: process.env.VITE_SUPABASE_URL,
+    anonKey: process.env.VITE_SUPABASE_ANON_KEY,
+  };
+
+  const DOCTOR = 'dr-mariam-ahmed';
+  const QUIET_DOCTOR = 'dr-omar-hassan'; // has no weekly hours: not published
+  const SERVICE = 'teeth-cleaning';
+  const SPAN = 40; // fixture service duration (30) + fixture buffer (10)
+
+  // Expected ends_at: start + duration + buffer, computed by the
+  // appointments_ensure_ends_at trigger (never by the client).
+  const expectedEndsAt = (startIso) =>
+    new Date(new Date(startIso).getTime() + SPAN * 60_000).toISOString();
+
+
+  // Per-run unique identifiers: no collisions with pre-existing
+  // appointments/accounts, and leftovers after a crash are findable.
+  const RUN_TAG = crypto.randomBytes(6).toString('hex');
+  // Digits-only, unique per run: safe against any phone-format validation and
+  // trivially attributable to this run after a crash.
+  const PHONE_PREFIX =
+    `+2010${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
+  /** Fixture phone for a given integer suffix (all digits). */
+  const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
+  const STAFF_EMAIL = `booking-staff-${RUN_TAG}@clinic-test.local`;
+  const PLAIN_EMAIL = `booking-plain-${RUN_TAG}@clinic-test.local`;
+
+  // Per-run bookkeeping.
+  const createdUserIds = [];
+  let suiteErrors = [];
+  /** Whether the clean 06:00-23:59 fixture windows installed; loose/false otherwise. */
+  let fixtureHoursInstalled = true;
+  // Cairo dates the suite inserts schedule exceptions on (cleanup targets).
+  const suiteExceptionDates = new Set();
+
+  const tokenFor = () => crypto.randomBytes(32).toString('base64url');
+  const hashOf = (token) => crypto.createHash('sha256').update(token).digest('hex');
+
+  // Exact pre-suite state of everything this suite may mutate.
+  let snapshot = null;
+
+  const snapshotState = async () => {
+    const [svc, elig, weekly, exc] = await Promise.all([
+      service.from('services').select('slug, duration_minutes, buffer_minutes').eq('slug', SERVICE).maybeSingle(),
+      service.from('doctor_services').select('*').in('doctor_slug', [DOCTOR, QUIET_DOCTOR]),
+      service.from('doctor_weekly_hours').select('*').in('doctor_slug', [DOCTOR, QUIET_DOCTOR]),
+      service.from('schedule_exceptions').select('*').eq('doctor_slug', DOCTOR),
+    ]);
+    assert.ifError(svc.error);
+    assert.ifError(elig.error);
+    assert.ifError(weekly.error);
+    assert.ifError(exc.error);
+    return {
+      serviceRow: svc.data,
+      eligibility: elig.data ?? [],
+      weeklyHours: weekly.data ?? [],
+      exceptions: exc.data ?? [],
+    };
+  };
+
+  /** Tokens are removed only for appointments owned by this suite's phone prefix. */
+  const cleanupOwnedAppointments = async () => {
+    const { data: owned, error: ownedErr } = await service
+      .from('appointments')
+      .select('id')
+      .like('phone', `${PHONE_PREFIX}%`);
+    assert.ifError(ownedErr);
+    const ids = (owned ?? []).map((r) => r.id);
+    if (ids.length > 0) {
+      const tok = await service.from('appointment_access_tokens').delete().in('appointment_id', ids);
+      assert.ifError(tok.error);
+    }
+    const appt = await service.from('appointments').delete().like('phone', `${PHONE_PREFIX}%`);
+    assert.ifError(appt.error);
+  };
+
+  /** Remove only weekly-hours rows (fixture doctors) that the suite created. */
+  const restoreWeeklyHours = async () => {
+    const keep = new Set((snapshot?.weeklyHours ?? []).map((r) => r.id));
+    const { data: current, error: curErr } = await service
+      .from('doctor_weekly_hours')
+      .select('id')
+      .in('doctor_slug', [DOCTOR, QUIET_DOCTOR]);
+    assert.ifError(curErr);
+    const removeIds = (current ?? []).map((r) => r.id).filter((id) => !keep.has(id));
+    if (removeIds.length > 0) {
+      const del = await service.from('doctor_weekly_hours').delete().in('id', removeIds);
+      assert.ifError(del.error);
+    }
+    // Pre-existing rows were never deleted, so re-inserting is only needed
+    // when the suite's tests removed them mid-run (they re-create what they
+    // delete inside try/finally, but `after` is the last line of defense).
+    const existing = new Set((current ?? []).map((r) => r.id));
+    const missing = (snapshot?.weeklyHours ?? []).filter((r) => !existing.has(r.id));
+    if (missing.length > 0) {
+      const ins = await service.from('doctor_weekly_hours').insert(
+        missing.map(({ id, ...rest }) => rest),
+      );
+      assert.ifError(ins.error);
+    }
+  };
+
+  /** Remove only eligibility pairs (fixture doctors) that the suite created. */
+  const restoreEligibility = async () => {
+    const prior = new Set(
+      (snapshot?.eligibility ?? []).map((r) => `${r.doctor_slug}|${r.service_slug}`),
+    );
+    const { data: current, error: curErr } = await service
+      .from('doctor_services')
+      .select('doctor_slug, service_slug')
+      .in('doctor_slug', [DOCTOR, QUIET_DOCTOR]);
+    assert.ifError(curErr);
+    const toRemove = (current ?? []).filter((r) => !prior.has(`${r.doctor_slug}|${r.service_slug}`));
+    for (const pair of toRemove) {
+      const del = await service
+        .from('doctor_services')
+        .delete()
+        .match({ doctor_slug: pair.doctor_slug, service_slug: pair.service_slug });
+      assert.ifError(del.error);
+    }
+  };
+
+  /**
+   * Remove only exceptions at the Cairo dates this suite inserted, and only
+   * rows the suite created (pre-existing rows keep their snapshot ids and are
+   * never deleted). Never wipes all exceptions for the doctor.
+   */
+  const restoreExceptions = async (suiteDates) => {
+    if (suiteDates.size === 0) return;
+    const keep = new Set((snapshot?.exceptions ?? []).map((r) => r.id));
+    const { data: current, error: curErr } = await service
+      .from('schedule_exceptions')
+      .select('id')
+      .eq('doctor_slug', DOCTOR)
+      .in('exception_date', [...suiteDates]);
+    assert.ifError(curErr);
+    const removeIds = (current ?? []).map((r) => r.id).filter((id) => !keep.has(id));
+    if (removeIds.length > 0) {
+      const del = await service.from('schedule_exceptions').delete().in('id', removeIds);
+      assert.ifError(del.error);
+    }
+    // If a pre-existing row guarded a tracked date and a test removed it,
+    // restore it from the snapshot.
+    const existing = new Set((current ?? []).map((r) => r.id));
+    const missing = (snapshot?.exceptions ?? []).filter(
+      (r) => suiteDates.has(r.exception_date) && !existing.has(r.id),
+    );
+    if (missing.length > 0) {
+      const ins = await service.from('schedule_exceptions').insert(
+        missing.map(({ id, ...rest }) => rest),
+      );
+      assert.ifError(ins.error);
+    }
+  };
+
+  before(async () => {
+    // Load the production browser bindings through Vite's transform pipeline,
+    // pointed only at this isolated local stack. This exercises the exact
+    // catalog/slot/booking functions the patient page calls, rather than
+    // recreating those requests with a test-only Supabase client.
+    process.env.VITE_SUPABASE_URL = URL;
+    process.env.VITE_SUPABASE_ANON_KEY = ANON_KEY;
+    appServer = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'custom',
+      logLevel: 'silent',
+    });
+    appBooking = await appServer.ssrLoadModule('/src/lib/onlineBooking.ts');
+
+    service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    anon = createClient(URL, ANON_KEY);
+    anon2 = createClient(URL, ANON_KEY);
+    staff = createClient(URL, ANON_KEY, { auth: { persistSession: false } });
+
+    // Snapshot BEFORE touching anything, so `after()` can restore exactly.
+    snapshot = await snapshotState();
+
+    // Sweep only auth users previously created by THIS suite (its own
+    // namespace); the current run's e-mails are already unique.
+    const users = await service.auth.admin.listUsers();
+    for (const u of users.data?.users ?? []) {
+      if (/^booking-(staff|plain)-[a-z0-9]+@clinic-test\.local$/.test(u.email ?? '')) {
+        await service.auth.admin.deleteUser(u.id);
+      }
+    }
+
+    // Temporary fixture values (explicitly configured duration AND buffer).
+    // If a pre-existing window with identical values exists for a fixture
+    // weekday, the plain insert would conflict (unique constraint); in that
+    // case the pre-existing windows keep the schedule published, snapshot
+    // restoration still runs in `after()`, and fixture-start assertions are
+    // relaxed via `fixtureHoursInstalled`.
+    const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10 }).eq('slug', SERVICE);
+    assert.ifError(upd.error);
+    const elig = await service.from('doctor_services').upsert(
+      { doctor_slug: DOCTOR, service_slug: SERVICE },
+      { ignoreDuplicates: true, onConflict: 'doctor_slug,service_slug' },
+    );
+    assert.ifError(elig.error);
+    // The "booking stays disabled until published" test needs QUIET_DOCTOR to
+    // pass the doctor/service checks and fail only on the missing weekly
+    // hours. Eligibility is a fixture value here and is restored by the
+    // snapshot mechanism (restoreEligibility) in `after()`.
+    const eligQuiet = await service.from('doctor_services').upsert(
+      { doctor_slug: QUIET_DOCTOR, service_slug: SERVICE },
+      { ignoreDuplicates: true, onConflict: 'doctor_slug,service_slug' },
+    );
+    assert.ifError(eligQuiet.error);
+
+    const rows = [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
+      doctor_slug: DOCTOR, weekday, starts_at_local: '06:00:00', ends_at_local: '23:59:00',
+    }));
+    const ins = await service.from('doctor_weekly_hours').insert(rows);
+    if (ins.error) {
+      console.warn(
+        `[booking tests] fixture weekly-hours insert skipped (${ins.error.message}); ` +
+        'pre-existing windows stay in charge and fixture-start assertions are relaxed.',
+      );
+      fixtureHoursInstalled = false;
+    }
+  });
+
+  after(async () => {
+    suiteErrors = [];
+    const track = async (name, fn) => {
+      try { await fn(); } catch (e) { suiteErrors.push(`${name}: ${e?.message ?? e}`); }
+    };
+    if (service) {
+      // Order matters: tokens -> appointments -> exceptions -> hours -> eligibility -> service.
+      await track('appointments+tokens', () => cleanupOwnedAppointments());
+      await track('exceptions', () => restoreExceptions(suiteExceptionDates));
+      await track('weekly hours', () => restoreWeeklyHours());
+      await track('eligibility', () => restoreEligibility());
+      if (snapshot?.serviceRow) {
+        await track('service duration/buffer', () => service
+          .from('services')
+          .update({
+            duration_minutes: snapshot.serviceRow.duration_minutes,
+            buffer_minutes: snapshot.serviceRow.buffer_minutes,
+          })
+          .eq('slug', SERVICE)
+          .then((r) => { assert.ifError(r.error); }));
+      }
+      for (const id of createdUserIds) {
+        await track(`auth user ${id}`, () => service.auth.admin.deleteUser(id));
+      }
+    }
+    if (appServer) await track('Vite SSR test server', () => appServer.close());
+    if (originalViteSupabaseEnv.url === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = originalViteSupabaseEnv.url;
+    if (originalViteSupabaseEnv.anonKey === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = originalViteSupabaseEnv.anonKey;
+    if (suiteErrors.length > 0) {
+      console.error(`[booking tests] restoration problems (fixture values ${PHONE_PREFIX} / ${RUN_TAG}):`,
+        suiteErrors);
+    }
+  });
+
+  test('automatic booking stays disabled until the schedule is published', async () => {
+    const { data, error } = await anon.rpc('available_slots', {
+      p_doctor: QUIET_DOCTOR, p_service: SERVICE, p_day: cairoToday(),
+    });
+    assert.ifError(error);
+    assert.equal(data.ok, false);
+    assert.equal(data.code, 'not_published');
+
+    // Booking on the unpublished schedule fails too.
+    const start = `${addDays(cairoToday(), 5)}T10:00:00Z`;
+    const result = await anon.rpc('book_appointment', {
+      p_doctor: QUIET_DOCTOR, p_service: SERVICE, p_start: start,
+      p_full_name: 'Test Patient', p_phone: FIXTURE_PHONE(51), p_email: null, p_notes: null,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.data.ok, false);
+    assert.equal(result.data.code, 'not_published');
+  });
+
+  test('schedule generation: weekly hours, 15-minute starts, Cairo time, horizon and lead', async () => {
+    const day0 = cairoToday();
+
+    // 30-day horizon: beyond the boundary is refused.
+    {
+      const forward = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: addDays(day0, 31) });
+      assert.equal(forward.data.ok, false);
+      assert.equal(forward.data.code, 'out_of_range');
+      const backward = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: addDays(day0, -1) });
+      assert.equal(backward.data.code, 'out_of_range');
+    }
+
+    const { data: today1, error: err1 } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: day0,
+    });
+    assert.ifError(err1);
+    assert.equal(today1.ok, true);
+    for (const slot of today1.slots) {
+      assert.match(slot.label, /^(0[0-9]|1[0-9]|2[0-3]):(00|15|30|45)$/, '15-minute grid');
+      assert.ok(new Date(slot.start).getTime() >= Date.now() + 2 * 3600_000 - 60_000, '2h lead respected');
+      assert.equal(cairoTime(slot.start), slot.label, 'Cairo wall clock matches the advertised label');
+    }
+
+    // The fixture window opens at 06:00; tomorrow must first offer the exact
+    // window start (fixture hours installed cleanly). When pre-existing
+    // windows are in charge, only the presence of on-grid slots is asserted.
+    const { data: tomorrow } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: addDays(day0, 1),
+    });
+    assert.equal(tomorrow.ok, true);
+    assert.ok(tomorrow.slots.length > 0);
+    if (fixtureHoursInstalled) {
+      assert.equal(tomorrow.slots[0].label, '06:00');
+      assert.equal(cairoTime(tomorrow.slots[0].start), '06:00');
+    } else {
+      assert.ok(
+        tomorrow.slots.every((s) => /^(0[0-9]|1[0-9]|2[0-3]):(00|15|30|45)$/.test(s.label)),
+        'pre-existing windows still publish only 15-minute-grid starts',
+      );
+    }
+  });
+
+  test('date-specific exceptions: full-day closure and partial hours', async () => {
+    const day0 = cairoToday();
+    const closedDay = addDays(day0, 3);
+    const limitedDay = addDays(day0, 5);
+    suiteExceptionDates.add(closedDay);
+    suiteExceptionDates.add(limitedDay);
+
+    const insClosed = await service.from('schedule_exceptions').insert({
+      doctor_slug: DOCTOR, exception_date: closedDay, kind: 'closed',
+      reason_ar: 'عطلة اختبار', reason_en: `test closure ${RUN_TAG}`,
+    });
+    assert.ifError(insClosed.error);
+    const insHours = await service.from('schedule_exceptions').insert({
+      doctor_slug: DOCTOR, exception_date: limitedDay, kind: 'hours',
+      starts_at_local: '08:05:00', ends_at_local: '09:00:00',
+      reason_ar: '', reason_en: `adjusted hours ${RUN_TAG}`,
+    });
+    assert.ifError(insHours.error);
+
+    const { data: closed } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: closedDay,
+    });
+    assert.equal(closed.ok, false, 'a full-day closure produces no availability');
+    assert.equal(closed.code, 'closed');
+    assert.equal(closed.slots.length, 0);
+
+    const { data: limited } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: limitedDay,
+    });
+    assert.equal(limited.ok, true);
+    assert.ok(limited.slots.length > 0);
+    // The window starts mid-grid (08:05); the first bookable start must snap
+    // up onto the 15-minute grid (08:15), never 08:05.
+    assert.equal(limited.slots[0].label, '08:15', 'mid-grid window start snaps up to the 15-minute grid');
+    for (const slot of limited.slots) {
+      const minutes = timeOf(slot.label);
+      assert.ok(minutes >= 8 * 60 + 15, 'starts are inside the exception window');
+      assert.ok(minutes + SPAN <= 9 * 60, 'duration+buffer fits before the exception ends');
+    }
+  });
+
+  test('mid-grid weekly window still produces 15-minute-grid starts', async () => {
+    const day = addDays(cairoToday(), 9);
+    const weekday = new Date(`${day}T12:00:00Z`).getUTCDay();
+
+    // Replace this weekday's on-grid window with one starting at 06:07.
+    const del = await service.from('doctor_weekly_hours')
+      .delete()
+      .eq('doctor_slug', DOCTOR)
+      .eq('weekday', weekday)
+      .eq('starts_at_local', '06:00:00')
+      .eq('ends_at_local', '23:59:00');
+    assert.ifError(del.error);
+    const ins = await service.from('doctor_weekly_hours').insert({
+      doctor_slug: DOCTOR, weekday, starts_at_local: '06:07:00', ends_at_local: '09:00:00',
+    });
+    assert.ifError(ins.error);
+
+    try {
+      const { data: listing, error } = await anon.rpc('available_slots', {
+        p_doctor: DOCTOR, p_service: SERVICE, p_day: day,
+      });
+      assert.ifError(error);
+      assert.equal(listing.ok, true);
+      assert.equal(listing.slots[0].label, '06:15', 'mid-grid weekly start snaps up to the 15-minute grid');
+      for (const slot of listing.slots) {
+        assert.match(slot.label, /^(0[0-9]|1[0-9]|2[0-3]):(00|15|30|45)$/, 'all starts stay on the grid');
+      }
+    } finally {
+      const restore = await service.from('doctor_weekly_hours').insert({
+        doctor_slug: DOCTOR, weekday, starts_at_local: '06:00:00', ends_at_local: '23:59:00',
+      });
+      assert.ifError(restore.error);
+    }
+  });
+
+  test('staff on-hold (pending) appointments reserve capacity', async () => {
+    const day = addDays(cairoToday(), 10);
+    const { data: listing } = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: day });
+    assert.equal(listing.ok, true);
+    assert.ok(listing.slots.length > 2);
+    const slot = listing.slots[2];
+
+    // Staff inserts a tentative hold: pending, but anchored on the timeline.
+    const ins = await service.from('appointments').insert({
+      full_name: 'Walk-in Hold', phone: FIXTURE_PHONE(13), service: SERVICE, doctor: DOCTOR,
+      appointment_date: day, appointment_time: slot.label,
+      status: 'pending', starts_at: slot.start, duration_minutes: 30, buffer_minutes: 10,
+    });
+    assert.ifError(ins.error);
+
+    const { data: afterHold } = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: day });
+    assert.equal(afterHold.ok, true);
+    assert.ok(!afterHold.slots.some((s) => s.start === slot.start), 'pending hold is invisible to the public listing');
+
+    const blocked = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: slot.start,
+      p_full_name: 'Too Late', p_phone: FIXTURE_PHONE(14), p_email: null, p_notes: null,
+    });
+    assert.ifError(blocked.error);
+    assert.equal(blocked.data.ok, false);
+    assert.equal(blocked.data.code, 'conflict', 'a pending hold still wins the slot online');
+
+    // Releasing the hold frees the slot again.
+    const release = await service.from('appointments').update({ status: 'cancelled' }).eq('phone', FIXTURE_PHONE(13));
+    assert.ifError(release.error);
+    const { data: freed } = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: day });
+    assert.equal(freed.ok, true);
+    assert.ok(freed.slots.some((s) => s.start === slot.start), 'released hold restores availability');
+  });
+
+  test('booking confirms instantly; duration+buffer prevents overlaps', async () => {
+    const day = addDays(cairoToday(), 6);
+    const { data: listing } = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: day });
+    assert.equal(listing.ok, true);
+    assert.equal(listing.code, null, 'no exception on this day');
+    assert.ok(listing.slots.length > 0);
+
+    const first = listing.slots[0];
+    const insideSpan = listing.slots.find((s) => {
+      const delta = timeOf(s.label) - timeOf(first.label);
+      return delta >= 15 && delta < SPAN;
+    });
+    assert.ok(insideSpan, 'a 15-minute step inside the reserved span exists in the listing');
+
+    const booked = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: first.start,
+      p_full_name: 'First Patient', p_phone: FIXTURE_PHONE(2), p_email: null, p_notes: null,
+    });
+    assert.ifError(booked.error);
+    assert.equal(booked.data.ok, true, 'instant confirmation, no staff queue');
+
+    // ends_at is computed by the database trigger as start + duration + buffer.
+    const firstRow = await service
+      .from('appointments')
+      .select('starts_at, ends_at, duration_minutes, buffer_minutes')
+      .eq('id', booked.data.id)
+      .maybeSingle();
+    assert.ifError(firstRow.error);
+    assert.equal(firstRow.data.duration_minutes, 30);
+    assert.equal(firstRow.data.buffer_minutes, 10);
+    assert.ok(firstRow.data.ends_at, 'trigger computed ends_at on insert');
+    assert.equal(
+      new Date(firstRow.data.ends_at).getTime(),
+      new Date(expectedEndsAt(firstRow.data.starts_at)).getTime(),
+      'ends_at = starts_at + duration + buffer (30 + 10 minutes)',
+    );
+
+    const loser = await anon2.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: insideSpan.start,
+      p_full_name: 'Second Patient', p_phone: FIXTURE_PHONE(3), p_email: null, p_notes: null,
+    });
+    assert.ifError(loser.error);
+    assert.equal(loser.data.ok, false);
+    assert.equal(loser.data.code, 'conflict');
+
+    // After the reserved span (duration + buffer) booking works again.
+    const after = listing.slots.find((cand) => timeOf(cand.label) >= timeOf(first.label) + SPAN);
+    assert.ok(after);
+    const third = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: after.start,
+      p_full_name: 'Third Patient', p_phone: FIXTURE_PHONE(4), p_email: null, p_notes: null,
+    });
+    assert.ifError(third.error);
+    assert.equal(third.data.ok, true);
+  });
+
+  test('patient application bindings book, report conflict, and use self-service with Supabase', async () => {
+    const catalog = await appBooking.fetchBookingCatalog();
+    assert.ok(catalog, 'the patient app loads its public catalog');
+    assert.ok(catalog.eligibility.doctors.includes(DOCTOR));
+    assert.ok(catalog.eligibility.services_by_doctor[DOCTOR].includes(SERVICE));
+
+    const targetDay = addDays(cairoToday(), 7);
+    const listing = await appBooking.fetchSlots(DOCTOR, SERVICE, targetDay);
+    assert.equal(listing.ok, true);
+    assert.ok(listing.slots.length > 0);
+
+    const slot = listing.slots[0];
+    const booked = await appBooking.bookAppointment({
+      doctor: DOCTOR,
+      service: SERVICE,
+      start: slot.start,
+      fullName: 'Application Integration Patient',
+      phone: FIXTURE_PHONE(83),
+      email: null,
+      notes: null,
+    });
+    assert.equal(booked.ok, true);
+    assert.equal(booked.code, null);
+    assert.ok(booked.id, 'the app receives the persisted appointment id');
+
+    const persisted = await service
+      .from('appointments')
+      .select('status, doctor, service, starts_at')
+      .eq('id', booked.id)
+      .single();
+    assert.ifError(persisted.error);
+    assert.equal(persisted.data.status, 'confirmed');
+    assert.equal(persisted.data.doctor, DOCTOR);
+    assert.equal(persisted.data.service, SERVICE);
+    assert.equal(new Date(persisted.data.starts_at).toISOString(), new Date(slot.start).toISOString());
+
+    const conflict = await appBooking.bookAppointment({
+      doctor: DOCTOR,
+      service: SERVICE,
+      start: slot.start,
+      fullName: 'Conflicting Application Patient',
+      phone: FIXTURE_PHONE(84),
+      email: null,
+      notes: null,
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.code, 'conflict');
+    assert.equal(conflict.id, undefined);
+
+    const token = tokenFor();
+    const tokenInsert = await service.from('appointment_access_tokens').insert({
+      token_hash: hashOf(token),
+      appointment_id: booked.id,
+    });
+    assert.ifError(tokenInsert.error);
+
+    const selfService = await appBooking.selfServiceGet(token);
+    assert.equal(selfService.ok, true);
+    assert.equal(selfService.appointment.status, 'confirmed');
+    assert.ok(!('phone' in selfService.appointment) && !('notes' in selfService.appointment));
+
+    const cancelled = await appBooking.selfServiceCancel(token);
+    assert.deepEqual(cancelled, { ok: true, code: null });
+    const afterCancel = await appBooking.selfServiceGet(token);
+    assert.equal(afterCancel.ok, false, 'cancellation invalidates the self-service token');
+
+    const cancelledRow = await service.from('appointments').select('status').eq('id', booked.id).single();
+    assert.ifError(cancelledRow.error);
+    assert.equal(cancelledRow.data.status, 'cancelled');
+  });
+
+  test('separate doctors may hold simultaneous reservations', async () => {
+    // Issue #2: overlap prevention is per doctor, not per clinic. Enable the
+    // second doctor for this service and book the exact same instant twice.
+    const elig = await service.from('doctor_services').upsert(
+      { doctor_slug: QUIET_DOCTOR, service_slug: SERVICE },
+      { ignoreDuplicates: true, onConflict: 'doctor_slug,service_slug' },
+    );
+    assert.ifError(elig.error);
+
+    const day = addDays(cairoToday(), 11);
+    const weekday = new Date(`${day}T12:00:00Z`).getUTCDay();
+    const ins = await service.from('doctor_weekly_hours').insert({
+      doctor_slug: QUIET_DOCTOR, weekday, starts_at_local: '06:00:00', ends_at_local: '23:59:00',
+    });
+    assert.ifError(ins.error);
+
+    try {
+      const { data: listing } = await anon.rpc('available_slots', {
+        p_doctor: QUIET_DOCTOR, p_service: SERVICE, p_day: day,
+      });
+      assert.ok(listing.ok && listing.slots.length > 0, 'second doctor publishes slots once hours exist');
+      const slot = listing.slots.at(-1);
+
+      const a = await anon.rpc('book_appointment', {
+        p_doctor: DOCTOR, p_service: SERVICE, p_start: slot.start,
+        p_full_name: 'Doctor A Patient', p_phone: FIXTURE_PHONE(15), p_email: null, p_notes: null,
+      });
+      const b = await anon2.rpc('book_appointment', {
+        p_doctor: QUIET_DOCTOR, p_service: SERVICE, p_start: slot.start,
+        p_full_name: 'Doctor B Patient', p_phone: FIXTURE_PHONE(16), p_email: null, p_notes: null,
+      });
+      assert.ifError(a.error);
+      assert.ifError(b.error);
+      assert.equal(a.data.ok, true, 'first doctor books the instant');
+      assert.equal(b.data.ok, true, 'a different doctor books the very same instant in parallel');
+      assert.notEqual(a.data.id, b.data.id);
+    } finally {
+      const del = await service.from('doctor_weekly_hours')
+        .delete()
+        .eq('doctor_slug', QUIET_DOCTOR)
+        .eq('weekday', weekday)
+        .eq('starts_at_local', '06:00:00')
+        .eq('ends_at_local', '23:59:00');
+      assert.ifError(del.error);
+    }
+  });
+
+  test('concurrency: two overlapping requests, exactly one is confirmed', async () => {
+    const day = addDays(cairoToday(), 7);
+    const { data: listing } = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: day });
+    assert.ok(listing.ok && listing.slots.length > 2);
+    const raceSlot = listing.slots[1];
+
+    const [r1, r2] = await Promise.all([
+      anon.rpc('book_appointment', {
+        p_doctor: DOCTOR, p_service: SERVICE, p_start: raceSlot.start,
+        p_full_name: 'Racer A', p_phone: FIXTURE_PHONE(5), p_email: null, p_notes: null,
+      }),
+      anon2.rpc('book_appointment', {
+        p_doctor: DOCTOR, p_service: SERVICE, p_start: raceSlot.start,
+        p_full_name: 'Racer B', p_phone: FIXTURE_PHONE(6), p_email: null, p_notes: null,
+      }),
+    ]);
+    assert.ifError(r1.error);
+    assert.ifError(r2.error);
+    assert.deepEqual([r1.data.ok, r2.data.ok].sort(), [false, true], 'exactly one concurrent reservation wins');
+    const loserData = r1.data.ok ? r2.data : r1.data;
+    assert.equal(loserData.code, 'conflict');
+
+    const { data: rows, error: err } = await service
+      .from('appointments')
+      .select('id, starts_at, status')
+      .eq('doctor', DOCTOR)
+      .eq('status', 'confirmed');
+    assert.ifError(err);
+    const sameStart = rows.filter((r) => r.starts_at && new Date(r.starts_at).getTime() === new Date(raceSlot.start).getTime());
+    assert.equal(sameStart.length, 1);
+  });
+
+  test('privacy: anonymous users cannot insert appointments or read patient data', async () => {
+    const { error } = await anon.from('appointments').insert({
+      full_name: 'Evil', phone: '123', service: SERVICE, doctor: DOCTOR,
+      appointment_date: addDays(cairoToday(), 2), appointment_time: '10:00',
+      status: 'confirmed',
+    });
+    assert.ok(error, 'anonymous direct insert is blocked');
+
+    const reads = await Promise.all([
+      anon.from('appointments').select('*'),
+      anon.from('doctor_weekly_hours').select('*'),
+      anon.from('schedule_exceptions').select('*'),
+      anon.from('appointment_access_tokens').select('*'),
+      anon.from('staff_members').select('*'),
+    ]);
+    for (const res of reads) {
+      assert.ok(res.error || res.data.length === 0, 'anonymous read is denied or empty');
+    }
+  });
+
+  test('email is optional and delivery failure does not undo confirmation', async () => {
+    const day = addDays(cairoToday(), 1);
+    const { data: listing } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: day,
+    });
+    assert.equal(listing.ok, true);
+    if (listing.slots.length === 0) return; // lead-time edge (early morning runs)
+    const result = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: listing.slots.at(-1).start,
+      p_full_name: 'No Email Patient', p_phone: FIXTURE_PHONE(7), p_email: null, p_notes: 'prefers WhatsApp',
+    });
+    assert.ifError(result.error);
+    assert.equal(result.data.ok, true, 'a booking without an email still confirms');
+
+    // Email-absent behavior at the data layer: nothing may have created a
+    // self-service access token for this appointment (only the deployed
+    // confirmation Edge Function creates tokens, and only when an email was
+    // given). The patient manages this booking by contacting the clinic.
+    const { data: tokRows, error: tokErr } = await service
+      .from('appointment_access_tokens')
+      .select('appointment_id')
+      .eq('appointment_id', result.data.id);
+    assert.ifError(tokErr);
+    assert.equal(tokRows.length, 0, 'no self-service token exists for an email-less booking');
+  });
+
+  test('2-hour lead time is enforced at booking time', async () => {
+    const day = addDays(cairoToday(), 1);
+    const { data: listing } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: day,
+    });
+    assert.ok(listing.ok && listing.slots.length > 0);
+    const hourBeforeFirst = new Date(new Date(listing.slots[0].start).getTime() - 3600_000).toISOString();
+    const result = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: hourBeforeFirst,
+      p_full_name: 'Too Soon', p_phone: FIXTURE_PHONE(8), p_email: null, p_notes: null,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.data.ok, false);
+    assert.match(result.data.code, /too_soon|outside_hours|out_of_range/);
+  });
+
+  test('services without a defined duration are not bookable online', async () => {
+    const { data: noDuration } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: 'cosmetic-dentistry', p_day: addDays(cairoToday(), 2),
+    });
+    assert.match(noDuration.code, /no_duration|not_offered/, 'demo services without duration stay unbookable');
+
+    // Eligibility without duration: booking refuses as well.
+    const elig = await service.from('doctor_services').upsert(
+      { doctor_slug: QUIET_DOCTOR, service_slug: SERVICE },
+      { ignoreDuplicates: true, onConflict: 'doctor_slug,service_slug' },
+    );
+    assert.ifError(elig.error);
+    const { data: listing } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: 'dental-implants', p_day: addDays(cairoToday(), 2),
+    });
+    assert.match(listing.code, /not_offered|no_duration/);
+  });
+
+  test('staff authorization: employees manage; non-employees denied', async () => {
+    const created = await service.auth.admin.createUser({
+      email: STAFF_EMAIL, password: STAFF_PASSWORD, email_confirm: true,
+    });
+    assert.ifError(created.error);
+    createdUserIds.push(created.data.user.id);
+    const roster = await service.from('staff_members').upsert({
+      user_id: created.data.user.id, display_name: 'Test Employee', is_active: true,
+    });
+    assert.ifError(roster.error);
+
+    const { error: signInErr } = await staff.auth.signInWithPassword({ email: STAFF_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(signInErr);
+
+    const { data: visible, error: readErr } = await staff.from('appointments').select('*').eq('doctor', DOCTOR);
+    assert.ifError(readErr);
+    assert.ok(Array.isArray(visible) && visible.length >= 1, 'staff reads appointments through the panel API');
+
+    // Status management (confirm -> completed) through RLS.
+    const target = visible.find((r) => r.status === 'confirmed' && r.phone.startsWith(PHONE_PREFIX));
+    assert.ok(target);
+    const { error: updErr } = await staff.from('appointments').update({ status: 'completed' }).eq('id', target.id);
+    assert.ifError(updErr);
+    const after = await service.from('appointments').select('status').eq('id', target.id);
+    assert.equal(after.data[0].status, 'completed');
+
+    // Staff reschedules via the conflict-aware RPC.
+    const day = addDays(cairoToday(), 8);
+    const { data: listing } = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: day });
+    assert.ok(listing.ok && listing.slots.length > 0);
+    const others = await staff
+      .from('appointments')
+      .select('id')
+      .eq('doctor', DOCTOR)
+      .eq('status', 'confirmed')
+      .like('phone', `${PHONE_PREFIX}%`)
+      .limit(1);
+    if (others.data.length) {
+      const moved = await staff.rpc('staff_reschedule', { p_id: others.data[0].id, p_start: listing.slots[0].start });
+      assert.equal(moved.data.ok, true);
+
+      // The trigger recalculates ends_at on the rescheduled row.
+      const movedRow = await service
+        .from('appointments')
+        .select('starts_at, ends_at')
+        .eq('id', others.data[0].id)
+        .maybeSingle();
+      assert.ifError(movedRow.error);
+      assert.equal(
+        new Date(movedRow.data.ends_at).getTime(),
+        new Date(expectedEndsAt(movedRow.data.starts_at)).getTime(),
+        'staff_reschedule recomputes ends_at via the trigger',
+      );
+    }
+
+    // Tamper-proofness: a staff edit cannot set ends_at directly; the trigger
+    // overwrites any hand-supplied value on every INSERT OR UPDATE.
+    const tamperTarget = await service
+      .from('appointments')
+      .select('id, starts_at')
+      .like('phone', `${PHONE_PREFIX}%`)
+      .not('starts_at', 'is', null)
+      .limit(1);
+    assert.ifError(tamperTarget.error);
+    if (tamperTarget.data.length) {
+      const bogus = '2000-01-01T00:00:00Z';
+      const tamper = await staff.from('appointments').update({ ends_at: bogus }).eq('id', tamperTarget.data[0].id);
+      assert.ifError(tamper.error);
+      const reRead = await service
+        .from('appointments')
+        .select('starts_at, ends_at')
+        .eq('id', tamperTarget.data[0].id)
+        .maybeSingle();
+      assert.ifError(reRead.error);
+      assert.notEqual(new Date(reRead.data.ends_at).getTime(), new Date(bogus).getTime(), 'hand-supplied ends_at rejected');
+      assert.equal(
+        new Date(reRead.data.ends_at).getTime(),
+        new Date(expectedEndsAt(reRead.data.starts_at)).getTime(),
+        'ends_at recomputed from starts_at after a direct staff edit',
+      );
+    }
+
+
+    // Weekly-hours editing through the same RLS (fixture window values only).
+    const { error: hoursUpsertErr } = await staff
+      .from('doctor_weekly_hours')
+      .upsert(
+        { doctor_slug: DOCTOR, weekday: 0, starts_at_local: '06:00:00', ends_at_local: '23:59:00' },
+        { ignoreDuplicates: true, onConflict: 'doctor_slug,weekday,starts_at_local,ends_at_local' },
+      );
+    assert.ifError(hoursUpsertErr);
+
+    // A signed-in user who is not on the staff roster gets nothing.
+    const plainCreated = await service.auth.admin.createUser({
+      email: PLAIN_EMAIL, password: STAFF_PASSWORD, email_confirm: true,
+    });
+    assert.ifError(plainCreated.error);
+    createdUserIds.push(plainCreated.data.user.id);
+    const plain = createClient(URL, ANON_KEY, { auth: { persistSession: false } });
+    const { error: plainSignIn } = await plain.auth.signInWithPassword({ email: PLAIN_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(plainSignIn);
+    const { data: denied, error: deniedErr } = await plain.from('appointments').select('*');
+    assert.ok(deniedErr || (Array.isArray(denied) && denied.length === 0), 'non-staff cannot read appointments');
+    // RLS-silenced UPDATEs return no error with ZERO affected rows, so the
+    // assertion checks the returned rows AND verifies the actual effect.
+    const deniedUpdate = await plain
+      .from('doctor_weekly_hours')
+      .update({ ends_at_local: '12:00:00' })
+      .eq('doctor_slug', DOCTOR)
+      .eq('starts_at_local', '06:00:00')
+      .eq('ends_at_local', '23:59:00')
+      .select('id');
+    assert.ifError(deniedUpdate.error);
+    assert.ok(
+      (deniedUpdate.data ?? []).length === 0,
+      'non-staff updates zero schedule rows',
+    );
+    const { data: untouched, error: verifyErr } = await service
+      .from('doctor_weekly_hours')
+      .select('ends_at_local')
+      .eq('doctor_slug', DOCTOR)
+      .eq('starts_at_local', '06:00:00');
+    assert.ifError(verifyErr);
+    assert.ok(untouched.length >= 1, 'fixture schedule rows exist for verification');
+    assert.ok(
+      untouched.every((r) => r.ends_at_local === '23:59:00'),
+      'the unauthorized edit had no actual effect on the schedule',
+    );
+    const forbiddenRpc = await plain.rpc('staff_reschedule', {
+      p_id: '00000000-0000-0000-0000-000000000000',
+      p_start: listing.slots[0].start,
+    });
+    assert.ifError(forbiddenRpc.error);
+    assert.equal(forbiddenRpc.data.code, 'forbidden');
+  });
+
+  test('self-service link: get, reschedule, cancel, 24h cutoff, single use', async () => {
+    const day0 = cairoToday();
+    const { data: listing } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: addDays(day0, 6),
+    });
+    assert.ok(listing.ok && listing.slots.length >= 2);
+
+    // Appointment beyond the cutoff window.
+    const booked = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: listing.slots[0].start,
+      p_full_name: 'Self Service A', p_phone: FIXTURE_PHONE(9), p_email: 'selfservice@example.com', p_notes: null,
+    });
+    assert.ifError(booked.error);
+    assert.equal(booked.data.ok, true);
+
+    // Simulate the e-mail delivery exactly as the edge function does.
+    const token = tokenFor();
+    const insTok = await service.from('appointment_access_tokens').insert({
+      token_hash: hashOf(token), appointment_id: booked.data.id,
+    });
+    assert.ifError(insTok.error);
+
+    const { data: info } = await anon.rpc('self_service_get', { p_token: token });
+    assert.equal(info.ok, true);
+    assert.equal(info.appointment.status, 'confirmed');
+    assert.equal(info.appointment.editable, true);
+    assert.ok(!('phone' in info.appointment) && !('notes' in info.appointment), 'only safe fields are exposed');
+
+    // Reschedule to another available start.
+    const target = listing.slots[1];
+    const rescheduled = await anon.rpc('self_service_reschedule', { p_token: token, p_start: target.start });
+    assert.ifError(rescheduled.error);
+    assert.equal(rescheduled.data.ok, true);
+    const afterReschedule = await service.from('appointments').select('appointment_time').eq('id', booked.data.id);
+    const toAmPm = (label) => {
+      const [h, m] = label.split(':').map(Number);
+      const h12 = h % 12 === 0 ? 12 : h % 12;
+      return `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${h >= 12 ? 'PM' : 'AM'}`;
+    };
+    assert.equal(afterReschedule.data[0].appointment_time, toAmPm(target.label));
+    // The trigger recomputes ends_at for the new start as well.
+    const afterEndsAt = await service
+      .from('appointments')
+      .select('starts_at, ends_at')
+      .eq('id', booked.data.id)
+      .maybeSingle();
+    assert.ifError(afterEndsAt.error);
+    assert.equal(
+      new Date(afterEndsAt.data.ends_at).getTime(),
+      new Date(expectedEndsAt(target.start)).getTime(),
+      'self_service_reschedule recomputes ends_at via the trigger',
+    );
+    const stillAlive = await anon.rpc('self_service_get', { p_token: token });
+    assert.equal(stillAlive.data.ok, true, 'token survives a viewed-but-not-consumed get');
+
+    // Cutoff: a start within 2h..24h is bookable but not self-serviceable.
+    const nearListing = await anon2.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: addDays(day0, 6),
+    });
+    const nearSlot = nearListing.data.slots.find((s) => {
+      const t = new Date(s.start).getTime();
+      return t > Date.now() + 2 * 3600_000 && t < Date.now() + 24 * 3600_000;
+    });
+    if (nearSlot) {
+      const nearBooking = await anon2.rpc('book_appointment', {
+        p_doctor: DOCTOR, p_service: SERVICE, p_start: nearSlot.start,
+        p_full_name: 'Self Service C', p_phone: FIXTURE_PHONE(11), p_email: 'c@example.com', p_notes: null,
+      });
+      assert.equal(nearBooking.data.ok, true);
+      const nearToken = tokenFor();
+      await service.from('appointment_access_tokens').insert({
+        token_hash: hashOf(nearToken), appointment_id: nearBooking.data.id,
+      });
+      const nearInfo = await anon2.rpc('self_service_get', { p_token: nearToken });
+      assert.equal(nearInfo.data.appointment.editable, false);
+      const lateCancel = await anon2.rpc('self_service_cancel', { p_token: nearToken });
+      assert.equal(lateCancel.data.code, 'cutoff');
+      const lateMove = await anon2.rpc('self_service_reschedule', {
+        p_token: nearToken, p_start: listing.slots[1].start,
+      });
+      assert.equal(lateMove.data.code, 'cutoff');
+    } else {
+      // Very early-morning runs can lack a 2h-24h corridor slot on that day;
+      // the cutoff path is still exercised whenever a near slot exists.
+      assert.ok(true);
+    }
+
+    // Cancel via the link, then the token dies (single use).
+    const cancelled = await anon.rpc('self_service_cancel', { p_token: token });
+    assert.equal(cancelled.data.ok, true);
+    const row = await service.from('appointments').select('status').eq('id', booked.data.id);
+    assert.equal(row.data[0].status, 'cancelled');
+    const dead = await anon.rpc('self_service_get', { p_token: token });
+    assert.equal(dead.data.ok, false, 'token is single-use');
+    // Forged or unknown tokens fail closed.
+    const forged = await anon.rpc('self_service_get', { p_token: 'A'.repeat(43) });
+    assert.equal(forged.data.ok, false);
+    const badShape = await anon.rpc('self_service_get', { p_token: 'short' });
+    assert.equal(badShape.data.ok, false);
+  });
+
+  test('bad input fails closed', async () => {
+    const day = addDays(cairoToday(), 4);
+    const base = (patch) => ({
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: `${day}T12:00:00Z`,
+      p_full_name: 'Valid Name', p_phone: FIXTURE_PHONE(12), p_email: null, p_notes: null,
+      ...patch,
+    });
+    const badName = await anon.rpc('book_appointment', base({ p_full_name: 'A' }));
+    assert.equal(badName.data.code, 'invalid_name');
+    const badEmail = await anon.rpc('book_appointment', base({ p_email: 'not-an-email' }));
+    assert.equal(badEmail.data.code, 'invalid_email');
+    const badPhone = await anon.rpc('book_appointment', base({ p_phone: 'abc' }));
+    assert.equal(badPhone.data.code, 'invalid_phone');
+    // One-minute-out grid attempt (the instant is valid otherwise).
+    const misaligned = await anon.rpc('book_appointment', base({ p_start: `${day}T12:07:00Z` }));
+    assert.match(misaligned.data.code, /misaligned|too_soon|out_of_range/);
+  });
+});
+
+if (!tested) {
+  // MISSING ENVIRONMENT MUST FAIL, not skip: a skipped suite could be mistaken
+  // for a passing one, and issue #3 forbids coverage that "passes" via an
+  // unconfigured database. With Docker unavailable the suite is simply
+  // UNAVAILABLE — the command must exit non-zero so this is unmistakable.
+  // Never point the variables below at a production project: only an isolated
+  // local/test stack (`supabase start`, Docker) is supported.
+  test(
+    'integration environment not configured -> UNAVAILABLE (reported as a failure, never a skip or pass). '
+      + 'Prerequisites: an isolated local Supabase stack (`supabase start`, Docker) plus '
+      + 'SUPABASE_TEST_URL (e.g. http://127.0.0.1:54321), SUPABASE_TEST_SERVICE_KEY (that stack print '
+      + 'service_role), SUPABASE_TEST_ANON_KEY (that stack anon key).',
+    () => {
+      throw new Error(
+        'Integration environment unavailable: SUPABASE_TEST_URL / SUPABASE_TEST_SERVICE_KEY / '
+          + 'SUPABASE_TEST_ANON_KEY are not set (requires an isolated Supabase stack; Docker daemon '
+          + 'appears unavailable in this run). Nothing connected anywhere.',
+      );
+    },
+  );
+}

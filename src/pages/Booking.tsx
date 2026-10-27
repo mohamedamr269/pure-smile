@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Calendar,
@@ -9,120 +9,367 @@ import {
   AlertCircle,
   Loader2,
   ChevronRight,
+  Clock,
+  Phone,
+  Mail,
 } from 'lucide-react';
-import { services, doctors, whatsappLink, clinicInfo } from '../data/clinic';
-import { supabase, isDemoMode } from '../lib/supabase';
+import { doctors as staticDoctors, whatsappLink, clinicInfo } from '../data/clinic';
+import { isDemoMode } from '../lib/supabase';
 import PageHero from '../components/PageHero';
 import { useLanguage, bilingual } from '../lib/language';
-
-const timeSlots = [
-  '08:00 AM', '09:00 AM', '10:00 AM', '11:00 AM',
-  '12:00 PM', '02:00 PM', '03:00 PM', '04:00 PM',
-  '05:00 PM', '06:00 PM',
-];
+import {
+  fetchBookingCatalog,
+  fetchSlots,
+  bookAppointment,
+  sendConfirmationEmail,
+  cairoToday,
+  addCairoDays,
+  formatSlotLabel,
+  bookingCodeMessage,
+  type Catalog,
+  type SlotDay,
+} from '../lib/onlineBooking';
+import { attemptBooking } from '../lib/bookingFlow';
 
 type FormData = {
+  doctor_slug: string;
+  doctor_name: string;
+  service_slug: string;
+  service_name: string;
+  duration_minutes: number;
+  appointment_date: string;
+  appointment_time: string;
+  start: string;
   full_name: string;
   phone: string;
   email: string;
-  service: string;
-  doctor: string;
-  appointment_date: string;
-  appointment_time: string;
   notes: string;
 };
 
 const emptyForm: FormData = {
+  doctor_slug: '',
+  doctor_name: '',
+  service_slug: '',
+  service_name: '',
+  duration_minutes: 0,
+  appointment_date: '',
+  appointment_time: '',
+  start: '',
   full_name: '',
   phone: '',
   email: '',
-  service: '',
-  doctor: '',
-  appointment_date: '',
-  appointment_time: '',
   notes: '',
 };
 
 export default function Booking() {
   const { language } = useLanguage();
   const english = language === 'en';
+
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(true);
+
   const [form, setForm] = useState<FormData>(emptyForm);
   const [step, setStep] = useState(1);
   const [submitting, setSubmitting] = useState(false);
   const [success, setSuccess] = useState(false);
+  const [emailDelivered, setEmailDelivered] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const today = useMemo(() => new Date().toISOString().split('T')[0], []);
+  // Available slots
+  const [slotsLoading, setSlotsLoading] = useState(false);
+  const [slotsResult, setSlotsResult] = useState<SlotDay | null>(null);
 
-  const update = (field: keyof FormData, value: string) => {
+  const minDate = useMemo(() => cairoToday(), []);
+  const maxDate = useMemo(() => addCairoDays(30), []);
+
+  // Fetch catalog on mount
+  useEffect(() => {
+    let mounted = true;
+    async function load() {
+      setCatalogLoading(true);
+      try {
+        const cat = await fetchBookingCatalog();
+        if (mounted) setCatalog(cat);
+      } catch (e) {
+        console.error('Catalog fetch error:', e);
+      } finally {
+        if (mounted) setCatalogLoading(false);
+      }
+    }
+    load();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Doctors list (from catalog or fallback)
+  const doctorsList = useMemo(() => {
+    if (catalog && catalog.doctors.length > 0) {
+      return catalog.doctors.map((d) => {
+        const staticDoc = staticDoctors.find((sd) => sd.id === d.slug);
+        return {
+          slug: d.slug,
+          name_ar: d.name_ar,
+          name_en: d.name_en,
+          specialty_ar: d.specialty_ar,
+          specialty_en: d.specialty_en,
+          image: staticDoc?.image || 'https://images.pexels.com/photos/37272329/pexels-photo-37272329/free-photo-of-portrait-of-confident-female-doctor-with-hijab.png',
+        };
+      });
+    }
+    return staticDoctors.map((d) => ({
+      slug: d.id,
+      name_ar: d.name,
+      name_en: d.nameEn,
+      specialty_ar: d.specialty,
+      specialty_en: d.specialtyEn,
+      image: d.image,
+    }));
+  }, [catalog]);
+
+  // Services offered by the selected doctor
+  const offeredServices = useMemo(() => {
+    if (!form.doctor_slug || !catalog) return [];
+    const eligibleSlugs = catalog.eligibility.services_by_doctor[form.doctor_slug] || [];
+    return catalog.services.filter((s) => eligibleSlugs.includes(s.slug));
+  }, [form.doctor_slug, catalog]);
+
+  const update = (field: keyof FormData, value: string | number) => {
     setForm((prev) => ({ ...prev, [field]: value }));
     setError(null);
   };
 
-  const canProceedStep1 = form.service && form.doctor;
-  const canProceedStep2 = form.appointment_date && form.appointment_time;
-  const canSubmit = form.full_name.trim() && form.phone.trim();
+  // Fetch slots whenever date or selection changes
+  const loadSlotsForDate = useCallback(
+    async (doctorSlug: string, serviceSlug: string, date: string) => {
+      if (!doctorSlug || !serviceSlug || !date) {
+        setSlotsResult(null);
+        return;
+      }
+      setSlotsLoading(true);
+      setError(null);
+      try {
+        const res = await fetchSlots(doctorSlug, serviceSlug, date);
+        setSlotsResult(res);
+      } catch (err) {
+        console.error('Error fetching slots:', err);
+        setSlotsResult({ ok: false, code: 'unavailable', slots: [] });
+      } finally {
+        setSlotsLoading(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (form.doctor_slug && form.service_slug && form.appointment_date) {
+      loadSlotsForDate(form.doctor_slug, form.service_slug, form.appointment_date);
+    } else {
+      setSlotsResult(null);
+    }
+  }, [form.doctor_slug, form.service_slug, form.appointment_date, loadSlotsForDate]);
+
+  const handleSelectDoctor = (doc: (typeof doctorsList)[0]) => {
+    const docName = english ? doc.name_en : doc.name_ar;
+    setForm((prev) => ({
+      ...prev,
+      doctor_slug: doc.slug,
+      doctor_name: docName,
+      service_slug: '',
+      service_name: '',
+      duration_minutes: 0,
+      appointment_date: '',
+      appointment_time: '',
+      start: '',
+    }));
+    setError(null);
+  };
+
+  const handleSelectService = (srv: (typeof offeredServices)[0]) => {
+    if (
+      srv.duration_minutes === null ||
+      srv.duration_minutes <= 0 ||
+      srv.buffer_minutes === null ||
+      srv.buffer_minutes < 0
+    ) return;
+    const srvName = english ? srv.name_en : srv.name_ar;
+    setForm((prev) => ({
+      ...prev,
+      service_slug: srv.slug,
+      service_name: srvName,
+      duration_minutes: srv.duration_minutes || 0,
+      appointment_date: '',
+      appointment_time: '',
+      start: '',
+    }));
+    setError(null);
+  };
+
+  const handleSelectSlot = (slot: { start: string; label: string }) => {
+    setForm((prev) => ({
+      ...prev,
+      start: slot.start,
+      appointment_time: formatSlotLabel(slot.label, language),
+    }));
+    setError(null);
+  };
+
+  const canProceedStep1 = Boolean(form.doctor_slug && form.service_slug && form.duration_minutes > 0);
+  const canProceedStep2 = Boolean(form.appointment_date && form.start);
+  const canSubmit = Boolean(form.full_name.trim().length >= 2 && form.phone.trim().length >= 6);
 
   const handleSubmit = async () => {
     if (!canSubmit) {
       setError(bilingual(language, 'من فضلك أدخل الاسم ورقم الهاتف.', 'Please enter your name and phone number.'));
       return;
     }
-    setSubmitting(true);
-    setError(null);
-    if (isDemoMode || !supabase) {
-      setSuccess(true);
-      setSubmitting(false);
+
+    if (isDemoMode) {
+      setError(
+        bilingual(
+          language,
+          'الحجز التلقائي غير متاح لعدم اكتمال بيانات الجدول الزمني. يُرجى التواصل عبر واتساب لتأكيد الحجز.',
+          'Automatic booking is disabled until live schedule data is connected. Please contact us via WhatsApp.',
+        ),
+      );
       return;
     }
+
+    setSubmitting(true);
+    setError(null);
+
     try {
-      const { error: dbError } = await supabase.from('appointments').insert({
-        full_name: form.full_name,
-        phone: form.phone,
-        email: form.email || null,
-        service: form.service,
-        doctor: form.doctor,
-        appointment_date: form.appointment_date,
-        appointment_time: form.appointment_time,
-        notes: form.notes || null,
+      const { outcome, emailFollowup } = await attemptBooking({
+        input: {
+          doctor: form.doctor_slug,
+          service: form.service_slug,
+          start: form.start,
+          fullName: form.full_name,
+          phone: form.phone,
+          email: form.email.trim() ? form.email.trim() : null,
+          notes: form.notes.trim() ? form.notes.trim() : null,
+        },
+        book: bookAppointment,
+        send: sendConfirmationEmail,
+        onRetry: () => {
+          // Conflict/outside hours: send the patient back to step 2 so they
+          // can choose another time from fresh availability.
+          setStep(2);
+          loadSlotsForDate(form.doctor_slug, form.service_slug, form.appointment_date);
+        },
       });
-      if (dbError) throw dbError;
+
+      if (!outcome.confirmed) {
+        setError(bookingCodeMessage(outcome.code, language));
+        return;
+      }
+
+      // Reservation confirmed immediately! Show success without waiting for
+      // email (the followup resolves independently whenever it settles).
       setSuccess(true);
+      setSubmitting(false);
+
+      if (emailFollowup) {
+        emailFollowup.then((state) => setEmailDelivered(state === 'notified'));
+      } else {
+        setEmailDelivered(false);
+      }
     } catch (err) {
-      setError(bilingual(language, 'حدثت مشكلة أثناء الحجز. حاول مرة أخرى أو تواصل معنا عبر واتساب.', 'Something went wrong while booking. Please try again or contact us via WhatsApp.'));
+      console.error('Booking submission error:', err);
+      setError(
+        bilingual(
+          language,
+          'حدث خطأ غير متوقع. حاول مرة أخرى أو تواصل معنا عبر واتساب.',
+          'Something went wrong. Please try again or contact us via WhatsApp.',
+        ),
+      );
     } finally {
       setSubmitting(false);
     }
   };
 
-  const whatsappMessage = `${bilingual(language, 'مرحباً عيادات ابتسامة القاهرة، أود حجز موعد:', 'Hello Cairo Smile Dental Clinics, I would like to book an appointment:')}
-${bilingual(language, 'الاسم', 'Name')}: ${form.full_name}
-${bilingual(language, 'الهاتف', 'Phone')}: ${form.phone}
-${bilingual(language, 'الخدمة', 'Service')}: ${form.service}
-${bilingual(language, 'الطبيب', 'Doctor')}: ${form.doctor}
-${bilingual(language, 'التاريخ', 'Date')}: ${form.appointment_date}
-${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time}${form.notes ? `\n${bilingual(language, 'ملاحظات', 'Notes')}: ${form.notes}` : ''}`;
+  const whatsappMessage = `${bilingual(
+    language,
+    'مرحباً عيادات ابتسامة القاهرة، أود الاستفسار عن حجز موعد:',
+    'Hello Cairo Smile Dental Clinics, I would like to inquire about booking an appointment:',
+  )}
+${bilingual(language, 'الاسم', 'Name')}: ${form.full_name || '-'}
+${bilingual(language, 'الهاتف', 'Phone')}: ${form.phone || '-'}
+${bilingual(language, 'الطبيب', 'Doctor')}: ${form.doctor_name || '-'}
+${bilingual(language, 'الخدمة', 'Service')}: ${form.service_name || '-'}
+${bilingual(language, 'التاريخ', 'Date')}: ${form.appointment_date || '-'}
+${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
 
   if (success) {
     return (
       <div className="pt-16 lg:pt-20 min-h-screen flex items-center bg-gradient-to-br from-primary-50 via-white to-accent-50">
-        <div className="container-page">
-          <div className="max-w-lg mx-auto text-center">
+        <div className="container-page py-12">
+          <div className="max-w-xl mx-auto text-center card p-8 sm:p-10 shadow-xl border border-neutral-100">
             <div className="w-20 h-20 rounded-full bg-accent-50 flex items-center justify-center mx-auto mb-6 animate-scale-in">
               <CheckCircle2 className="w-10 h-10 text-accent-600" />
             </div>
+
             <h1 className="font-display text-3xl font-bold text-neutral-900 mb-3">
-              {bilingual(language, isDemoMode ? 'تم تجهيز طلب الحجز التجريبي' : 'تم استلام طلب الحجز', isDemoMode ? 'Demo Booking Ready' : 'Booking Request Received')}
+              {bilingual(language, 'تم تأكيد حجز موعدك بنجاح!', 'Your Appointment is Confirmed!')}
             </h1>
-            <p className="text-neutral-600 leading-relaxed mb-8">
-              {isDemoMode ? bilingual(language, `شكراً ${form.full_name}. هذا عرض تجريبي؛ لم يتم إرسال الطلب أو حفظه. يمكنك متابعة الحجز عبر واتساب.`, `Thank you, ${form.full_name}. This is a demo: your request was not sent or saved. Continue through WhatsApp to contact the clinic.`) : <>Thank you, {form.full_name}. Your appointment request for{' '}
-              <span className="font-semibold text-neutral-900">{form.service}</span> with{' '}
-              <span className="font-semibold text-neutral-900">{form.doctor}</span> on{' '}
-              <span className="font-semibold text-neutral-900">
-                {form.appointment_date} at {form.appointment_time}
-              </span>{' '}
-              has been received. We will confirm via WhatsApp or SMS shortly.</>}
-            </p>
+
+            <div className="bg-neutral-50 rounded-2xl p-6 text-sm text-neutral-700 space-y-3 mb-6 text-left rtl:text-right border border-neutral-200">
+              <div className="flex justify-between border-b border-neutral-200/60 pb-2">
+                <span className="text-neutral-500">{bilingual(language, 'الطبيب', 'Doctor')}:</span>
+                <span className="font-semibold text-neutral-900">{form.doctor_name}</span>
+              </div>
+              <div className="flex justify-between border-b border-neutral-200/60 pb-2">
+                <span className="text-neutral-500">{bilingual(language, 'الخدمة', 'Service')}:</span>
+                <span className="font-semibold text-neutral-900">{form.service_name}</span>
+              </div>
+              <div className="flex justify-between border-b border-neutral-200/60 pb-2">
+                <span className="text-neutral-500">{bilingual(language, 'التاريخ', 'Date')}:</span>
+                <span className="font-semibold text-neutral-900">{form.appointment_date}</span>
+              </div>
+              <div className="flex justify-between border-b border-neutral-200/60 pb-2">
+                <span className="text-neutral-500">{bilingual(language, 'الوقت (توقيت القاهرة)', 'Time (Cairo Time)')}:</span>
+                <span className="font-semibold text-neutral-900">{form.appointment_time}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-neutral-500">{bilingual(language, 'اسم المريض', 'Patient Name')}:</span>
+                <span className="font-semibold text-neutral-900">{form.full_name}</span>
+              </div>
+            </div>
+
+            {emailDelivered ? (
+              <div className="p-4 mb-6 rounded-xl bg-primary-50 border border-primary-200 text-sm text-primary-900 text-left rtl:text-right flex items-start gap-3">
+                <Mail className="w-5 h-5 text-primary-600 flex-shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold mb-1">
+                    {bilingual(language, 'تم إرسال بريد التأكيد الإلكتروني', 'Confirmation Email Sent')}
+                  </p>
+                  <p className="text-neutral-600 leading-relaxed">
+                    {bilingual(
+                      language,
+                      `تم إرسال رابط الخدمة الذاتية الآمن إلى ${form.email}. يمكنك استخدامه لتعديل أو إلغاء موعدك حتى ٢٤ ساعة قبل موعد الزيارة.`,
+                      `A secure self-service link was sent to ${form.email}. You can reschedule or cancel your visit online up to 24 hours before your start time.`,
+                    )}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="p-4 mb-6 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-900 text-left rtl:text-right flex items-start gap-3">
+                <AlertCircle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold mb-1">
+                    {bilingual(language, 'ملاحظة بخصوص إدارة الموعد', 'Note on Managing Your Appointment')}
+                  </p>
+                  <p className="text-neutral-600 leading-relaxed">
+                    {bilingual(
+                      language,
+                      'موعدك مؤكد ومسجل بالعيادة. نظراً لعدم توفر رابط تأكيد عبر البريد، يُرجى الاتصال بالعيادة هاتفياً أو عبر واتساب إذا احتجت إلى أي تعديل أو إلغاء.',
+                      'Your booking remains fully confirmed. Because no email confirmation link was delivered, please contact the clinic directly by phone or WhatsApp if you need to make changes.',
+                    )}
+                  </p>
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-col sm:flex-row gap-3 justify-center">
               <a
                 href={whatsappLink(whatsappMessage)}
@@ -131,7 +378,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time}${form.not
                 className="btn-accent"
               >
                 <MessageCircle className="w-5 h-5" />
-                {bilingual(language, 'تأكيد عبر واتساب', 'Confirm via WhatsApp')}
+                {bilingual(language, 'تواصل عبر واتساب', 'Contact via WhatsApp')}
               </a>
               <Link to="/" className="btn-outline">
                 {bilingual(language, 'العودة للرئيسية', 'Back to Home')}
@@ -146,16 +393,26 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time}${form.not
   return (
     <div className="pt-16 lg:pt-20">
       <PageHero
-        title={bilingual(language, 'احجز موعداً', 'Book an Appointment')}
-        subtitle={bilingual(language, 'احجز زيارتك في ثلاث خطوات بسيطة: اختر الخدمة والموعد، ثم أضف بياناتك.', 'Schedule your visit in three simple steps. Choose a service and time, then add your details.')}
-        crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'الحجز', 'Booking') }]}
+        title={bilingual(language, 'احجز موعداً مؤكداً فوراً', 'Instant Appointment Booking')}
+        subtitle={bilingual(
+          language,
+          'اختر الطبيب أولاً، ثم الخدمة والوقت المتاح بتوقيت القاهرة لتأكيد حجزك بشكل فوري دون انتظار موافقة يدوية.',
+          'Choose your doctor first, then an offered service and available Cairo time slot for instant self-service confirmation.',
+        )}
+        crumbs={[
+          { label: bilingual(language, 'الرئيسية', 'Home'), path: '/' },
+          { label: bilingual(language, 'الحجز', 'Booking') },
+        ]}
       />
 
       <section className="py-12 lg:py-16">
         <div className="container-page max-w-3xl">
           {/* Progress Steps */}
           <div className="flex items-center justify-between mb-10">
-            {(english ? ['Service & Doctor', 'Date & Time', 'Your Details'] : ['الخدمة والطبيب', 'التاريخ والوقت', 'بياناتك']).map((label, i) => {
+            {(english
+              ? ['Doctor & Service', 'Date & Time', 'Your Details']
+              : ['الطبيب والخدمة', 'التاريخ والوقت', 'بياناتك']
+            ).map((label, i) => {
               const num = i + 1;
               const active = step === num;
               const done = step > num;
@@ -173,12 +430,20 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time}${form.not
                     >
                       {done ? <CheckCircle2 className="w-5 h-5" /> : num}
                     </div>
-                    <span className={`text-xs font-medium hidden sm:block ${active || done ? 'text-neutral-900' : 'text-neutral-400'}`}>
+                    <span
+                      className={`text-xs font-medium hidden sm:block ${
+                        active || done ? 'text-neutral-900' : 'text-neutral-400'
+                      }`}
+                    >
                       {label}
                     </span>
                   </div>
                   {i < 2 && (
-                    <div className={`flex-1 h-0.5 mx-2 sm:mx-4 rounded transition-all duration-300 ${done ? 'bg-accent-500' : 'bg-neutral-200'}`} />
+                    <div
+                      className={`flex-1 h-0.5 mx-2 sm:mx-4 rounded transition-all duration-300 ${
+                        done ? 'bg-accent-500' : 'bg-neutral-200'
+                      }`}
+                    />
                   )}
                 </div>
               );
@@ -189,141 +454,284 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time}${form.not
             {error && (
               <div className="flex items-center gap-2 p-3 mb-6 rounded-xl bg-red-50 border border-red-100 text-sm text-red-700">
                 <AlertCircle className="w-4 h-4 flex-shrink-0" />
-                {error}
+                <span>{error}</span>
               </div>
             )}
 
+            {/* STEP 1: Select Doctor First, then Offered Services */}
             {step === 1 && (
-              <div className="space-y-6 animate-fade-in">
+              <div className="space-y-8 animate-fade-in">
+                {/* 1. Select Doctor First */}
                 <div>
-                  <label className="flex items-center gap-2 text-sm font-semibold text-neutral-700 mb-3">
-                    <Stethoscope className="w-4 h-4 text-primary-600" />
-                    {bilingual(language, 'اختر الخدمة', 'Select a Service')}
+                  <label className="flex items-center gap-2 text-sm font-semibold text-neutral-800 mb-3">
+                    <User className="w-4 h-4 text-primary-600" />
+                    {bilingual(language, '١. اختر الطبيب المعالج أولاً *', '1. Select a Doctor First *')}
                   </label>
-                  <div className="grid sm:grid-cols-2 gap-3">
-                    {services.map((s) => (
-                      <button
-                        key={s.id}
-                        onClick={() => update('service', s.title)}
-                        className={`text-left p-4 rounded-xl border-2 transition-all duration-200 ${
-                          form.service === s.title
-                            ? 'border-primary-500 bg-primary-50'
-                            : 'border-neutral-200 hover:border-primary-200 hover:bg-neutral-50'
-                        }`}
-                      >
-                        <p className="font-semibold text-sm text-neutral-900">{s.title}</p>
-                        <p className="text-xs text-neutral-500 mt-1">{s.duration}</p>
-                      </button>
-                    ))}
-                  </div>
+
+                  {catalogLoading ? (
+                    <div className="flex items-center justify-center py-8 text-neutral-400">
+                      <Loader2 className="w-6 h-6 animate-spin" />
+                    </div>
+                  ) : (
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      {doctorsList.map((d) => (
+                        <button
+                          key={d.slug}
+                          type="button"
+                          onClick={() => handleSelectDoctor(d)}
+                          className={`flex items-center gap-3 text-left rtl:text-right p-3.5 rounded-xl border-2 transition-all duration-200 ${
+                            form.doctor_slug === d.slug
+                              ? 'border-primary-500 bg-primary-50 ring-2 ring-primary-500/20'
+                              : 'border-neutral-200 hover:border-primary-200 hover:bg-neutral-50'
+                          }`}
+                        >
+                          <img
+                            src={d.image}
+                            alt={english ? d.name_en : d.name_ar}
+                            className="w-12 h-12 rounded-full object-cover border border-neutral-200"
+                          />
+                          <div className="overflow-hidden">
+                            <p className="font-semibold text-sm text-neutral-900 truncate">
+                              {english ? d.name_en : d.name_ar}
+                            </p>
+                            <p className="text-xs text-neutral-500 truncate">
+                              {english ? d.specialty_en : d.specialty_ar}
+                            </p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
+                {/* 2. Select Offered Service */}
                 <div>
-                  <label className="flex items-center gap-2 text-sm font-semibold text-neutral-700 mb-3">
-                    <User className="w-4 h-4 text-primary-600" />
-                    {bilingual(language, 'اختر الطبيب', 'Select a Doctor')}
+                  <label className="flex items-center gap-2 text-sm font-semibold text-neutral-800 mb-3">
+                    <Stethoscope className="w-4 h-4 text-primary-600" />
+                    {bilingual(
+                      language,
+                      '٢. اختر الخدمة التي يقدمها هذا الطبيب *',
+                      '2. Select an Offered Service *',
+                    )}
                   </label>
-                  <div className="grid sm:grid-cols-2 gap-3">
-                    {doctors.map((d) => (
-                      <button
-                        key={d.id}
-                        onClick={() => update('doctor', d.name)}
-                        className={`flex items-center gap-3 text-left p-3 rounded-xl border-2 transition-all duration-200 ${
-                          form.doctor === d.name
-                            ? 'border-primary-500 bg-primary-50'
-                            : 'border-neutral-200 hover:border-primary-200 hover:bg-neutral-50'
-                        }`}
-                      >
-                        <img src={d.image} alt={d.name} className="w-10 h-10 rounded-full object-cover" />
-                        <div>
-                          <p className="font-semibold text-sm text-neutral-900">{english ? d.nameEn : d.name}</p>
-                          <p className="text-xs text-neutral-500">{english ? d.specialtyEn : d.specialty}</p>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
+
+                  {!form.doctor_slug ? (
+                    <div className="p-4 rounded-xl bg-neutral-50 border border-neutral-200 text-sm text-neutral-500 text-center">
+                      {bilingual(
+                        language,
+                        'يرجى اختيار الطبيب أولاً لعرض الخدمات المؤهلة لديه.',
+                        'Please choose a doctor first to see their offered services.',
+                      )}
+                    </div>
+                  ) : offeredServices.length === 0 ? (
+                    <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-800 text-center">
+                      {bilingual(
+                        language,
+                        'لم يتم تحديد خدمات مؤهلة لهذا الطبيب بعد في جدول العيادة. تواصل معنا لتأكيد حجز يدوي.',
+                        'No services are assigned to this doctor yet. Contact the clinic to schedule manually.',
+                      )}
+                    </div>
+                  ) : (
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      {offeredServices.map((s) => {
+                        const hasDurationAndBuffer =
+                          s.duration_minutes !== null &&
+                          s.duration_minutes > 0 &&
+                          s.buffer_minutes !== null &&
+                          s.buffer_minutes >= 0;
+                        const isSelected = form.service_slug === s.slug;
+
+                        return (
+                          <button
+                            key={s.slug}
+                            type="button"
+                            disabled={!hasDurationAndBuffer}
+                            onClick={() => handleSelectService(s)}
+                            className={`text-left rtl:text-right p-4 rounded-xl border-2 transition-all duration-200 flex flex-col justify-between ${
+                              !hasDurationAndBuffer
+                                ? 'border-neutral-200 bg-neutral-100 opacity-60 cursor-not-allowed'
+                                : isSelected
+                                  ? 'border-primary-500 bg-primary-50 ring-2 ring-primary-500/20'
+                                  : 'border-neutral-200 hover:border-primary-200 hover:bg-neutral-50'
+                            }`}
+                          >
+                            <div>
+                              <p className="font-semibold text-sm text-neutral-900">
+                                {english ? s.name_en : s.name_ar}
+                              </p>
+                              {hasDurationAndBuffer ? (
+                                <p className="text-xs text-neutral-500 mt-1 flex items-center gap-1">
+                                  <Clock className="w-3.5 h-3.5 text-primary-500" />
+                                  {s.duration_minutes} {bilingual(language, 'دقيقة', 'mins')}
+                                </p>
+                              ) : (
+                                <p className="text-xs text-amber-700 font-medium mt-1">
+                                  {bilingual(
+                                    language,
+                                    'غير متاح للحجز الإلكتروني (المدة أو الفاصل غير محدد)',
+                                    'Not bookable online (duration or buffer unset)',
+                                  )}
+                                </p>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 <button
+                  type="button"
                   onClick={() => canProceedStep1 && setStep(2)}
                   disabled={!canProceedStep1}
                   className="btn-primary w-full disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:translate-y-0"
                 >
-                  {bilingual(language, 'متابعة', 'Continue')}
-                  <ChevronRight className="w-5 h-5" />
+                  {bilingual(language, 'متابعة إلى اختيار الموعد', 'Continue to Date & Time')}
+                  <ChevronRight className="w-5 h-5 rtl:rotate-180" />
                 </button>
               </div>
             )}
 
+            {/* STEP 2: Date & Available Slots */}
             {step === 2 && (
               <div className="space-y-6 animate-fade-in">
                 <div>
-                  <label className="flex items-center gap-2 text-sm font-semibold text-neutral-700 mb-3">
+                  <label className="flex items-center gap-2 text-sm font-semibold text-neutral-800 mb-2">
                     <Calendar className="w-4 h-4 text-primary-600" />
-                    {bilingual(language, 'اختر التاريخ', 'Select a Date')}
+                    {bilingual(language, 'اختر تاريخ الزيارة (خلال ٣٠ يوماً قادمة)', 'Select Date (Next 30 Days)')}
                   </label>
+                  <p className="text-xs text-neutral-500 mb-3">
+                    {bilingual(
+                      language,
+                      'المواعيد بالتوقيت المحلي لمدينة القاهرة (Africa/Cairo) وبمهلة حجز مسبقة لا تقل عن ساعتين.',
+                      'Times are calculated in Africa/Cairo local time with a 2-hour minimum advance lead time.',
+                    )}
+                  </p>
                   <input
                     type="date"
-                    min={today}
+                    min={minDate}
+                    max={maxDate}
                     value={form.appointment_date}
                     onChange={(e) => update('appointment_date', e.target.value)}
                     className="input-field"
                   />
                 </div>
 
+                {/* Available Slots */}
                 <div>
-                  <label className="flex items-center gap-2 text-sm font-semibold text-neutral-700 mb-3">
-                    <Calendar className="w-4 h-4 text-primary-600" />
-                    {bilingual(language, 'اختر الموعد', 'Select a Time Slot')}
-                  </label>
-                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
-                    {timeSlots.map((slot) => (
-                      <button
-                        key={slot}
-                        onClick={() => update('appointment_time', slot)}
-                        className={`py-2.5 px-3 rounded-lg text-sm font-medium border-2 transition-all duration-200 ${
-                          form.appointment_time === slot
-                            ? 'border-primary-500 bg-primary-500 text-white'
-                            : 'border-neutral-200 text-neutral-700 hover:border-primary-200 hover:bg-neutral-50'
-                        }`}
-                      >
-                        {slot}
-                      </button>
-                    ))}
+                  <div className="flex items-center justify-between mb-3">
+                    <label className="flex items-center gap-2 text-sm font-semibold text-neutral-800">
+                      <Clock className="w-4 h-4 text-primary-600" />
+                      {bilingual(language, 'المواعيد المتاحة فعلياً', 'Available Start Times')}
+                    </label>
+                    {slotsLoading && (
+                      <span className="text-xs text-primary-600 flex items-center gap-1">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        {bilingual(language, 'جارٍ فحص المواعيد...', 'Checking availability...')}
+                      </span>
+                    )}
                   </div>
+
+                  {!form.appointment_date ? (
+                    <div className="p-4 rounded-xl bg-neutral-50 border border-neutral-200 text-sm text-neutral-500 text-center">
+                      {bilingual(
+                        language,
+                        'يرجى اختيار تاريخ أولاً لعرض الفترات الزمنية المتاحة.',
+                        'Please choose a date above to view available time slots.',
+                      )}
+                    </div>
+                  ) : slotsLoading ? (
+                    <div className="py-10 flex flex-col items-center justify-center text-neutral-500 text-sm gap-2">
+                      <Loader2 className="w-7 h-7 text-primary-600 animate-spin" />
+                      <span>{bilingual(language, 'جارٍ البحث عن الفترات المتاحة...', 'Looking up open slots...')}</span>
+                    </div>
+                  ) : !slotsResult || !slotsResult.ok || slotsResult.slots.length === 0 ? (
+                    <div className="p-5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-sm text-center space-y-3">
+                      <p className="font-semibold">
+                        {bookingCodeMessage(slotsResult?.code ?? 'no_slots', language)}
+                      </p>
+                      <p className="text-xs text-neutral-600">
+                        {bilingual(
+                          language,
+                          'قد يكون الطبيب في إجازة أو أن الفترات محجوزة بالكامل. اختر يوماً آخر أو تواصل مع العيادة.',
+                          'The doctor may be off or all slots may be booked. Please pick another date or contact the clinic.',
+                        )}
+                      </p>
+                      <a
+                        href={whatsappLink(whatsappMessage)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent-700 hover:underline mt-1"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                        {bilingual(language, 'تواصل مع العيادة لتأكيد موعد بديل', 'Contact clinic for alternative times')}
+                      </a>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 max-h-64 overflow-y-auto p-1">
+                      {slotsResult.slots.map((slot) => {
+                        const isSelected = form.start === slot.start;
+                        return (
+                          <button
+                            key={slot.start}
+                            type="button"
+                            onClick={() => handleSelectSlot(slot)}
+                            className={`py-2.5 px-3 rounded-xl text-sm font-medium border-2 transition-all duration-200 ${
+                              isSelected
+                                ? 'border-primary-500 bg-primary-600 text-white shadow-md shadow-primary-600/20'
+                                : 'border-neutral-200 text-neutral-700 hover:border-primary-200 hover:bg-neutral-50'
+                            }`}
+                          >
+                            {formatSlotLabel(slot.label, language)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
-                <div className="flex gap-3">
-                  <button onClick={() => setStep(1)} className="btn-outline flex-1">
+                <div className="flex gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setStep(1)}
+                    className="btn-outline flex-1"
+                  >
                     {bilingual(language, 'رجوع', 'Back')}
                   </button>
                   <button
+                    type="button"
                     onClick={() => canProceedStep2 && setStep(3)}
                     disabled={!canProceedStep2}
                     className="btn-primary flex-1 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:translate-y-0"
                   >
-                    {bilingual(language, 'متابعة', 'Continue')}
-                    <ChevronRight className="w-5 h-5" />
+                    {bilingual(language, 'متابعة إلى البيانات', 'Continue to Details')}
+                    <ChevronRight className="w-5 h-5 rtl:rotate-180" />
                   </button>
                 </div>
               </div>
             )}
 
+            {/* STEP 3: Patient Details & Instant Authoritative Booking */}
             {step === 3 && (
               <div className="space-y-5 animate-fade-in">
                 <div className="grid sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">{bilingual(language, 'الاسم بالكامل *', 'Full Name *')}</label>
+                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">
+                      {bilingual(language, 'الاسم بالكامل *', 'Full Name *')}
+                    </label>
                     <input
                       type="text"
                       value={form.full_name}
                       onChange={(e) => update('full_name', e.target.value)}
-                      placeholder={bilingual(language, 'الاسم بالكامل', 'Full Name')}
+                      placeholder={bilingual(language, 'مثال: أحمد محمد', 'e.g. John Doe')}
                       className="input-field"
                     />
                   </div>
                   <div>
-                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">{bilingual(language, 'رقم الهاتف *', 'Phone Number *')}</label>
+                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">
+                      {bilingual(language, 'رقم الهاتف *', 'Phone Number *')}
+                    </label>
                     <input
                       type="tel"
                       value={form.phone}
@@ -333,64 +741,110 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time}${form.not
                     />
                   </div>
                 </div>
+
                 <div>
-                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">{bilingual(language, 'البريد الإلكتروني (اختياري)', 'Email (optional)')}</label>
+                  <label className="text-sm font-semibold text-neutral-700 mb-2 block">
+                    {bilingual(
+                      language,
+                      'البريد الإلكتروني (اختياري - لاستلام رابط التعديل والإلغاء)',
+                      'Email (optional - to receive self-service management link)',
+                    )}
+                  </label>
                   <input
                     type="email"
                     value={form.email}
                     onChange={(e) => update('email', e.target.value)}
-                    placeholder="john@example.com"
+                    placeholder="patient@example.com"
                     className="input-field"
                   />
+                  <p className="text-xs text-neutral-400 mt-1">
+                    {bilingual(
+                      language,
+                      'إذا أدخلت بريدك، ستصلك رسالة تحتوي على رابط خاص لتعديل أو إلغاء موعدك حتى ٢٤ ساعة قبل الزيارة.',
+                      'If provided, you will receive an email with a secure link to reschedule or cancel up to 24h before your visit.',
+                    )}
+                  </p>
                 </div>
+
                 <div>
-                    <label className="text-sm font-semibold text-neutral-700 mb-2 block">{bilingual(language, 'ملاحظات (اختياري)', 'Notes (optional)')}</label>
+                  <label className="text-sm font-semibold text-neutral-700 mb-2 block">
+                    {bilingual(language, 'ملاحظات إضافية (اختياري)', 'Additional Notes (optional)')}
+                  </label>
                   <textarea
                     value={form.notes}
                     onChange={(e) => update('notes', e.target.value)}
-                      placeholder={bilingual(language, 'اكتب الأعراض أو أي استفسار...', 'Tell us about your symptoms or any concerns...')}
+                    placeholder={bilingual(
+                      language,
+                      'اكتب الأعراض أو أي استفسار...',
+                      'Describe your symptoms or any specific concerns...',
+                    )}
                     rows={3}
                     className="input-field resize-none"
                   />
                 </div>
 
-                <div className="bg-neutral-50 rounded-xl p-4 text-sm space-y-2">
-                  <p className="font-semibold text-neutral-900 mb-2">{bilingual(language, 'ملخص الحجز', 'Booking Summary')}</p>
-                  <div className="flex justify-between text-neutral-600"><span>{bilingual(language, 'الخدمة', 'Service')}</span><span className="font-medium">{form.service}</span></div>
-                  <div className="flex justify-between text-neutral-600"><span>{bilingual(language, 'الطبيب', 'Doctor')}</span><span className="font-medium">{form.doctor}</span></div>
-                  <div className="flex justify-between text-neutral-600"><span>{bilingual(language, 'التاريخ', 'Date')}</span><span className="font-medium">{form.appointment_date}</span></div>
-                  <div className="flex justify-between text-neutral-600"><span>{bilingual(language, 'الوقت', 'Time')}</span><span className="font-medium">{form.appointment_time}</span></div>
+                {/* Booking Summary Box */}
+                <div className="bg-neutral-50 rounded-2xl p-4 text-sm space-y-2 border border-neutral-200">
+                  <p className="font-semibold text-neutral-900 mb-2 border-b border-neutral-200/60 pb-1.5">
+                    {bilingual(language, 'ملخص الحجز', 'Booking Summary')}
+                  </p>
+                  <div className="flex justify-between text-neutral-600">
+                    <span>{bilingual(language, 'الطبيب', 'Doctor')}</span>
+                    <span className="font-medium text-neutral-900">{form.doctor_name}</span>
+                  </div>
+                  <div className="flex justify-between text-neutral-600">
+                    <span>{bilingual(language, 'الخدمة', 'Service')}</span>
+                    <span className="font-medium text-neutral-900">
+                      {form.service_name} ({form.duration_minutes} {bilingual(language, 'دقيقة', 'mins')})
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-neutral-600">
+                    <span>{bilingual(language, 'التاريخ', 'Date')}</span>
+                    <span className="font-medium text-neutral-900">{form.appointment_date}</span>
+                  </div>
+                  <div className="flex justify-between text-neutral-600">
+                    <span>{bilingual(language, 'الوقت (توقيت القاهرة)', 'Time (Cairo Time)')}</span>
+                    <span className="font-medium text-neutral-900">{form.appointment_time}</span>
+                  </div>
                 </div>
 
-                <div className="flex flex-col sm:flex-row gap-3">
-                  <button onClick={() => setStep(2)} className="btn-outline flex-1">
+                <div className="flex flex-col sm:flex-row gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setStep(2)}
+                    className="btn-outline flex-1"
+                  >
                     {bilingual(language, 'رجوع', 'Back')}
                   </button>
                   <button
+                    type="button"
                     onClick={handleSubmit}
                     disabled={submitting || !canSubmit}
                     className="btn-primary flex-1 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:translate-y-0"
                   >
                     {submitting ? (
-                      <><Loader2 className="w-5 h-5 animate-spin" /> {bilingual(language, 'جارٍ الحجز...', 'Booking...')}</>
+                      <>
+                        <Loader2 className="w-5 h-5 animate-spin" />
+                        {bilingual(language, 'جارٍ الحجز والتأكيد...', 'Reserving & Confirming...')}
+                      </>
                     ) : (
-                      <><CheckCircle2 className="w-5 h-5" /> {bilingual(language, 'تأكيد الحجز', 'Confirm Booking')}</>
+                      <>
+                        <CheckCircle2 className="w-5 h-5" />
+                        {bilingual(language, 'تأكيد الحجز فوراً', 'Confirm Booking Now')}
+                      </>
                     )}
                   </button>
-                </div>
-
-                <div className="text-center text-sm text-neutral-400">
-                  {bilingual(language, 'تفضل التحدث معنا؟', 'Prefer to talk?')}{' '}
-                  <a href={whatsappLink(whatsappMessage)} target="_blank" rel="noopener noreferrer" className="text-accent-600 font-semibold hover:underline">
-                    {bilingual(language, 'احجز عبر واتساب', 'Book via WhatsApp')}
-                  </a>
                 </div>
               </div>
             )}
           </div>
 
-          <p className="text-center text-sm text-neutral-400 mt-6">
-            {bilingual(language, 'تحتاج مساعدة؟ اتصل بنا على', 'Need help? Call us at')} <a href={`tel:${clinicInfo.phone}`} className="text-primary-600 font-medium">{clinicInfo.phone}</a>
+          <p className="text-center text-sm text-neutral-400 mt-6 flex items-center justify-center gap-1.5">
+            <Phone className="w-4 h-4 text-primary-500" />
+            <span>{bilingual(language, 'تحتاج مساعدة؟ اتصل بنا على', 'Need assistance? Call us at')}</span>
+            <a href={`tel:${clinicInfo.phone}`} className="text-primary-600 font-semibold hover:underline">
+              {clinicInfo.phone}
+            </a>
           </p>
         </div>
       </section>

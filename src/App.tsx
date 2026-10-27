@@ -7,6 +7,8 @@ import Home from './pages/Home';
 import Services from './pages/Services';
 import Doctors from './pages/Doctors';
 import Booking from './pages/Booking';
+import AppointmentSelfService from './pages/AppointmentSelfService';
+import Staff from './pages/Staff';
 import Testimonials from './pages/Testimonials';
 import Gallery from './pages/Gallery';
 import About from './pages/About';
@@ -26,6 +28,8 @@ function App() {
           <Route path="/services" element={<Services />} />
           <Route path="/doctors" element={<Doctors />} />
           <Route path="/booking" element={<Booking />} />
+          <Route path="/appointment/:token" element={<AppointmentSelfService />} />
+          <Route path="/staff" element={<Staff />} />
           <Route path="/testimonials" element={<Testimonials />} />
           <Route path="/gallery" element={<Gallery />} />
           <Route path="/about" element={<About />} />
