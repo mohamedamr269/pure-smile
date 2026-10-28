@@ -124,7 +124,9 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
   const RUN_TAG = crypto.randomBytes(6).toString('hex');
   const DOCTOR = `dr-issue11-${RUN_TAG}`;
   const ADMIN_CREATED_DOCTOR = `dr-issue11-admin-${RUN_TAG}`;
+  const RENDERED_DOCTOR = `dr-issue14-rendered-${RUN_TAG}`;
   const DOCTOR_NAME = `Dr. Test Eleven ${RUN_TAG}`;
+  const RENDERED_DOCTOR_NAME = `Dr. Rendered Fourteen ${RUN_TAG}`;
   const SERVICE = `svc-issue11-${RUN_TAG}`;
   const SERVICE_NAME = `Test Service Eleven ${RUN_TAG}`;
   const PATIENT_NAME = `Issue 11 Patient ${RUN_TAG}`;
@@ -327,7 +329,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     [...browser.window.document.querySelectorAll('button')]
       .map((b) => b.textContent.replace(/\s+/g, ' ').trim())
       .filter((t) =>
-        ['Appointments', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations'].some((label) => t.includes(label)));
+        ['Appointments', 'Doctor Profiles', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations'].some((label) => t.includes(label)));
 
   const renderSignedIn = async (browser, email, password, roleTextFragment) => {
     await browser.render('/src/pages/Staff.tsx');
@@ -460,6 +462,10 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
         const del = await service.from('doctors').delete().eq('slug', ADMIN_CREATED_DOCTOR);
         assert.ifError(del.error);
       });
+      await track('rendered administrator-created doctor row', async () => {
+        const del = await service.from('doctors').delete().eq('slug', RENDERED_DOCTOR);
+        assert.ifError(del.error);
+      });
       for (const id of createdUserIds) {
         // Cascades the roster row (FK on auth.users).
         await track(`auth user ${id}`, () => service.auth.admin.deleteUser(id));
@@ -470,6 +476,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
           service.from('appointments').select('id').like('phone', `${PHONE_PREFIX}%`),
           service.from('doctors').select('slug').eq('slug', DOCTOR),
           service.from('doctors').select('slug').eq('slug', ADMIN_CREATED_DOCTOR),
+          service.from('doctors').select('slug').eq('slug', RENDERED_DOCTOR),
           service.from('services').select('slug').eq('slug', SERVICE),
           service.from('doctor_weekly_hours').select('id').eq('doctor_slug', DOCTOR),
           service.from('schedule_exceptions').select('id').eq('doctor_slug', DOCTOR),
@@ -539,6 +546,68 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     for (const expected of ['Appointments', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations']) {
       assert.ok(tabs.some((t) => t.includes(expected)), `the administrator renders the ${expected} tab`);
     }
+  });
+
+  test('rendered administrator creates, edits, and deactivates a doctor profile (issue #14)', async () => {
+    press(adminBrowser, 'Doctor Profiles', 'open the doctor profiles tab');
+    await waitForText(adminBrowser, 'Doctor Profiles Management');
+
+    const setPlaceholder = (placeholder, value) => {
+      const input = adminBrowser.window.document.querySelector('input[placeholder="' + placeholder + '"]');
+      assert.ok(input, 'visible doctor form input "' + placeholder + '" is rendered');
+      setValue(adminBrowser, input, value);
+    };
+    setPlaceholder('dr-sarah-ahmed', RENDERED_DOCTOR);
+    setPlaceholder('Dr. Sarah Ahmed', RENDERED_DOCTOR_NAME);
+    setPlaceholder('د. سارة أحمد', 'د. طبيب العرض');
+    setPlaceholder('Orthodontics', 'Rendered Profile Test');
+    setPlaceholder('تقويم الأسنان', 'اختبار الملف المعروض');
+    press(adminBrowser, 'Add Doctor', 'create the synthetic doctor profile');
+    await waitForText(adminBrowser, RENDERED_DOCTOR_NAME);
+
+    const created = await service.from('doctors').select('slug, name_en, is_active')
+      .eq('slug', RENDERED_DOCTOR).single();
+    assert.ifError(created.error);
+    assert.equal(created.data.name_en, RENDERED_DOCTOR_NAME, 'the rendered create action persisted the profile');
+    assert.equal(created.data.is_active, true, 'new profiles start active');
+
+    const card = adminBrowser.window.document.querySelector('[data-doctor-slug="' + RENDERED_DOCTOR + '"]');
+    assert.ok(card, 'the new profile appears in the rendered doctor list');
+    const edit = [...card.querySelectorAll('button')].find((button) => button.textContent.includes('Edit'));
+    assert.ok(edit, 'the rendered profile offers an Edit action');
+    edit.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(adminBrowser, 'Edit Doctor Details');
+    const nameInput = card.querySelector('input[type="text"]');
+    assert.ok(nameInput, 'the edit form exposes the doctor name');
+    setValue(adminBrowser, nameInput, RENDERED_DOCTOR_NAME + ' Updated');
+    const save = [...card.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save');
+    assert.ok(save, 'the edit form offers Save');
+    save.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(adminBrowser, RENDERED_DOCTOR_NAME + ' Updated');
+
+    const updated = await service.from('doctors').select('name_en')
+      .eq('slug', RENDERED_DOCTOR).single();
+    assert.ifError(updated.error);
+    assert.equal(updated.data.name_en, RENDERED_DOCTOR_NAME + ' Updated', 'the rendered edit action persisted');
+
+    const deactivate = [...card.querySelectorAll('button')].find((button) => button.textContent.includes('Deactivate'));
+    assert.ok(deactivate, 'the rendered profile offers a deactivate action');
+    deactivate.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(adminBrowser, 'Inactive (Not Bookable)');
+    const inactive = await service.from('doctors').select('is_active')
+      .eq('slug', RENDERED_DOCTOR).single();
+    assert.ifError(inactive.error);
+    assert.equal(inactive.data.is_active, false, 'the rendered deactivate action persisted');
+
+    const anon = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const hiddenFromPublicCatalog = await anon.from('doctors').select('slug').eq('slug', RENDERED_DOCTOR);
+    assert.ifError(hiddenFromPublicCatalog.error);
+    assert.deepEqual(hiddenFromPublicCatalog.data, [], 'inactive doctors are unavailable through the public catalog');
+    const unavailableSlots = await anon.rpc('available_slots', {
+      p_doctor: RENDERED_DOCTOR, p_service: SERVICE, p_day: targetDay,
+    });
+    assert.ifError(unavailableSlots.error);
+    assert.deepEqual(unavailableSlots.data, { ok: false, code: 'unavailable', slots: [] }, 'inactive doctors cannot produce public booking slots');
   });
 
   test('rendered administrator configures durations, buffers and eligibility (role workflow)', async () => {
@@ -633,9 +702,17 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const tabs = visibleTabs(recepBrowser);
     assert.equal(tabs.length, 1, 'the receptionist renders exactly one tab');
     assert.ok(tabs[0].includes('Appointments'), 'the receptionist tab is the appointment workflow');
-    for (const forbidden of ['Weekly Hours', 'Schedule Exceptions', 'Services & Durations']) {
+    for (const forbidden of ['Doctor Profiles', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations']) {
       assert.ok(!tabs.some((t) => t.includes(forbidden)), `${forbidden} does not render for the receptionist`);
     }
+    await waitForText(recepBrowser, 'Doctor Profiles Management', { absent: true });
+    const doctorManagementActions = findButton(recepBrowser, (button) =>
+      ['Add Doctor', 'Edit', 'Deactivate Account', 'Activate Account'].some((label) =>
+        button.textContent.replace(/\s+/g, ' ').includes(label),
+      ),
+    );
+    assert.deepEqual(doctorManagementActions, [], 'doctor create/edit/deactivate controls are unavailable to the receptionist');
+    assert.equal(recepBrowser.window.document.querySelector('[data-doctor-slug]'), null, 'doctor profile cards do not render for the receptionist');
     // The patient search (receptionist workflow) is rendered.
     await waitForText(recepBrowser, 'Patient Search');
   });
