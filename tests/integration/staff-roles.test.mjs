@@ -937,6 +937,104 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.equal(created.data.full_name, unmatchedName, 'the receptionist-created record is persisted');
   });
 
+  test('online booking matching multiple pre-existing records creates separate record and surfaces every candidate for review (issue #12)', async () => {
+    // Acceptance requirement (issue #12):
+    // "If an online booking phone number matches multiple records, the booking is
+    // linked to a separate new patient record and a potential match is surfaced for
+    // receptionist review."
+    const multiMatchPhone = FIXTURE_PHONE(30);
+    const preExistingPatient1 = `PreExisting Patient A ${RUN_TAG}`;
+    const preExistingPatient2 = `PreExisting Patient B ${RUN_TAG}`;
+
+    const insertPre1 = await service.from('patient_records').insert({
+      full_name: preExistingPatient1,
+      phone: multiMatchPhone,
+      email: `pre1-${RUN_TAG}@clinic-test.local`,
+    }).select('*').single();
+    assert.ifError(insertPre1.error);
+    const preRecord1 = insertPre1.data;
+
+    const insertPre2 = await service.from('patient_records').insert({
+      full_name: preExistingPatient2,
+      phone: multiMatchPhone,
+      email: `pre2-${RUN_TAG}@clinic-test.local`,
+    }).select('*').single();
+    assert.ifError(insertPre2.error);
+    const preRecord2 = insertPre2.data;
+
+    assert.notEqual(preRecord1.id, preRecord2.id, 'two distinct pre-existing records share the same phone');
+
+    const anon = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const listing = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: targetDay });
+    assert.ifError(listing.error);
+    assert.ok(listing.data.slots.length > 0, 'schedule has an available slot for the public booking');
+
+    const multiBookingName = `Online MultiMatch Patient ${RUN_TAG}`;
+    const multiBooking = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR,
+      p_service: SERVICE,
+      p_start: listing.data.slots[0].start,
+      p_full_name: multiBookingName,
+      p_phone: multiMatchPhone,
+      p_email: null,
+      p_notes: 'Multiple pre-existing match booking',
+    });
+    assert.ifError(multiBooking.error);
+    assert.equal(multiBooking.data.ok, true, 'online booking succeeds');
+
+    // 1. Verify distinct new patient record (not linked/merged to either pre-existing record)
+    const newAppointment = await service
+      .from('appointments')
+      .select('id,patient_record_id')
+      .eq('id', multiBooking.data.id)
+      .single();
+    assert.ifError(newAppointment.error);
+    const newRecordId = newAppointment.data.patient_record_id;
+    assert.ok(newRecordId, 'the booking is linked to a patient record');
+    assert.notEqual(newRecordId, preRecord1.id, 'booking is not merged with pre-existing record 1');
+    assert.notEqual(newRecordId, preRecord2.id, 'booking is not merged with pre-existing record 2');
+
+    const distinctRecord = await service.from('patient_records').select('*').eq('id', newRecordId).single();
+    assert.ifError(distinctRecord.error);
+    assert.equal(distinctRecord.data.full_name, multiBookingName);
+    assert.equal(distinctRecord.data.phone, multiMatchPhone);
+
+    // 2. Verify pending candidate-review rows created for EVERY pre-existing match
+    const reviews = await service
+      .from('patient_candidate_reviews')
+      .select('id,patient_record_id,candidate_patient_record_id,status')
+      .eq('patient_record_id', newRecordId);
+    assert.ifError(reviews.error);
+    assert.equal(reviews.data.length, 2, 'candidate reviews created for every pre-existing match');
+    assert.ok(reviews.data.every((r) => r.status === 'pending'), 'all created candidate reviews are in pending status');
+    const candidateIds = reviews.data.map((r) => r.candidate_patient_record_id);
+    assert.ok(candidateIds.includes(preRecord1.id), 'candidate reviews include pre-existing match 1');
+    assert.ok(candidateIds.includes(preRecord2.id), 'candidate reviews include pre-existing match 2');
+
+    // 3. Verify rendered receptionist patient-record detail surfaces both candidates for manual review
+    press(recepBrowser, 'Patient Records', 're-select patient records tab to reset search state');
+    await waitForText(recepBrowser, 'Search patient records');
+    setValue(recepBrowser, patientRecordSearch(recepBrowser), multiMatchPhone);
+    press(recepBrowser, 'Search', 'search patient records by the shared phone number');
+
+    const targetPatientResult = await waitForButton(
+      recepBrowser,
+      (button) => button.textContent.includes(multiBookingName),
+      'locate the newly created online booking patient record in search results',
+    );
+    targetPatientResult.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+
+    await waitForText(recepBrowser, 'Phone matches for review');
+    const renderedText = textOf(recepBrowser);
+    assert.ok(renderedText.includes(preExistingPatient1), 'rendered review surfaces first candidate for manual review');
+    assert.ok(renderedText.includes(preExistingPatient2), 'rendered review surfaces second candidate for manual review');
+
+    const differentPersonButtons = findButton(recepBrowser, 'Different person');
+    const confirmMergeButtons = findButton(recepBrowser, 'Confirm match and merge');
+    assert.equal(differentPersonButtons.length, 2, 'manual review dismiss actions surfaced for both candidates');
+    assert.equal(confirmMergeButtons.length, 2, 'manual review merge actions surfaced for both candidates');
+  });
+
   test('rendered receptionist completes an appointment (shared staff workflow)', async () => {
     press(recepBrowser, 'Appointments', 'return to the receptionist appointment workflow');
     await waitForText(recepBrowser, 'Patient Search');
