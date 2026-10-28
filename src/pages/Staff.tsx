@@ -14,11 +14,25 @@ import {
   Phone,
   ShieldCheck,
   KeyRound,
+  Search,
+  UserPlus,
+  ChevronDown,
   Pencil,
 } from 'lucide-react';
 import { supabase, isDemoMode } from '../lib/supabase';
 import { useLanguage, bilingual } from '../lib/language';
 import PageHero from '../components/PageHero';
+import {
+  categorizeAppointments,
+  createPatientRecord,
+  linkAppointmentToPatient,
+  mergePatientRecords,
+  normalizePhone,
+  phonesMatch,
+  resolveCandidateReview,
+  type PatientRecord,
+  type PatientCandidateReview,
+} from '../lib/onlineBooking';
 
 type StaffRole = 'receptionist' | 'administrator';
 
@@ -87,7 +101,10 @@ type AppointmentRow = {
   status: 'pending' | 'confirmed' | 'cancelled' | 'completed';
   needs_reconciliation: boolean;
   created_at: string;
+  patient_record_id?: string | null;
 };
+
+type PatientReviewRow = PatientCandidateReview & { candidate?: PatientRecord | null };
 
 const WEEKDAYS = [
   { val: 0, ar: 'الأحد', en: 'Sunday' },
@@ -119,7 +136,7 @@ export default function Staff() {
   const [loginError, setLoginError] = useState<string | null>(null);
 
   // Tab navigation
-  const [currentTab, setCurrentTab] = useState<'appointments' | 'doctors' | 'weekly' | 'exceptions' | 'services'>('appointments');
+  const [currentTab, setCurrentTab] = useState<'appointments' | 'patients' | 'doctors' | 'weekly' | 'exceptions' | 'services'>('appointments');
 
   // Shared clinic state
   const [doctors, setDoctors] = useState<DoctorRow[]>([]);
@@ -132,6 +149,15 @@ export default function Staff() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'confirmed' | 'cancelled' | 'completed'>('all');
   // Receptionist patient search: filters the roster by name/phone/email.
   const [patientQuery, setPatientQuery] = useState('');
+  const [recordQuery, setRecordQuery] = useState('');
+  const [patientMatches, setPatientMatches] = useState<PatientRecord[]>([]);
+  const [selectedPatient, setSelectedPatient] = useState<PatientRecord | null>(null);
+  const [patientAppointments, setPatientAppointments] = useState<AppointmentRow[]>([]);
+  const [patientReviews, setPatientReviews] = useState<PatientReviewRow[]>([]);
+  const [patientSearchLoading, setPatientSearchLoading] = useState(false);
+  const [newPatientName, setNewPatientName] = useState('');
+  const [newPatientPhone, setNewPatientPhone] = useState('');
+  const [newPatientEmail, setNewPatientEmail] = useState('');
   const [loadingData, setLoadingData] = useState(false);
 
   // Selected doctor for hours/exceptions
@@ -313,6 +339,94 @@ export default function Staff() {
     setIsStaffAuthorized(false);
     setSessionUser(null);
     setStaffInfo(null);
+  };
+
+  const searchPatientRecords = async () => {
+    if (!supabase || !isStaffAuthorized) return;
+    const query = recordQuery.trim();
+    if (!query) {
+      setPatientMatches([]);
+      return;
+    }
+    setPatientSearchLoading(true);
+    try {
+      const { data, error } = await supabase.rpc('search_patient_records', { p_query: query });
+      if (error) throw error;
+      setPatientMatches((data ?? []) as PatientRecord[]);
+    } catch (err) {
+      console.error('Patient record search failed:', err);
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر البحث في سجلات المرضى.', 'Patient record search failed.') });
+    } finally {
+      setPatientSearchLoading(false);
+    }
+  };
+
+  const openPatientRecord = async (record: PatientRecord) => {
+    if (!supabase) return;
+    setSelectedPatient(record);
+    setPatientReviews([]);
+    const [appointmentsResult, unlinkedAppointmentsResult, reviewsResult] = await Promise.all([
+      supabase.from('appointments').select('*').eq('patient_record_id', record.id).order('starts_at', { ascending: false, nullsFirst: false }),
+      supabase.rpc('find_unlinked_patient_appointments', { p_patient_record_id: record.id }),
+      supabase.from('patient_candidate_reviews').select('*').eq('patient_record_id', record.id).eq('status', 'pending'),
+    ]);
+    if (appointmentsResult.error || unlinkedAppointmentsResult.error || reviewsResult.error) {
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر تحميل سجل المريض.', 'Patient record could not be loaded.') });
+      return;
+    }
+    setPatientAppointments([
+      ...(appointmentsResult.data ?? []),
+      ...(unlinkedAppointmentsResult.data ?? []),
+    ] as AppointmentRow[]);
+    const reviewRows = (reviewsResult.data ?? []) as PatientCandidateReview[];
+    const candidateIds = [...new Set(reviewRows.map((review) => review.candidate_patient_record_id))];
+    const candidatesResult = candidateIds.length
+      ? await supabase.from('patient_records').select('*').in('id', candidateIds)
+      : { data: [], error: null };
+    if (candidatesResult.error) {
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر تحميل المرشحين للمراجعة.', 'Candidate matches could not be loaded.') });
+      return;
+    }
+    const candidateById = new Map((candidatesResult.data ?? []).map((candidate) => [candidate.id, candidate as PatientRecord]));
+    setPatientReviews(reviewRows.map((review) => ({ ...review, candidate: candidateById.get(review.candidate_patient_record_id) ?? null })));
+  };
+
+  const addPatientRecord = async () => {
+    const result = await createPatientRecord({ fullName: newPatientName, phone: newPatientPhone, email: newPatientEmail });
+    if (!result.ok || !result.record) {
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر إنشاء سجل المريض. تحقق من الاسم والهاتف والبريد.', 'Could not create the patient record. Check the name, phone, and email.') });
+      return;
+    }
+    setNewPatientName('');
+    setNewPatientPhone('');
+    setNewPatientEmail('');
+    await openPatientRecord(result.record);
+    setBannerMessage({ type: 'success', text: bilingual(language, 'تم إنشاء سجل المريض.', 'Patient record created.') });
+  };
+
+  const linkLegacyAppointment = async (appointmentId: string) => {
+    if (!supabase || !selectedPatient) return;
+    const result = await linkAppointmentToPatient(appointmentId, selectedPatient.id);
+    if (!result.ok) {
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر ربط الموعد بالسجل.', 'Could not link the appointment to this record.') });
+      return;
+    }
+    await openPatientRecord(selectedPatient);
+    refreshDashboard();
+  };
+
+  const decidePatientReview = async (review: PatientReviewRow, resolution: 'confirmed_match' | 'dismissed_different') => {
+    const result = resolution === 'confirmed_match' && selectedPatient && review.candidate
+      ? await mergePatientRecords(selectedPatient.id, review.candidate.id)
+      : await resolveCandidateReview(review.id, resolution);
+    if (!result.ok) {
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر حفظ قرار المراجعة.', 'Could not save the review decision.') });
+      return;
+    }
+    if (selectedPatient) {
+      await openPatientRecord(selectedPatient);
+    }
+    refreshDashboard();
   };
 
   // Appointment Status Update
@@ -651,19 +765,21 @@ export default function Staff() {
     }
   };
 
-  // The rendered content follows the role: a receptionist only ever lands
-  // on the shared appointment tab, even if an administration tab was
-  // selected before a role change or sign-out.
-  const activeTab: typeof currentTab = isAdmin || currentTab === 'appointments' ? currentTab : 'appointments';
+  // Both staff roles share appointment and patient workflows. A receptionist
+  // is redirected away from administration tabs even if role state changes.
+  const activeTab: typeof currentTab = isAdmin || currentTab === 'appointments' || currentTab === 'patients' ? currentTab : 'appointments';
 
   // Filtered appointments: status filter plus the patient search (name /
-  // phone / email — the roster is the searchable patient index; dedicated
-  // patient records are out of scope for issue #11).
+  // phone / email). Phone comparison uses the shared normalizer so that a
+  // receptionist can search with either the local 0... or the +20... form
+  // and still find the matching appointment regardless of how it was stored.
   const filteredAppointments = useMemo(() => {
     const q = patientQuery.trim().toLowerCase();
+    const normQ = normalizePhone(q);
     const matchesPatient = (a: AppointmentRow) =>
       q.length === 0 ||
       a.full_name.toLowerCase().includes(q) ||
+      (normQ !== '' && normalizePhone(a.phone).includes(normQ)) ||
       a.phone.toLowerCase().includes(q) ||
       (a.email ?? '').toLowerCase().includes(q);
     return appointments.filter((a) => matchesPatient(a) && (statusFilter === 'all' || a.status === statusFilter));
@@ -899,6 +1015,7 @@ export default function Staff() {
             <div className="flex border-b border-neutral-200 bg-white rounded-t-2xl px-4 overflow-x-auto">
               {[
                 { id: 'appointments', labelAr: 'المواعيد والحجوزات', labelEn: 'Appointments', icon: Calendar, adminOnly: false },
+                { id: 'patients', labelAr: 'سجلات المرضى', labelEn: 'Patient Records', icon: UserCheck, adminOnly: false },
                 { id: 'doctors', labelAr: 'أطباء العيادة', labelEn: 'Doctor Profiles', icon: UserCheck, adminOnly: true },
                 { id: 'weekly', labelAr: 'ساعات العمل الأسبوعية', labelEn: 'Weekly Hours', icon: Clock, adminOnly: true },
                 { id: 'exceptions', labelAr: 'الاستثناءات والإجازات', labelEn: 'Schedule Exceptions', icon: ShieldCheck, adminOnly: true },
@@ -1090,6 +1207,91 @@ export default function Staff() {
                       </tbody>
                     </table>
                   </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'patients' && (
+              <div className="card p-6 rounded-t-none space-y-6 animate-fade-in" data-testid="patient-records">
+                <section className="space-y-3">
+                  <h4 className="font-bold text-neutral-900 text-base">{bilingual(language, 'بحث سجلات المرضى', 'Search patient records')}</h4>
+                  <form className="flex flex-col sm:flex-row gap-2" onSubmit={(event) => { event.preventDefault(); void searchPatientRecords(); }}>
+                    <input
+                      type="search"
+                      value={recordQuery}
+                      onChange={(event) => setRecordQuery(event.target.value)}
+                      placeholder={bilingual(language, 'رقم الهاتف أولاً، أو الاسم', 'Phone number first, or patient name')}
+                      aria-label={bilingual(language, 'بحث برقم الهاتف أو الاسم', 'Search by phone or name')}
+                      className="input-field text-sm flex-1"
+                    />
+                    <button className="btn-primary text-sm" disabled={patientSearchLoading || !recordQuery.trim()}>
+                      {patientSearchLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                      {bilingual(language, 'بحث', 'Search')}
+                    </button>
+                  </form>
+                  <p className="text-xs text-neutral-500">{bilingual(language, 'يتم عرض مطابقات الهاتف أولاً. اختر السجل صراحةً عند وجود أكثر من نتيجة.', 'Phone matches appear first. Select a record explicitly when several results match.')}</p>
+                  {patientMatches.length > 0 && (
+                    <ul className="divide-y divide-neutral-100 border border-neutral-200 rounded-xl" aria-label={bilingual(language, 'نتائج سجلات المرضى', 'Patient record results')}>
+                      {patientMatches.map((record) => (
+                        <li key={record.id}>
+                          <button type="button" onClick={() => void openPatientRecord(record)} className="w-full text-left rtl:text-right p-3 hover:bg-neutral-50 flex items-center justify-between gap-3">
+                            <span><strong className="block text-sm text-neutral-900">{record.full_name}</strong><span className="text-xs text-neutral-500">{record.phone}{record.email ? ` · ${record.email}` : ''}</span></span>
+                            <ChevronDown className="w-4 h-4 text-neutral-400 -rotate-90" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {recordQuery.trim() && !patientSearchLoading && patientMatches.length === 0 && (
+                    <p className="text-sm text-neutral-500">{bilingual(language, 'لا توجد سجلات مطابقة. يمكنك إنشاء سجل جديد أدناه.', 'No matching records. You can create a new record below.')}</p>
+                  )}
+                </section>
+
+                {recordQuery.trim() !== '' && patientMatches.length === 0 && <details className="border border-neutral-200 rounded-xl p-4">
+                  <summary className="cursor-pointer font-semibold text-sm text-neutral-800 flex items-center gap-2"><UserPlus className="w-4 h-4" />{bilingual(language, 'إنشاء سجل مريض', 'Create patient record')}</summary>
+                  <div className="grid sm:grid-cols-3 gap-3 mt-4">
+                    <label className="text-xs text-neutral-600">{bilingual(language, 'الاسم الكامل', 'Full name')}<input className="input-field mt-1" value={newPatientName} onChange={(e) => setNewPatientName(e.target.value)} /></label>
+                    <label className="text-xs text-neutral-600">{bilingual(language, 'رقم الهاتف', 'Phone number')}<input className="input-field mt-1" type="tel" value={newPatientPhone} onChange={(e) => setNewPatientPhone(e.target.value)} /></label>
+                    <label className="text-xs text-neutral-600">{bilingual(language, 'البريد الإلكتروني (اختياري)', 'Email (optional)')}<input className="input-field mt-1" type="email" value={newPatientEmail} onChange={(e) => setNewPatientEmail(e.target.value)} /></label>
+                  </div>
+                  <button type="button" className="btn-primary text-sm mt-3" onClick={() => void addPatientRecord()} disabled={!newPatientName.trim() || !newPatientPhone.trim()}>{bilingual(language, 'إنشاء السجل', 'Create record')}</button>
+                  <p className="text-xs text-neutral-500 mt-2">{bilingual(language, 'تُحفظ بيانات التواصل الخاصة بالحجز فقط.', 'Only booking contact details are stored.')}</p>
+                </details>}
+
+                {selectedPatient && (
+                  <section className="border-t border-neutral-200 pt-5 space-y-4" aria-label={bilingual(language, 'تفاصيل سجل المريض', 'Patient record details')}>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div><h4 className="font-bold text-lg text-neutral-900">{selectedPatient.full_name}</h4><p className="text-sm text-neutral-600">{selectedPatient.phone}{selectedPatient.email ? ` · ${selectedPatient.email}` : ''}</p></div>
+                      <span className="text-xs text-neutral-500">{bilingual(language, 'بيانات التواصل فقط', 'Contact details only')}</span>
+                    </div>
+
+                    {patientReviews.length > 0 && <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-3">
+                      <h5 className="font-semibold text-sm text-amber-900">{bilingual(language, 'مطابقات هاتف تحتاج مراجعة', 'Phone matches for review')}</h5>
+                      {patientReviews.map((review) => <div key={review.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm">
+                        <span>{review.candidate?.full_name ?? bilingual(language, 'سجل مرشح غير متاح', 'Candidate record unavailable')} · {review.candidate?.phone ?? review.candidate_patient_record_id}</span>
+                        <span className="flex gap-2">
+                          <button className="btn-outline text-xs py-1.5" onClick={() => void decidePatientReview(review, 'dismissed_different')}>{bilingual(language, 'شخص مختلف', 'Different person')}</button>
+                          <button className="btn-primary text-xs py-1.5" onClick={() => { if (window.confirm(bilingual(language, 'سيتم دمج السجلين ونقل المواعيد. هل تؤكد؟', 'This merges both records and moves their appointments. Confirm?'))) void decidePatientReview(review, 'confirmed_match'); }}>{bilingual(language, 'تأكيد التطابق والدمج', 'Confirm match and merge')}</button>
+                        </span>
+                      </div>)}
+                    </div>}
+
+                    {(() => {
+                      const { upcoming, past } = categorizeAppointments(patientAppointments);
+                      return <div className="grid lg:grid-cols-2 gap-4">
+                        {[[bilingual(language, 'المواعيد القادمة', 'Upcoming appointments'), upcoming], [bilingual(language, 'المواعيد السابقة', 'Past appointments'), past]].map(([title, rows]) => <div key={String(title)} className="border border-neutral-200 rounded-xl p-4">
+                          <h5 className="font-semibold text-sm mb-2">{title as string}</h5>
+                          {(rows as AppointmentRow[]).length ? <ul className="space-y-2">{(rows as AppointmentRow[]).map((appointment) => <li key={appointment.id} className="text-xs text-neutral-700 border-t border-neutral-100 pt-2"><strong>{appointment.appointment_date} · {appointment.appointment_time}</strong><div>{appointment.doctor} · {appointment.service} · {appointment.status}</div></li>)}</ul> : <p className="text-xs text-neutral-400">{bilingual(language, 'لا توجد مواعيد.', 'No appointments.')}</p>}
+                        </div>)}
+                      </div>;
+                    })()}
+
+                    <div className="border border-neutral-200 rounded-xl p-4 space-y-2">
+                      <h5 className="font-semibold text-sm">{bilingual(language, 'مواعيد قديمة غير مرتبطة', 'Unlinked legacy appointments')}</h5>
+                      <p className="text-xs text-neutral-500">{bilingual(language, 'لا يتم ربط السجل تلقائياً. راجع الاسم والهاتف ثم أكد الربط صراحةً.', 'Records are never linked automatically. Review the name and phone, then explicitly confirm the link.')}</p>
+                      {patientAppointments.filter((appointment) => !appointment.patient_record_id && appointment.full_name.trim().toLowerCase() === selectedPatient.full_name.trim().toLowerCase() && phonesMatch(appointment.phone, selectedPatient.phone)).map((appointment) => <div key={appointment.id} className="flex items-center justify-between gap-3 text-xs border-t border-neutral-100 pt-2"><span>{appointment.full_name} · {appointment.phone} · {appointment.appointment_date}</span><button type="button" className="btn-outline py-1.5 text-xs" onClick={() => { if (window.confirm(bilingual(language, 'هل راجعت بيانات هذا الموعد وتؤكد ربطه بهذا السجل؟', 'Have you reviewed this appointment and confirmed it belongs to this record?'))) void linkLegacyAppointment(appointment.id); }}>{bilingual(language, 'تأكيد الربط', 'Confirm link')}</button></div>)}
+                    </div>
+                  </section>
                 )}
               </div>
             )}

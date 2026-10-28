@@ -26,7 +26,16 @@ The configurable time reserved after a service before the doctor can accept anot
 The server-authoritative capability level recorded on a staff member's roster row: `receptionist` or `administrator`. Decided only by an operator at provisioning; never self-registered or self-assigned.
 
 **Receptionist**:
-A staff member whose role covers the shared appointment workflow — the appointment roster, patient search, and appointment status changes — and nothing else.
+A staff member whose role covers the shared appointment workflow - the appointment roster, patient search, and appointment status changes - and nothing else.
 
 **Clinic administrator**:
 A staff member whose role covers everything a receptionist can do plus clinic administration: weekly hours, schedule exceptions, service durations and buffers, and doctor/service eligibility.
+
+**Patient record**:
+A staff-only record containing a patient's booking contact details (full name, phone number, and optional email). Contains no clinical data, diagnoses, treatment plans, or staff notes.
+
+**Ambiguous match**:
+A situation where a phone number matches existing patient records under a different name or matches multiple records. Ambiguous matches are never auto-merged; they require explicit staff review.
+
+**Unmerged appointment**:
+An appointment not yet linked to a patient record (such as legacy appointments). Remains unmerged until authorized staff explicitly reviews and confirms a clear match.

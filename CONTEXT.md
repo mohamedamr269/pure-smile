@@ -24,6 +24,8 @@ and settled decisions below; the glossary holds the complete term list.
   booking response or confirmation page. The link remains usable for viewing;
   eligible changes are limited to before the 24-hour cutoff, and cancellation
   invalidates the token.
+- **Patient record** — a staff-only record containing a patient's booking
+  contact details (name, phone, email); contains no clinical data.
 
 ## Decisions that shape this context
 
@@ -50,19 +52,24 @@ and settled decisions below; the glossary holds the complete term list.
   `is_staff()` gate keeps both roles managing appointments). No
   self-registration into staff access and no role self-assignment; existing
   rows are backfilled as administrator once, while every future row must set
-  its role explicitly. Follow-up tickets split the remaining work: #14 for
-  doctor profiles and availability, #15 for reusable patient records, and #16
-  for receptionist appointment creation and changes.
+  its role explicitly.
+- **Issue #15 (reusable patient records)** — [ADR-0003](docs/adr/0003-reusable-patient-records.md):
+  staff-only reusable patient records with booking contact details only (name,
+  phone, email) guarded by RLS (`is_staff()`); phone as the primary search
+  clue; explicit staff selection for ambiguous matches (never auto-merged);
+  legacy appointments remain unmerged until staff reviews/confirms a match;
+  public booking with an ambiguous phone match creates a separate record and
+  surfaces a candidate review; anonymous visitors denied all read access.
 
 ## Code map
 
 - `src/lib/onlineBooking.ts` — typed RPC bindings for booking/slots,
-  self-service, staff actions; bilingual code-to-message map.
+  self-service, patient records, staff actions; bilingual code-to-message map.
 - `src/lib/bookingFlow.ts` — pure orchestration of the final booking step
   (confirmed outcome surfaces before the optional e-mail resolves).
 - `src/pages/Booking.tsx`, `src/pages/AppointmentSelfService.tsx` — patient
   flows; `src/pages/Staff.tsx` — staff scheduling panel (role-aware:
-  receptionists render the shared appointment workflow only, administrators
+  receptionists render the shared appointment & patient workflow, administrators
   the full administration set).
 - `supabase/demo/setup-demo-clinic.mjs` — guarded operator provisioning of
   the showcase clinic, including the two showcase role accounts.
@@ -72,5 +79,5 @@ and settled decisions below; the glossary holds the complete term list.
   under Deno in production and under Node 22 in unit tests).
 - `tests/integration/` — API-boundary suites against an isolated Supabase
   stack (missing config fails the run; it is never a passing skip).
-- `tests/unit/` — Node 22 unit tests for the e-mail handler and booking
-  orchestration seam (mocked HTTP/functions; no network, no real e-mails).
+- `tests/unit/` — Node 22 unit tests for the e-mail handler, booking
+  orchestration seam, and patient record helpers.
