@@ -61,6 +61,9 @@ export default function Navbar() {
             <Phone className="w-4 h-4" />
             {clinicInfo.phone}
           </a>
+          <Link to="/appointment" className="btn-outline text-sm py-2.5 px-4">
+            {bilingual(language, 'تتبّع الحجز', 'Track booking')}
+          </Link>
           <Link to="/booking" className="btn-primary text-sm py-2.5 px-5">
             <Calendar className="w-4 h-4" />
             {bilingual(language, 'احجز موعدك', 'Book Appointment')}
@@ -99,6 +102,9 @@ export default function Navbar() {
           <Link to="/booking" className="btn-primary mt-3 w-full">
             <Calendar className="w-5 h-5" />
             {bilingual(language, 'احجز موعدك', 'Book Appointment')}
+          </Link>
+          <Link to="/appointment" className="btn-outline mt-2 w-full">
+            {bilingual(language, 'تتبّع الحجز', 'Track booking')}
           </Link>
           <a href={phoneLink} className="btn-outline mt-2 w-full">
             <Phone className="w-5 h-5" />

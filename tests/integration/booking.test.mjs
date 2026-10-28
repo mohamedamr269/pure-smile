@@ -621,6 +621,15 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     assert.equal(booked.code, null);
     assert.ok(booked.id, 'the app receives the persisted appointment id');
 
+    const byReference = await appBooking.selfServiceGet(booked.id);
+    assert.equal(byReference.ok, true, 'the random booking UUID works as a self-service reference without email');
+    assert.equal(byReference.appointment.id, booked.id);
+    assert.equal(byReference.appointment.status, 'confirmed');
+    assert.ok(!('phone' in byReference.appointment) && !('notes' in byReference.appointment));
+    const unknownReference = await appBooking.selfServiceGet('00000000-0000-4000-8000-000000000000');
+    assert.equal(unknownReference.ok, false, 'unknown IDs do not disclose appointment details');
+    assert.equal(unknownReference.code, 'not_found');
+
     const persisted = await service
       .from('appointments')
       .select('status, doctor, service, starts_at')
@@ -655,12 +664,17 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     const selfService = await appBooking.selfServiceGet(token);
     assert.equal(selfService.ok, true);
     assert.equal(selfService.appointment.status, 'confirmed');
+    assert.equal(selfService.appointment.id, booked.id);
     assert.ok(!('phone' in selfService.appointment) && !('notes' in selfService.appointment));
 
-    const cancelled = await appBooking.selfServiceCancel(token);
+    const cancelled = await appBooking.selfServiceCancel(booked.id);
     assert.deepEqual(cancelled, { ok: true, code: null });
-    const afterCancel = await appBooking.selfServiceGet(token);
-    assert.equal(afterCancel.ok, false, 'cancellation invalidates the self-service token');
+    const afterCancel = await appBooking.selfServiceGet(booked.id);
+    assert.equal(afterCancel.ok, true, 'the booking ID remains usable to view a cancelled appointment');
+    assert.equal(afterCancel.appointment.status, 'cancelled');
+    assert.equal(afterCancel.appointment.editable, false, 'a cancelled appointment cannot be changed again');
+    const invalidatedEmailToken = await appBooking.selfServiceGet(token);
+    assert.equal(invalidatedEmailToken.ok, false, 'cancellation invalidates the optional email token');
 
     const cancelledRow = await service.from('appointments').select('status').eq('id', booked.id).single();
     assert.ifError(cancelledRow.error);

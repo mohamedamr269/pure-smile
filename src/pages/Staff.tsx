@@ -1,4 +1,5 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Calendar,
   Clock,
@@ -204,7 +205,7 @@ export default function Staff() {
   const [editDocImage, setEditDocImage] = useState('');
 
   // Status message
-  const [bannerMessage, setBannerMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [bannerMessage, setBannerMessage] = useState<{ type: 'success' | 'error'; text: string; appointmentId?: string | null } | null>(null);
 
   // Manual data refresh (the reload logic lives in the effect below).
   const [refreshTick, setRefreshTick] = useState(0);
@@ -835,7 +836,7 @@ export default function Staff() {
               ) : (
                 <AlertCircle className="w-4 h-4 flex-shrink-0" />
               )}
-              <span>{bannerMessage.text}</span>
+              <span>{bannerMessage.text}{bannerMessage.appointmentId && <> · {bilingual(language, 'رقم الحجز', 'Booking ID')}: <code className="select-all" data-testid="staff-booking-reference">{bannerMessage.appointmentId}</code> <Link className="underline font-semibold" to={`/appointment/${bannerMessage.appointmentId}`}>{bilingual(language, 'تتبّع', 'Track')}</Link></>}</span>
             </div>
             <button
               onClick={() => setBannerMessage(null)}
@@ -1240,13 +1241,14 @@ export default function Staff() {
                     key={appointmentWorkflow?.id ?? 'new-appointment'}
                     appointment={appointmentWorkflow || undefined}
                     onCancel={() => setAppointmentWorkflow(false)}
-                    onSaved={() => {
+                    onSaved={(appointmentId) => {
                       setAppointmentWorkflow(false);
                       setBannerMessage({
                         type: 'success',
                         text: appointmentWorkflow
                           ? bilingual(language, 'تم حفظ التعديلات. تواصل مع المريض يدويًا.', 'Changes saved. Contact the patient manually.')
-                          : bilingual(language, 'تم تأكيد الموعد. تواصل مع المريض يدويًا.', 'Appointment confirmed. Contact the patient manually.'),
+                          : bilingual(language, 'تم تأكيد الموعد. أعطِ المريض رقم الحجز لمتابعته.', 'Appointment confirmed. Share the booking ID with the patient.'),
+                        appointmentId,
                       });
                       refreshDashboard();
                     }}
@@ -1291,7 +1293,7 @@ export default function Staff() {
                   )}
                 </section>
 
-                {recordQuery.trim() !== '' && patientMatches.length === 0 && <details className="border border-neutral-200 rounded-xl p-4">
+                <details className="border border-neutral-200 rounded-xl p-4">
                   <summary className="cursor-pointer font-semibold text-sm text-neutral-800 flex items-center gap-2"><UserPlus className="w-4 h-4" />{bilingual(language, 'إنشاء سجل مريض', 'Create patient record')}</summary>
                   <div className="grid sm:grid-cols-3 gap-3 mt-4">
                     <label className="text-xs text-neutral-600">{bilingual(language, 'الاسم الكامل', 'Full name')}<input className="input-field mt-1" value={newPatientName} onChange={(e) => setNewPatientName(e.target.value)} /></label>
@@ -1300,7 +1302,7 @@ export default function Staff() {
                   </div>
                   <button type="button" className="btn-primary text-sm mt-3" onClick={() => void addPatientRecord()} disabled={!newPatientName.trim() || !newPatientPhone.trim()}>{bilingual(language, 'إنشاء السجل', 'Create record')}</button>
                   <p className="text-xs text-neutral-500 mt-2">{bilingual(language, 'تُحفظ بيانات التواصل الخاصة بالحجز فقط.', 'Only booking contact details are stored.')}</p>
-                </details>}
+                </details>
 
                 {selectedPatient && (
                   <section className="border-t border-neutral-200 pt-5 space-y-4" aria-label={bilingual(language, 'تفاصيل سجل المريض', 'Patient record details')}>

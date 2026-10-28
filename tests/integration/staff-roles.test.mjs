@@ -861,6 +861,10 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.ifError(legacyUnlink.error);
     press(recepBrowser, 'Patient Records', 'open the staff patient-record tab');
     await waitForText(recepBrowser, 'Search patient records');
+    assert.ok(
+      [...recepBrowser.window.document.querySelectorAll('summary')].some((summary) => summary.textContent.includes('Create patient record')),
+      'the receptionist can start a patient profile before searching',
+    );
     setValue(recepBrowser, patientRecordSearch(recepBrowser), localPhone);
     press(recepBrowser, 'Search', 'search patient records by phone');
     const resultButton = await waitForButton(recepBrowser, (button) => button.textContent.includes(PATIENT_NAME), 'open a phone search result');
@@ -919,18 +923,16 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.ok(separateRecords.data.some((row) => row.id === newAppointment.data.patient_record_id), 'the dismissed match remains a separate record');
 
     const unmatchedName = `Receptionist Created ${RUN_TAG}`;
-    setValue(recepBrowser, patientRecordSearch(recepBrowser), unmatchedName);
-    press(recepBrowser, 'Search', 'search a patient with no existing record');
-    await waitForText(recepBrowser, 'No matching records.');
+    setValue(recepBrowser, patientRecordSearch(recepBrowser), '');
     const createSummary = [...recepBrowser.window.document.querySelectorAll('summary')].find((summary) => summary.textContent.includes('Create patient record'));
-    assert.ok(createSummary, 'record creation section is rendered');
+    assert.ok(createSummary, 'record creation section is rendered without a search result');
     createSummary.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
     await tick(30);
     const nameInput = createSummary.parentElement.querySelector('input:not([type]), input[type="text"]');
     assert.ok(nameInput, 'patient name field is rendered');
     setValue(recepBrowser, nameInput, unmatchedName);
     setValue(recepBrowser, inputByType(recepBrowser, 'tel'), FIXTURE_PHONE(9));
-    press(recepBrowser, 'Create record', 'create a patient record after no match');
+    press(recepBrowser, 'Create record', 'create a patient record without searching');
     await waitForText(recepBrowser, 'Patient record created.');
     const created = await service.from('patient_records').select('id,full_name').eq('phone', FIXTURE_PHONE(9)).single();
     assert.ifError(created.error);
@@ -1103,7 +1105,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     setValue(recepBrowser, selectors[2], chosenStart);
     press(recepBrowser, 'Confirm appointment', 'confirm a receptionist booking');
     await waitForWorkflowClosed(recepBrowser);
-    await waitForText(recepBrowser, 'Appointment confirmed. Contact the patient manually.');
+    await waitForText(recepBrowser, 'Appointment confirmed. Share the booking ID with the patient.');
 
     const record = await service.from('patient_records').select('id').eq('id', emailPatient.data.id).single();
     assert.ifError(record.error);
@@ -1113,6 +1115,8 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.ifError(created.error);
     assert.equal(created.data.status, 'confirmed', 'staff booking is confirmed only after the database accepts it');
     assert.equal(created.data.patient_record_id, record.data.id, 'the selected reusable patient record is linked');
+    assert.equal(recepBrowser.window.document.querySelector('[data-testid="staff-booking-reference"]')?.textContent, created.data.id, 'the receptionist sees the booking ID to share');
+    assert.ok(recepBrowser.window.document.querySelector(`a[href="/appointment/${created.data.id}"]`), "the receptionist can open the patient's tracking page");
 
     // The shared component and server-authoritative RPC are available to the
     // administrator role as well as the receptionist.
@@ -1187,12 +1191,13 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     setValue(adminBrowser, adminSelectors[2], adminStart);
     press(adminBrowser, 'Confirm appointment', 'confirm the administrator booking from the rendered form');
     await waitForWorkflowClosed(adminBrowser);
-    await waitForText(adminBrowser, 'Appointment confirmed. Contact the patient manually.');
+    await waitForText(adminBrowser, 'Appointment confirmed. Share the booking ID with the patient.');
     const adminCreated = await service.from('appointments').select('id,status,patient_record_id,starts_at')
       .eq('starts_at', adminStart).eq('doctor', DOCTOR).eq('service', SERVICE)
       .eq('patient_record_id', record.data.id).order('created_at', { ascending: false }).limit(1).single();
     assert.ifError(adminCreated.error);
     assert.equal(adminCreated.data.status, 'confirmed', 'administrator creation is confirmed through the rendered staff flow');
+    assert.equal(adminBrowser.window.document.querySelector('[data-testid="staff-booking-reference"]')?.textContent, adminCreated.data.id, 'administrator bookings also display the booking ID');
     const adminRowSelector = `[data-appointment-id="${adminCreated.data.id}"]`;
     const adminEditDeadline = Date.now() + 5_000;
     let adminEdit = adminBrowser.window.document.querySelector(`${adminRowSelector} button[title="Edit appointment and patient details"]`);
@@ -1285,7 +1290,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     setValue(recepBrowser, selectors[2], firstStart);
     press(recepBrowser, 'Confirm appointment', 'create a new patient and confirmed appointment');
     await waitForWorkflowClosed(recepBrowser);
-    await waitForText(recepBrowser, 'Appointment confirmed. Contact the patient manually.');
+    await waitForText(recepBrowser, 'Appointment confirmed. Share the booking ID with the patient.');
 
     const patient = await service.from('patient_records').select('id,full_name,phone').eq('phone', patientPhone).single();
     assert.ifError(patient.error);
@@ -1294,6 +1299,8 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
       .eq('starts_at', firstStart).eq('doctor', DOCTOR).eq('service', SERVICE).single();
     assert.ifError(created.error);
     assert.equal(created.data.patient_record_id, patient.data.id, 'the new appointment links its newly created patient record');
+    assert.equal(recepBrowser.window.document.querySelector('[data-testid="staff-booking-reference"]')?.textContent, created.data.id, 'the receptionist sees the booking ID to share');
+    assert.ok(recepBrowser.window.document.querySelector(`a[href="/appointment/${created.data.id}"]`), 'the receptionist can open the patient tracking page');
 
     let row = recepBrowser.window.document.querySelector(`[data-appointment-id="${created.data.id}"]`);
     assert.ok(row, 'the confirmed staff appointment appears in the receptionist roster');

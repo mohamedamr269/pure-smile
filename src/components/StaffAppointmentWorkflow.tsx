@@ -31,7 +31,7 @@ export type StaffAppointment = {
 type Props = {
   appointment?: StaffAppointment;
   onCancel: () => void;
-  onSaved: () => void;
+  onSaved: (appointmentId: string | null) => void;
 };
 
 const localDateOf = (instant: string): string => new Intl.DateTimeFormat('en-CA', {
@@ -146,8 +146,9 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
     }
 
     setSaving(true);
-    const result = appointment
-      ? await staffUpdateAppointment({
+    let result: { ok: boolean; code: string | null; id?: string };
+    if (appointment) {
+      result = await staffUpdateAppointment({
           id: appointment.id,
           doctor,
           service,
@@ -155,8 +156,9 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
           fullName,
           phone,
           email,
-        })
-      : await staffCreateAppointment({
+        });
+    } else {
+      result = await staffCreateAppointment({
           doctor,
           service,
           start,
@@ -165,12 +167,13 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
           phone: patientMode === 'new' ? phone : undefined,
           email: patientMode === 'new' ? email : undefined,
         });
+    }
     setSaving(false);
     if (!result.ok) {
       setMessage(bookingCodeMessage(result.code, language));
       return;
     }
-    onSaved();
+    onSaved(appointment ? null : result.id ?? null);
   };
 
   return (

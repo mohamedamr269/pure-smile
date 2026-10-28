@@ -120,7 +120,7 @@ export async function attemptBooking(options: AttemptBookingOptions): Promise<Bo
     };
   }
 
-  const appointmentId = result.id ?? '';
+  const appointmentId = result.id ?? null;
   const emailFollowup =
     input.email && appointmentId
       ? dispatchConfirmationEmail(send, appointmentId, emailBudgetMs)

@@ -72,6 +72,8 @@ export default function Booking() {
   const [step, setStep] = useState(1);
   const [submitting, setSubmitting] = useState(false);
   const [success, setSuccess] = useState(false);
+  const [appointmentReference, setAppointmentReference] = useState<string | null>(null);
+  const [referenceCopied, setReferenceCopied] = useState(false);
   const [emailDelivered, setEmailDelivered] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -266,6 +268,7 @@ export default function Booking() {
 
       // Reservation confirmed immediately! Show success without waiting for
       // email (the followup resolves independently whenever it settles).
+      setAppointmentReference(outcome.appointmentId);
       setSuccess(true);
       setSubmitting(false);
 
@@ -336,6 +339,25 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
               </div>
             </div>
 
+            {appointmentReference && (
+              <div className="rounded-xl border border-primary-200 bg-primary-50 p-4 mb-6 text-left rtl:text-right" data-testid="booking-reference">
+                <p className="text-sm font-semibold text-primary-900 mb-2">
+                  {bilingual(language, 'رقم الحجز — احتفظ به لمتابعة الموعد', 'Booking ID — keep it to track your appointment')}
+                </p>
+                <code className="block rounded-lg bg-white px-3 py-2 text-sm text-neutral-900 break-all select-all">{appointmentReference}</code>
+                <div className="flex flex-col sm:flex-row gap-2 mt-3">
+                  <button type="button" className="btn-outline text-sm" onClick={() => {
+                    void navigator.clipboard?.writeText(appointmentReference).then(() => setReferenceCopied(true)).catch(() => setReferenceCopied(false));
+                  }}>
+                    {referenceCopied ? bilingual(language, 'تم النسخ', 'Copied') : bilingual(language, 'نسخ رقم الحجز', 'Copy booking ID')}
+                  </button>
+                  <Link to={`/appointment/${appointmentReference}`} className="btn-primary text-sm">
+                    {bilingual(language, 'متابعة أو تعديل الموعد', 'Track or manage appointment')}
+                  </Link>
+                </div>
+              </div>
+            )}
+
             {emailDelivered ? (
               <div className="p-4 mb-6 rounded-xl bg-primary-50 border border-primary-200 text-sm text-primary-900 text-left rtl:text-right flex items-start gap-3">
                 <Mail className="w-5 h-5 text-primary-600 flex-shrink-0 mt-0.5" />
@@ -362,8 +384,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   <p className="text-neutral-600 leading-relaxed">
                     {bilingual(
                       language,
-                      'موعدك مؤكد ومسجل بالعيادة. نظراً لعدم توفر رابط تأكيد عبر البريد، يُرجى الاتصال بالعيادة هاتفياً أو عبر واتساب إذا احتجت إلى أي تعديل أو إلغاء.',
-                      'Your booking remains fully confirmed. Because no email confirmation link was delivered, please contact the clinic directly by phone or WhatsApp if you need to make changes.',
+                      'موعدك مؤكد. احتفظ برقم الحجز أعلاه لمتابعته أو تعديله أو إلغائه؛ لا تحتاج إلى تحقق عبر البريد أو الهاتف.',
+                      'Your appointment is confirmed. Keep the booking ID above to track, reschedule, or cancel it; no email or phone verification is required.',
                     )}
                   </p>
                 </div>

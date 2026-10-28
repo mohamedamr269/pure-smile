@@ -28,6 +28,7 @@ function App() {
           <Route path="/services" element={<Services />} />
           <Route path="/doctors" element={<Doctors />} />
           <Route path="/booking" element={<Booking />} />
+          <Route path="/appointment" element={<AppointmentSelfService />} />
           <Route path="/appointment/:token" element={<AppointmentSelfService />} />
           <Route path="/staff" element={<Staff />} />
           <Route path="/testimonials" element={<Testimonials />} />
