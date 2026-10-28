@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import { useParams } from 'react-router-dom';
 import {
   Calendar,
   CheckCircle2,
@@ -25,15 +25,17 @@ import {
   type SlotDay,
 } from '../lib/onlineBooking';
 
-// Secure patient self-service: reschedule or cancel using the token that was
-// delivered by e-mail only. The server enforces the 24-hour cutoff.
+// Patient self-service accepts either a booking UUID or a legacy e-mailed token.
+// The server treats the unguessable UUID as a bearer reference and enforces cutoffs.
 export default function AppointmentSelfService() {
-  const { token = '' } = useParams();
+  const { token: routeReference } = useParams();
   const { language } = useLanguage();
   const english = language === 'en';
 
   const [info, setInfo] = useState<SelfServiceInfo | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(Boolean(routeReference));
+  const [referenceInput, setReferenceInput] = useState(routeReference ?? '');
+  const [activeReference, setActiveReference] = useState(routeReference ?? '');
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<'view' | 'reschedule'>('view');
   const [day, setDay] = useState('');
@@ -41,13 +43,12 @@ export default function AppointmentSelfService() {
   const [slotsLoading, setSlotsLoading] = useState(false);
   const [chosen, setChosen] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
-  const [cancelled, setCancelled] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const data = await selfServiceGet(token);
+      const data = await selfServiceGet(activeReference);
       setInfo(data);
       if (data.ok && data.appointment) setDay(data.appointment.local_date);
       if (!data.ok) setError(bookingCodeMessage(data.code, language));
@@ -56,11 +57,21 @@ export default function AppointmentSelfService() {
     } finally {
       setLoading(false);
     }
-  }, [token, language]);
+  }, [activeReference, language]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    setReferenceInput(routeReference ?? '');
+    setActiveReference(routeReference ?? '');
+  }, [routeReference]);
+
+  useEffect(() => {
+    if (activeReference) void load();
+    else {
+      setLoading(false);
+      setInfo(null);
+      setError(null);
+    }
+  }, [activeReference, load]);
 
   const appt = info?.ok ? info.appointment : null;
 
@@ -81,8 +92,8 @@ export default function AppointmentSelfService() {
     setWorking(true);
     setError(null);
     try {
-      const result = await selfServiceCancel(token);
-      if (result.ok) setCancelled(true);
+      const result = await selfServiceCancel(activeReference);
+      if (result.ok) await load();
       else setError(bookingCodeMessage(result.code, language));
     } catch {
       setError(bookingCodeMessage(null, language));
@@ -96,7 +107,7 @@ export default function AppointmentSelfService() {
     setWorking(true);
     setError(null);
     try {
-      const result = await selfServiceReschedule(token, chosen);
+      const result = await selfServiceReschedule(activeReference, chosen);
       if (result.ok) {
         setMode('view');
         setDay('');
@@ -123,8 +134,8 @@ export default function AppointmentSelfService() {
         title={bilingual(language, heading.ar, heading.en)}
         subtitle={bilingual(
           language,
-          'يمكنك تعديل الموعد أو إلغائه حتى ٢٤ ساعة قبل موعده. التعديلات لاحقاً تكون عبر التواصل مع العيادة.',
-          'You may reschedule or cancel until 24 hours before your visit. Later changes happen through the clinic.',
+          'أدخل رقم الحجز لمتابعة حالته أو تعديله أو إلغائه. لا يلزم تحقق بالبريد أو الهاتف، والتعديل الذاتي متاح حتى ٢٤ ساعة قبل الموعد.',
+          'Enter your booking ID to view, reschedule, or cancel it. No email or phone verification is required; self-service changes are available until 24 hours before the visit.',
         )}
         crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'موعدك', 'Your Appointment') }]}
       />
@@ -138,10 +149,23 @@ export default function AppointmentSelfService() {
               </div>
             )}
 
+            {!loading && !activeReference && (
+              <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); setActiveReference(referenceInput.trim()); }}>
+                <label className="block text-sm font-semibold text-neutral-700" htmlFor="appointment-reference">
+                  {bilingual(language, 'أدخل رقم الحجز لمتابعته', 'Enter your booking ID to track it')}
+                </label>
+                <input id="appointment-reference" className="input-field" value={referenceInput} onChange={(event) => setReferenceInput(event.target.value)} required autoComplete="off" />
+                <button type="submit" className="btn-primary w-full" disabled={!referenceInput.trim()}>
+                  {bilingual(language, 'عرض الموعد', 'Find appointment')}
+                </button>
+              </form>
+            )}
+
             {!loading && error && (
               <div className="text-center py-8">
                 <AlertCircle className="w-10 h-10 text-red-500 mx-auto mb-4" />
                 <p className="text-sm text-neutral-700 mb-6">{error}</p>
+                {activeReference && <button type="button" className="btn-outline text-sm" onClick={() => { setActiveReference(''); setReferenceInput(''); }}>{bilingual(language, 'إدخال رقم آخر', 'Enter another ID')}</button>}
                 <p className="text-sm text-neutral-500">
                   {bilingual(language, 'اتصل بنا', 'Call us')}{' '}
                   <a href={`tel:${clinicInfo.phone}`} className="text-primary-600 font-medium">{clinicInfo.phone}</a>
@@ -149,39 +173,26 @@ export default function AppointmentSelfService() {
               </div>
             )}
 
-            {!loading && cancelled && !error && (
-              <div className="text-center py-8">
-                <XCircle className="w-12 h-12 text-accent-600 mx-auto mb-4" />
-                <h2 className="font-display font-bold text-xl text-neutral-900 mb-2">
-                  {bilingual(language, 'تم إلغاء الموعد', 'Appointment cancelled')}
-                </h2>
-                <p className="text-sm text-neutral-500 mb-6">
-                  {bilingual(
-                    language,
-                    'نأمل رؤيتك مرة أخرى. يمكنك حجز موعد جديد في أي وقت.',
-                    'We hope to see you again. You can book a new visit any time.',
-                  )}
-                </p>
-                <Link to="/booking" className="btn-outline">
-                  {bilingual(language, 'حجز موعد جديد', 'Book a new appointment')}
-                </Link>
-              </div>
-            )}
-
-            {!loading && appt && !cancelled && (
+            {!loading && appt && (
               <>
                 <div className="rounded-xl bg-accent-50 border border-accent-100 p-4 mb-6">
-                  <div className="flex items-center gap-3 text-sm text-neutral-800">
+                  <div className="flex items-center gap-3 text-sm text-neutral-800" data-testid="appointment-status">
                     <CheckCircle2 className="w-5 h-5 text-accent-600 flex-shrink-0" />
                     <span>
                       {appt.status === 'confirmed'
                         ? bilingual(language, 'الموعد مؤكد', 'Appointment is confirmed')
-                        : bilingual(language, `حالة الموعد: ${appt.status}`, `Appointment status: ${appt.status}`)}
+                        : appt.status === 'cancelled'
+                          ? bilingual(language, 'تم إلغاء الموعد', 'Appointment cancelled')
+                          : bilingual(language, `حالة الموعد: ${appt.status}`, `Appointment status: ${appt.status}`)}
                     </span>
                   </div>
                 </div>
 
                 <dl className="space-y-3 text-sm mb-8">
+                  <div className="flex justify-between gap-4">
+                    <dt className="text-neutral-500">{bilingual(language, 'رقم الحجز', 'Booking ID')}</dt>
+                    <dd className="font-mono text-xs break-all text-right" data-testid="appointment-reference">{appt.id}</dd>
+                  </div>
                   <div className="flex justify-between">
                     <dt className="text-neutral-500">{bilingual(language, 'الاسم', 'Name')}</dt>
                     <dd className="font-medium text-neutral-900">{appt.patient_name}</dd>
@@ -307,8 +318,12 @@ export default function AppointmentSelfService() {
                   <div className="p-4 rounded-xl bg-neutral-50 border border-neutral-200 text-sm text-neutral-700">
                     {bilingual(
                       language,
-                      'توقف تعديل الموعد ذاتياً لأن موعدك بعد أقل من ٢٤ ساعة أو مرّ بالفعل. لتعديله أو إلغائه تواصل مع العيادة.',
-                      'Self-service changes closed because the visit is within (or past) the next 24 hours. To change it, please contact the clinic.',
+                      appt.status === 'cancelled'
+                        ? 'تم إلغاء هذا الموعد ولا يمكن تعديله.'
+                        : 'توقف تعديل الموعد ذاتياً لأن موعدك بعد أقل من ٢٤ ساعة أو مرّ بالفعل. لتعديله أو إلغائه تواصل مع العيادة.',
+                      appt.status === 'cancelled'
+                        ? 'This appointment was cancelled and cannot be changed.'
+                        : 'Self-service changes closed because the visit is within (or past) the next 24 hours. To change it, please contact the clinic.',
                     )}
                     {' '}
                     <a href={whatsappLink(bilingual(language, 'مرحباً، أود تعديل موعدي في عيادات ابتسامة القاهرة.', 'Hello, I would like to change my appointment at Cairo Smile Dental Clinics.'))} className="text-accent-600 font-semibold hover:underline">
@@ -316,6 +331,9 @@ export default function AppointmentSelfService() {
                     </a>
                   </div>
                 )}
+                {!routeReference && <button type="button" className="btn-outline w-full mt-4" onClick={() => { setActiveReference(''); setReferenceInput(''); }}>
+                  {bilingual(language, 'متابعة حجز آخر', 'Track another booking')}
+                </button>}
               </>
             )}
           </div>

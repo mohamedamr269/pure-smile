@@ -19,11 +19,15 @@ and settled decisions below; the glossary holds the complete term list.
   configured per service; neither is ever assumed, defaulted, or coalesced.
   A service missing either cannot be booked online, and schedule rows that
   cannot be safely anchored stay flagged (`needs_reconciliation`) for staff.
-- **Self-service link** — a token whose SHA-256 hash is stored server-side;
-  the raw token is delivered by confirmation e-mail and never shown in the
-  booking response or confirmation page. The link remains usable for viewing;
-  eligible changes are limited to before the 24-hour cutoff, and cancellation
-  invalidates the token.
+- **Appointment ID / booking ID** — the appointment's random UUID, shown after
+  online or receptionist booking. It is a bearer reference patients can use to
+  view status and manage that appointment without email or phone verification;
+  anonymous RPCs reveal only the existing minimal self-service fields.
+- **Self-service link** — an optional email link with a SHA-256-hashed token;
+  the token remains usable for viewing and eligible changes before the 24-hour
+  cutoff. Booking ID lookup works independently of email delivery. Cancellation
+  keeps the appointment row viewable by booking ID while invalidating the
+  optional email token.
 - **Patient record** — a staff-only record containing a patient's booking
   contact details (name, phone, email); contains no clinical data.
 
@@ -31,10 +35,10 @@ and settled decisions below; the glossary holds the complete term list.
 
 - [ADR-0001 — Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
-  `Africa/Cairo` clock, 2-hour lead, 30-day horizon); optional bilingual
-  confirmation e-mail with a secure self-service link valid until 24 hours
-  before the start; a failed or absent e-mail never undoes a confirmation —
-  the patient contacts the clinic instead; staff appointment changes are
+  `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
+  booking displays its random UUID as the booking ID for self-service without
+  email/phone verification; optional bilingual confirmation e-mail remains
+  independent of booking success; staff appointment changes are
   manual-notification-only.
 - **Issue #2 (schedules & atomic availability)** — staff-only management via
   RLS; deterministic legacy-migration contract (recognized names mapped,

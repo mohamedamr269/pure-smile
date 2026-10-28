@@ -240,6 +240,7 @@ export type SelfServiceInfo = {
   ok: boolean;
   code: string | null;
   appointment: {
+    id: string;
     status: string;
     patient_name: string;
     doctor_slug: string;
