@@ -863,6 +863,7 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     createdUserIds.push(created.data.user.id);
     const roster = await service.from('staff_members').upsert({
       user_id: created.data.user.id, display_name: 'Test Employee', is_active: true,
+      role: 'administrator',
     });
     assert.ifError(roster.error);
 

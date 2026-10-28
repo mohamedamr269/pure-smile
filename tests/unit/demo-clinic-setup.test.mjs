@@ -23,6 +23,10 @@ const {
   ensureDemoStaffAccount,
   removeDemoStaffAccount,
   validateOptionalStaffCredentials,
+  resolveShowcaseAccounts,
+  resolveRemovalEmails,
+  registerStaffRow,
+  SHOWCASE_ROLES,
   LOCAL_SUPABASE_URL,
   EXPECTED_PROJECT_REF,
   DEMO,
@@ -32,10 +36,17 @@ const {
 // Fake supabase-js-style client: one awaitable chain object per `from()`.
 // ---------------------------------------------------------------------------
 
-function makeClient({ services = [{ duration_minutes: DEMO.durationMinutes, buffer_minutes: null }], eligibility = [], hours = [], authUsers = [] } = {}) {
+function makeClient({
+  services = [{ duration_minutes: DEMO.durationMinutes, buffer_minutes: null }],
+  eligibility = [],
+  hours = [],
+  authUsers = [],
+  staffRows = [], // roster rows for the staff_members role read-back: { user_id, role }
+} = {}) {
   const calls = [];
   const fin = (table) => {
     let insertedValues;
+    let lastEqValue;
     const self = {
       select: (cols) => {
         calls.push({ table, action: 'select', cols });
@@ -43,9 +54,15 @@ function makeClient({ services = [{ duration_minutes: DEMO.durationMinutes, buff
       },
       eq: (col, value) => {
         calls.push({ table, action: 'eq', col, value });
+        if (table === 'staff_members') lastEqValue = value;
         return self;
       },
       limit: () => self,
+      // The registerStaffRow role read-back resolves through maybeSingle().
+      maybeSingle: () => {
+        const row = staffRows.find((r) => r.user_id === lastEqValue) ?? null;
+        return Promise.resolve({ data: row, error: null });
+      },
       update: (values) => {
         calls.push({ table, action: 'update', values });
         return self;
@@ -414,7 +431,7 @@ describe('demo staff account (Supabase Auth admin API)', () => {
     const { client } = makeClient();
     await assert.rejects(
       () => ensureDemoStaffAccount({ client, email: '', password: '' }),
-      /Set DEMO_STAFF_EMAIL and DEMO_STAFF_PASSWORD/,
+      /never defaulted, hard-coded, or printed/,
     );
   });
 
@@ -440,5 +457,151 @@ describe('demo staff account (Supabase Auth admin API)', () => {
       { table: 'staff_members', action: 'eq', col: 'user_id', value: 'u1' },
       { action: 'deleteUser', userId: 'u1' },
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Showcase roles (issue #11): two operator-provisioned accounts
+// ---------------------------------------------------------------------------
+
+describe('showcase role mapping (issue #11)', () => {
+  test('DEMO_STAFF_EMAIL stays the legacy administrator account for compatibility', () => {
+    assert.equal(SHOWCASE_ROLES.legacyStaff, 'administrator');
+    assert.equal(SHOWCASE_ROLES.reception, 'receptionist');
+    assert.equal(SHOWCASE_ROLES.admin, 'administrator');
+  });
+
+  test('the environment maps to the receptionist + administrator showcase accounts', () => {
+    const resolved = resolveShowcaseAccounts({
+      receptionEmail: 'rec@example.local',
+      receptionPassword: 'pw-reception-1',
+      adminEmail: 'admin@example.local',
+      adminPassword: 'pw-admin-1',
+    });
+    assert.equal(resolved.skipped, false);
+    assert.deepEqual(
+      resolved.accounts.map((a) => `${a.kind}:${a.email}:${a.role}`),
+      ['reception:rec@example.local:receptionist', 'admin:admin@example.local:administrator'],
+    );
+    assert.deepEqual(
+      resolved.accounts.map((a) => a.displayName.includes('showcase') || a.displayName.includes('Reception') || a.displayName.includes('Administrator')),
+      [true, true],
+    );
+  });
+
+  test('a partial credential pair is refused and names the offending variable', () => {
+    assert.throws(
+      () => resolveShowcaseAccounts({ receptionEmail: 'rec@example.local' }),
+      /DEMO_RECEPTION_EMAIL is set but DEMO_RECEPTION_PASSWORD is missing/,
+    );
+    assert.throws(
+      () => resolveShowcaseAccounts({ adminEmail: 'admin@example.local' }),
+      /DEMO_ADMIN_EMAIL is set but DEMO_ADMIN_PASSWORD is missing/,
+    );
+    assert.throws(
+      () => resolveShowcaseAccounts({ receptionPassword: 'pw-reception-1' }),
+      /DEMO_RECEPTION_PASSWORD is set but DEMO_RECEPTION_EMAIL is missing/,
+    );
+  });
+
+  test('legacy single-account credentials cannot be combined with two-role credentials', () => {
+    assert.throws(
+      () => resolveShowcaseAccounts({
+        legacyEmail: 'legacy@example.local',
+        legacyPassword: 'legacy-password',
+        receptionEmail: 'rec@example.local',
+        receptionPassword: 'reception-password',
+      }),
+      /Do not mix DEMO_STAFF_\* with role-specific showcase credentials/,
+    );
+  });
+
+  test('the same inbox cannot carry two showcase accounts', () => {
+    assert.throws(
+      () =>
+        resolveShowcaseAccounts({
+          receptionEmail: 'same@example.local',
+          receptionPassword: 'pw-1',
+          adminEmail: 'SAME@example.local',
+          adminPassword: 'pw-2',
+        }),
+      /same e-mail as DEMO_RECEPTION_EMAIL|repeats the e-mail of DEMO_RECEPTION_EMAIL/,
+    );
+  });
+
+  test('skipping or providing nothing is a clean no-op for the account steps', () => {
+    assert.deepEqual(resolveShowcaseAccounts({}), { skipped: false, accounts: [] });
+    assert.deepEqual(resolveShowcaseAccounts({ skip: true, adminEmail: 'a@b.local' }), { skipped: true });
+    assert.doesNotThrow(() => validateOptionalStaffCredentials({ skip: true, email: 'x@y.local' }));
+  });
+
+  test('custom env variable names flow into the partial-setup refusal message', () => {
+    assert.throws(
+      () => validateOptionalStaffCredentials({ email: 'a@b.local', emailEnv: 'DEMO_TEST_A', passwordEnv: 'DEMO_TEST_B' }),
+      /DEMO_TEST_A is set but DEMO_TEST_B is missing/,
+    );
+  });
+});
+
+describe('roster registration with an explicit server-authoritative role', () => {
+  test('a role is required; never defaulted or silently chosen', async () => {
+    const { client, calls } = makeClient();
+    await assert.rejects(() => registerStaffRow({ client, userId: 'u1', displayName: 'X' }), /explicit role/);
+    await assert.rejects(
+      () => registerStaffRow({ client, userId: 'u1', displayName: 'X', role: 'owner' }),
+      /explicit role/,
+    );
+    assert.ok(!calls.some((c) => c.action === 'insert'), 'nothing is inserted without a valid role');
+  });
+
+  test('the roster row is inserted with the requested role', async () => {
+    const { client, calls } = makeClient();
+    await registerStaffRow({ client, userId: 'u1', displayName: 'Demo Receptionist', role: 'receptionist' });
+    const insert = calls.find((c) => c.action === 'insert');
+    assert.equal(insert.table, 'staff_members');
+    assert.deepEqual(insert.values, { user_id: 'u1', display_name: 'Demo Receptionist', role: 'receptionist' });
+    assert.deepEqual(insert.opts, { ignoreDuplicates: true });
+  });
+
+  test('idempotent re-run keeps a matching role row without changes', async () => {
+    const { client, calls } = makeClient({ staffRows: [{ user_id: 'u1', role: 'receptionist' }] });
+    await registerStaffRow({ client, userId: 'u1', displayName: 'Demo Receptionist', role: 'receptionist' });
+    assert.ok(!calls.some((c) => c.action === 'update'), 'no silent role rewrite on re-run');
+  });
+
+  test('an existing row with a different role is refused, never upgraded or downgraded', async () => {
+    const { client, calls } = makeClient({ staffRows: [{ user_id: 'u1', role: 'administrator' }] });
+    await assert.rejects(
+      () => registerStaffRow({ client, userId: 'u1', displayName: 'X', role: 'receptionist' }),
+      /already carries role 'administrator'/,
+    );
+    assert.ok(!calls.some((c) => c.action === 'update'), 'the stored role is kept as-is');
+  });
+
+  test('a missing role argument surfaces the explicit-role requirement even with a working client', async () => {
+    const { client } = makeClient();
+    // Undefined role must be rejected before any write attempt happens.
+    await assert.rejects(
+      () => registerStaffRow({ client, userId: 'u2', displayName: 'X', role: undefined }),
+      /explicit role 'receptionist' or 'administrator'/,
+    );
+  });
+});
+
+describe('showcase account removal across the configured inboxes', () => {
+  test('every configured inbox is removed once, case-insensitively deduplicated', () => {
+    assert.deepEqual(
+      resolveRemovalEmails({
+        legacyEmail: 'a@x.local',
+        receptionEmail: 'A@X.local',
+        adminEmail: 'b@x.local',
+      }),
+      ['a@x.local', 'b@x.local'],
+    );
+    assert.deepEqual(resolveRemovalEmails({}), []);
+    assert.deepEqual(
+      resolveRemovalEmails({ adminEmail: 'only@x.local' }),
+      ['only@x.local'],
+    );
   });
 });

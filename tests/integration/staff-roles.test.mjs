@@ -1,0 +1,910 @@
+// Rendered role-workflow integration test for issue #11:
+// "Provision receptionist and administrator showcase roles".
+//
+// THE SEAM UNDER TEST IS THE RENDERED STAFF PANEL plus the exact API calls
+// its role users could make directly. This suite mounts the actual Staff
+// page in isolated in-process browsers (jsdom) against one verified isolated
+// local Supabase stack and drives the VISIBLE role boundaries:
+//   * Rendered sign-in for both showcase roles; the server-provisioned
+//     staff_members.role drives what each panel renders AND what the same
+//     session may do through the raw API.
+//   * Receptionist: only the shared appointment workflow (roster, patient
+//     search, status actions) renders; administration tabs do not exist on
+//     the page for this role, and direct API attempts to administer
+//     doctors/services/schedules are refused by RLS — hiding controls alone
+//     is explicitly NOT the boundary under test.
+//   * Administrator: every tab renders and the role performs receptionist
+//     workflows (patient search) and administration (duration/buffer save,
+//     eligibility pill, weekly-hours publish) through the rendered controls.
+//   * Anonymous visitors: can still book through the public RPC only, can
+//     never read patient/appointment/schedule data, and a raw self-registered
+//     auth user can neither add themselves to the roster nor self-assign a
+//     role.
+//
+// ISOLATION CONTRACT (identical in spirit to schedule-to-booking.test.mjs):
+//   * The stack URL must resolve to a loopback host; a hosted or malformed
+//     URL makes the suite fail before creating a single client. Only the
+//     SUPABASE_TEST_* variables are read (never .env.local, never a hosted
+//     project — this suite refuses to touch any remote Supabase project).
+//   * Vite dev servers render the pages with a UNIQUE, EMPTY temporary
+//     envDir; only the harness-provided VITE_SUPABASE_URL /
+//     VITE_SUPABASE_ANON_KEY reach the app.
+//   * One JSDOM browser + one Vite server per showcase role (receptionist /
+//     administrator), each with its own auth storage, exactly like
+//     independent browser tabs.
+//   * FIXTURE DATA IS APPROVED SYNTHETIC CONTENT: a uniquely named synthetic
+//     doctor and service (run tag in every slug) created fresh by this
+//     suite, two showcase-role auth accounts and one raw signup under
+//     uniquer per-run e-mails, and unique per-run phone prefixes. No real
+//     patient data is used; no notification channel is touched anywhere
+//     (e-mail is never sent in tests).
+//   * STATE PRESERVATION: everything this suite creates is removed in
+//     `after()` even on failure, followed by a zero-leftover verification.
+//     No pre-existing row is ever updated or deleted.
+//   * Residual limitation: after an abrupt process crash mid-suite cleanup
+//     cannot run; leftovers remain findable via the run tag / phone prefix /
+//     clinic-test.local e-mail marker but are not self-healing.
+//
+// Configuration (environment variables — isolated local stack ONLY):
+//   SUPABASE_TEST_URL            - e.g. http://127.0.0.1:54321 from `supabase start`
+//   SUPABASE_TEST_SERVICE_KEY    - that stack's service key
+//   SUPABASE_TEST_ANON_KEY       - that stack's anon/publishable key
+//   SUPABASE_TEST_STAFF_PASSWORD - password for the accounts created by the suite
+//
+// If the configuration is missing, the suite is reported as skipped — per
+// the project gate it is never a silent pass, and it never substitutes a
+// production project.
+
+import { test, describe, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createClient } from '@supabase/supabase-js';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { JSDOM } from 'jsdom';
+import React from 'react';
+import { createServer as createViteServer } from 'vite';
+
+const STACK_URL = process.env.SUPABASE_TEST_URL;
+const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
+const ANON_KEY = process.env.SUPABASE_TEST_ANON_KEY;
+const STAFF_PASSWORD = process.env.SUPABASE_TEST_STAFF_PASSWORD ?? 'test-staff-password-1';
+
+const tested = Boolean(STACK_URL && SERVICE_KEY && ANON_KEY);
+
+// The stack must be confirmed isolated BEFORE its credentials are used:
+// only a loopback host is accepted. A malformed or hosted URL fails closed.
+let loopbackHost = false;
+if (tested) {
+  try {
+    loopbackHost = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(
+      new globalThis.URL(STACK_URL).hostname,
+    );
+  } catch {
+    loopbackHost = false;
+  }
+}
+
+const CAIRO_TZ = 'Africa/Cairo';
+const cairoToday = () =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: CAIRO_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+
+const addDays = (isoDate, n) => {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + n);
+  return dt.toISOString().split('T')[0];
+};
+
+const describeOrNever = tested && loopbackHost ? describe : describe.skip;
+
+describeOrNever('receptionist/administrator showcase roles (issue #11) on isolated Supabase', () => {
+  let service;             // operator provisioning (service role, isolated stack)
+  let adminServer;         // Vite/SSR rendering the staff page as the administrator
+  let recepServer;         // Vite/SSR rendering the staff page as the receptionist
+  let adminBrowser;        // jsdom browser rendering the administrator page
+  let recepBrowser;        // jsdom browser rendering the receptionist page
+  let adminEnvDir = null;
+  let recepEnvDir = null;
+  const originalViteSupabaseEnv = {
+    url: process.env.VITE_SUPABASE_URL,
+    anonKey: process.env.VITE_SUPABASE_ANON_KEY,
+  };
+
+  // Explicit, approved fixture configuration (never defaults, never coalesced).
+  const DURATION_MINUTES = 30;
+  const BUFFER_MINUTES = 10;
+  const WINDOW_START = '09:00';
+  const WINDOW_END = '17:00';
+
+  // Per-run unique identifiers (see ISOLATION CONTRACT).
+  const RUN_TAG = crypto.randomBytes(6).toString('hex');
+  const DOCTOR = `dr-issue11-${RUN_TAG}`;
+  const ADMIN_CREATED_DOCTOR = `dr-issue11-admin-${RUN_TAG}`;
+  const DOCTOR_NAME = `Dr. Test Eleven ${RUN_TAG}`;
+  const SERVICE = `svc-issue11-${RUN_TAG}`;
+  const SERVICE_NAME = `Test Service Eleven ${RUN_TAG}`;
+  const PATIENT_NAME = `Issue 11 Patient ${RUN_TAG}`;
+  const PHONE_PREFIX =
+    `+2012${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
+  const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
+  const RECEPTION_EMAIL = `issue11-reception-${RUN_TAG}@clinic-test.local`;
+  const ADMIN_EMAIL = `issue11-admin-${RUN_TAG}@clinic-test.local`;
+  const SIGNUP_EMAIL = `issue11-signup-${RUN_TAG}@clinic-test.local`;
+
+  const createdUserIds = [];
+  const suiteErrors = [];
+  /** The admin-published target day, chosen dynamically in Cairo. */
+  let targetDay = null;
+  let targetWeekday = null;
+  let bookedAppointmentId = null;
+  let bookedStart = null;
+
+  // -----------------------------------------------------------------------
+  // jsdom browser plumbing (same pattern as schedule-to-booking.test.mjs):
+  // two persistent per-role windows; exactly one is "active" while its page
+  // is being rendered or driven.
+  // -----------------------------------------------------------------------
+  const GLOBAL_DOM_KEYS = [
+    'window', 'document', 'navigator', 'location', 'history',
+    'localStorage', 'sessionStorage',
+    'HTMLElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement',
+    'HTMLButtonElement', 'HTMLAnchorElement',
+    'Node', 'Element',
+    'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent',
+    'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'MutationObserver',
+    'screen', 'Image',
+  ];
+  const savedGlobals = new Map();
+
+  const activateGlobals = (browser) => {
+    for (const key of GLOBAL_DOM_KEYS) {
+      if (!savedGlobals.has(key)) savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: browser.dom.window[key],
+      });
+    }
+  };
+
+  const makeBrowser = (server, url) => {
+    const dom = new JSDOM('<!doctype html><html lang="en"><body><div id="root"></div></body></html>', {
+      url,
+      pretendToBeVisual: true,
+    });
+    const window = dom.window;
+    // English UI everywhere: deterministic visible-text assertions.
+    window.localStorage.setItem('clinic-language', 'en');
+    const browser = {
+      dom, window, server,
+      container: window.document.getElementById('root'),
+      root: null,
+      async render(pagePath) {
+        // Fresh mount each time: the panel reads its own staff row on mount.
+        activateGlobals(browser);
+        const { createRoot } = await import('react-dom/client');
+        if (browser.root) {
+          browser.root.unmount();
+          browser.root = null;
+          browser.container.innerHTML = '';
+        }
+        const [pageMod, langMod, routerMod] = await Promise.all([
+          server.ssrLoadModule(pagePath),
+          server.ssrLoadModule('/src/lib/language.tsx'),
+          server.ssrLoadModule('react-router-dom'),
+        ]);
+        const el = React.createElement(
+          langMod.LanguageProvider,
+          null,
+          React.createElement(routerMod.MemoryRouter, null, React.createElement(pageMod.default)),
+        );
+        browser.root = createRoot(browser.container);
+        browser.root.render(el);
+        await tick(60);
+      },
+      close() {
+        if (browser.root) {
+          try { browser.root.unmount(); } catch { /* already torn down */ }
+        }
+        window.close();
+      },
+    };
+    return browser;
+  };
+
+  // -----------------------------------------------------------------------
+  // Visible-control driving helpers: only read what a human reads.
+  // -----------------------------------------------------------------------
+  const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const textOf = (browser) =>
+    (browser.window.document.body?.textContent ?? '').replace(/\s+/g, ' ');
+
+  const waitForText = async (browser, text, { timeout = 15_000, absent = false } = {}) => {
+    const deadline = Date.now() + timeout;
+    const needle = text.replace(/\s+/g, ' ');
+    for (;;) {
+      const page = textOf(browser);
+      if (page.includes(needle) !== absent) return;
+      if (Date.now() > deadline) {
+        throw new Error(
+          `${absent ? 'expected the text to disappear' : 'waitForText timed out'}: "${text}"\n`
+            + `--- visible page text ---\n${page.slice(0, 3000)}`,
+        );
+      }
+      await tick(30);
+    }
+  };
+
+  const findButton = (browser, matcher) => {
+    const buttons = [...browser.window.document.querySelectorAll('button')];
+    if (typeof matcher === 'string') {
+      return buttons.filter((b) => b.textContent.replace(/\s+/g, ' ').includes(matcher));
+    }
+    return buttons.filter(matcher);
+  };
+
+  const expectButton = (browser, matcher, why) => {
+    const found = findButton(browser, matcher);
+    assert.ok(found.length > 0, `button not found (${why})`);
+    return found[0];
+  };
+
+  const press = (browser, matcher, why) => {
+    const button = expectButton(browser, matcher, why);
+    assert.ok(!button.disabled, `button must be enabled (${why})`);
+    button.dispatchEvent(new browser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    return button;
+  };
+
+  /** Controlled-element value change, exactly what a user typing does. */
+  const setValue = (browser, el, value) => {
+    const window = browser.window;
+    const proto = el.tagName === 'SELECT'
+      ? window.HTMLSelectElement.prototype
+      : el.tagName === 'TEXTAREA'
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+    el.dispatchEvent(new window.Event('input', { bubbles: true }));
+    el.dispatchEvent(new window.Event('change', { bubbles: true }));
+  };
+
+  const inputByType = (browser, type, n = 0) => {
+    const inputs = [...browser.window.document.querySelectorAll(`input[type="${type}"]`)];
+    assert.ok(inputs.length > n, `input[type=${type}] #${n} not found`);
+    return inputs[n];
+  };
+
+  const healthCheck = async () =>
+    fetch(`${STACK_URL}/auth/v1/health`).then((r) => r.status);
+
+  /**
+   * Rendered appointment actions are row-scoped: locate the roster table row
+   * that contains our uniquely-named fixture patient, then the action button
+   * with the given title inside it — exactly what a human scans for.
+   */
+  const fixtureRowButton = (browser, title, patientName, { required = true } = {}) => {
+    const rows = [...browser.window.document.querySelectorAll('tr')];
+    const row = rows.find((r) => r.textContent.includes(patientName));
+    if (!row) {
+      if (!required) return null;
+      throw new Error(`roster row for ${patientName} not rendered`);
+    }
+    const button = [...row.querySelectorAll('button')].find((b) => b.getAttribute('title') === title);
+    if (!button && required) throw new Error(`"${title}" button not rendered on the fixture row`);
+    return button ?? null;
+  };
+
+  // Each rendered service card contains the service slug, two number
+  // inputs (duration, buffer) and a Save button; located by walking up from
+  // its slug text — mirroring what a user visually scans.
+  const findServiceCard = (browser, slug) => {
+    const spans = [...browser.window.document.querySelectorAll('span')];
+    const slugSpan = spans.find((s) => s.textContent.trim() === slug);
+    if (!slugSpan) return null;
+    let node = slugSpan.parentElement;
+    while (node && node !== browser.window.document.body) {
+      if (
+        node.querySelectorAll
+        && node.querySelectorAll('input[type="number"]').length === 2
+        && [...node.querySelectorAll('button')].some((button) => button.textContent.includes(DOCTOR_NAME))
+      ) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return null;
+  };
+
+  /** The rendered panel tabs the current role actually offers. */
+  const visibleTabs = (browser) =>
+    [...browser.window.document.querySelectorAll('button')]
+      .map((b) => b.textContent.replace(/\s+/g, ' ').trim())
+      .filter((t) =>
+        ['Appointments', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations'].some((label) => t.includes(label)));
+
+  const renderSignedIn = async (browser, email, password, roleTextFragment) => {
+    await browser.render('/src/pages/Staff.tsx');
+    await waitForText(browser, 'Clinic Staff Sign In');
+    setValue(browser, inputByType(browser, 'email'), email);
+    setValue(browser, inputByType(browser, 'password'), password);
+    press(browser, 'Sign In', 'the rendered login submit button');
+    await waitForText(browser, roleTextFragment, { timeout: 20_000 });
+  };
+
+  before(async () => {
+    // Harness-provided VITE variables BEFORE the servers exist; unique empty
+    // envDirs so repository .env files are never read.
+    process.env.VITE_SUPABASE_URL = STACK_URL;
+    process.env.VITE_SUPABASE_ANON_KEY = ANON_KEY;
+    adminEnvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'issue11-admin-env-'));
+    recepEnvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'issue11-recep-env-'));
+    const viteOptions = (envDir) => ({
+      envDir,
+      resolve: {
+        alias: {
+          'react-router-dom': path.join(process.cwd(), 'node_modules/react-router-dom/dist/index.mjs'),
+        },
+      },
+      server: { middlewareMode: true },
+      appType: 'custom',
+      logLevel: 'silent',
+      ssr: { noExternal: ['react-router-dom'] },
+    });
+    adminServer = await createViteServer(viteOptions(adminEnvDir));
+    recepServer = await createViteServer(viteOptions(recepEnvDir));
+
+    adminBrowser = makeBrowser(adminServer, 'http://localhost:3000/staff-admin');
+    recepBrowser = makeBrowser(recepServer, 'http://localhost:3000/staff-reception');
+
+    service = createClient(STACK_URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+
+    // Sweep only auth users previously created by THIS suite (its namespace).
+    const users = await service.auth.admin.listUsers();
+    for (const u of users.data?.users ?? []) {
+      if (/^issue11-(reception|admin|signup)-[a-f0-9]+@clinic-test\.local$/.test(u.email ?? '')) {
+        await service.auth.admin.deleteUser(u.id);
+      }
+    }
+
+    // --- Operator provisioning (the documented showcase setup step) ------
+    // Two showcase accounts, one per role. Roster insertions carry the role
+    // explicitly; nothing is defaulted.
+    const recep = await service.auth.admin.createUser({
+      email: RECEPTION_EMAIL, password: STAFF_PASSWORD, email_confirm: true,
+    });
+    assert.ifError(recep.error);
+    createdUserIds.push(recep.data.user.id);
+    const recepRow = await service.from('staff_members').insert({
+      user_id: recep.data.user.id, display_name: 'Demo Receptionist (test)', role: 'receptionist',
+    });
+    assert.ifError(recepRow.error);
+
+    const admin = await service.auth.admin.createUser({
+      email: ADMIN_EMAIL, password: STAFF_PASSWORD, email_confirm: true,
+    });
+    assert.ifError(admin.error);
+    createdUserIds.push(admin.data.user.id);
+    const adminRow = await service.from('staff_members').insert({
+      user_id: admin.data.user.id, display_name: 'Demo Clinic Administrator (test)', role: 'administrator',
+    });
+    assert.ifError(adminRow.error);
+
+    // The synthetic doctor/service — brand new (run tag in every slug), so
+    // nothing pre-existing is ever touched.
+    const doc = await service.from('doctors').insert({
+      slug: DOCTOR,
+      name_ar: 'د. اختبار الأدوار',
+      name_en: DOCTOR_NAME,
+      specialty_ar: 'اختبار',
+      specialty_en: 'Testing',
+      bio_en: `Synthetic doctor for the issue #11 run ${RUN_TAG}`,
+    });
+    assert.ifError(doc.error);
+
+    // Created WITHOUT duration/buffer: not bookable until the ADMINISTRATOR
+    // (role workflow) configures both.
+    const svc = await service.from('services').insert({
+      slug: SERVICE,
+      name_ar: 'خدمة اختبار الأدوار',
+      name_en: SERVICE_NAME,
+      description_en: `Synthetic service for the issue #11 run ${RUN_TAG}`,
+    });
+    assert.ifError(svc.error);
+
+    // Dynamic, Cairo-local, lead/horizon-safe target day.
+    targetDay = addDays(cairoToday(), 3);
+    targetWeekday = new Date(`${targetDay}T12:00:00Z`).getUTCDay();
+
+    // Sanity: the harness itself is alive end-to-end before rendering pages.
+    assert.equal(await healthCheck(), 200, 'isolated stack auth health');
+  });
+
+  after(async () => {
+    const track = async (name, fn) => {
+      try { await fn(); } catch (e) { suiteErrors.push(`${name}: ${e?.message ?? e}`); }
+    };
+    if (service) {
+      await track('appointments', async () => {
+        // Self-service tokens cascade with the appointments (FK on delete).
+        const appt = await service.from('appointments').delete().like('phone', `${PHONE_PREFIX}%`);
+        assert.ifError(appt.error);
+      });
+      await track('weekly hours', async () => {
+        const del = await service.from('doctor_weekly_hours').delete().eq('doctor_slug', DOCTOR);
+        assert.ifError(del.error);
+      });
+      await track('schedule exceptions', async () => {
+        const del = await service.from('schedule_exceptions').delete().eq('doctor_slug', DOCTOR);
+        assert.ifError(del.error);
+      });
+      await track('doctor eligibility', async () => {
+        const del = await service.from('doctor_services').delete().eq('doctor_slug', DOCTOR);
+        assert.ifError(del.error);
+      });
+      await track('service row', async () => {
+        const del = await service.from('services').delete().eq('slug', SERVICE);
+        assert.ifError(del.error);
+      });
+      await track('doctor row', async () => {
+        const del = await service.from('doctors').delete().eq('slug', DOCTOR);
+        assert.ifError(del.error);
+      });
+      await track('administrator-created doctor row', async () => {
+        const del = await service.from('doctors').delete().eq('slug', ADMIN_CREATED_DOCTOR);
+        assert.ifError(del.error);
+      });
+      for (const id of createdUserIds) {
+        // Cascades the roster row (FK on auth.users).
+        await track(`auth user ${id}`, () => service.auth.admin.deleteUser(id));
+      }
+      // Fixture-cleanup verification: NOTHING the suite created may remain.
+      await track('zero leftovers', async () => {
+        const checks = await Promise.all([
+          service.from('appointments').select('id').like('phone', `${PHONE_PREFIX}%`),
+          service.from('doctors').select('slug').eq('slug', DOCTOR),
+          service.from('doctors').select('slug').eq('slug', ADMIN_CREATED_DOCTOR),
+          service.from('services').select('slug').eq('slug', SERVICE),
+          service.from('doctor_weekly_hours').select('id').eq('doctor_slug', DOCTOR),
+          service.from('schedule_exceptions').select('id').eq('doctor_slug', DOCTOR),
+          service.from('doctor_services').select('doctor_slug').eq('doctor_slug', DOCTOR),
+          service.from('staff_members').select('user_id').in('user_id', createdUserIds),
+        ]);
+        for (const c of checks) assert.ifError(c.error);
+        const leftovers = checks.reduce((n, c) => n + (c.data?.length ?? 0), 0);
+        assert.equal(leftovers, 0, 'every isolation-contract row was removed from the stack');
+        const users = await service.auth.admin.listUsers();
+        const stragglers = (users.data?.users ?? []).filter(
+          (u) => [RECEPTION_EMAIL, ADMIN_EMAIL, SIGNUP_EMAIL].includes(u.email ?? ''),
+        );
+        assert.equal(stragglers.length, 0, 'no synthetic auth accounts are left on the stack');
+      });
+    }
+    if (recepBrowser) await track('close reception browser', () => recepBrowser.close());
+    if (adminBrowser) await track('close admin browser', () => adminBrowser.close());
+    // The pages' in-page Supabase singletons were loaded via Vite SSR inside
+    // this node process; a signed-in session schedules auth auto-refresh
+    // timers that would keep the test process alive after the suite ends.
+    for (const [name, srv] of [['receptionist', recepServer], ['administrator', adminServer]]) {
+      if (!srv) continue;
+      await track(`stop ${name} page supabase timers`, async () => {
+        const mod = await srv.ssrLoadModule('/src/lib/supabase.ts');
+        if (mod.supabase) {
+          await mod.supabase.auth.signOut().catch(() => { /* no session to clear */ });
+          mod.supabase.auth.stopAutoRefresh();
+        }
+      });
+    }
+    if (recepServer) await track('close reception Vite server', () => recepServer.close());
+    if (adminServer) await track('close admin Vite server', () => adminServer.close());
+    if (recepEnvDir) await track('reception envDir cleanup', () => { fs.rmSync(recepEnvDir, { recursive: true, force: true }); });
+    if (adminEnvDir) await track('admin envDir cleanup', () => { fs.rmSync(adminEnvDir, { recursive: true, force: true }); });
+    if (originalViteSupabaseEnv.url === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = originalViteSupabaseEnv.url;
+    if (originalViteSupabaseEnv.anonKey === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = originalViteSupabaseEnv.anonKey;
+    // Restore the jsdom-managed globals to their originals.
+    for (const [key, descriptor] of savedGlobals.entries()) {
+      if (descriptor === undefined) delete globalThis[key];
+      else Object.defineProperty(globalThis, key, descriptor);
+    }
+    assert.deepEqual(suiteErrors, [], 'all issue-11 fixture rows, auth users, temporary env dirs, browsers, and servers are cleaned up');
+  });
+
+  test('operator provisions exactly one receptionist and one administrator showcase account', async () => {
+    const { data, error } = await service
+      .from('staff_members')
+      .select('user_id, display_name, is_active, role')
+      .in('user_id', createdUserIds);
+    assert.ifError(error);
+    const roles = data.map((r) => r.role).sort();
+    assert.deepEqual(roles, ['administrator', 'receptionist'], 'one showcase account per role');
+    assert.ok(data.every((r) => r.is_active), 'both showcase accounts are active');
+    assert.ok(
+      data.every((r) => r.display_name.includes('showcase') || r.display_name.includes('test')),
+      'synthetic roster rows carry the showcase marker',
+    );
+  });
+
+  test('rendered administrator lands on every administration tab', async () => {
+    await renderSignedIn(adminBrowser, ADMIN_EMAIL, STAFF_PASSWORD, 'Authorized Staff Member · Clinic Administrator');
+
+    const tabs = visibleTabs(adminBrowser);
+    for (const expected of ['Appointments', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations']) {
+      assert.ok(tabs.some((t) => t.includes(expected)), `the administrator renders the ${expected} tab`);
+    }
+  });
+
+  test('rendered administrator configures durations, buffers and eligibility (role workflow)', async () => {
+    press(adminBrowser, 'Services & Durations', 'open the services tab');
+    await waitForText(adminBrowser, 'Service Durations & Doctor Eligibility');
+    await waitForText(adminBrowser, SERVICE_NAME);
+    const card = findServiceCard(adminBrowser, SERVICE);
+    assert.ok(card, 'the synthetic service card is rendered for the administrator');
+    assert.ok(
+      card.textContent.includes('Not Bookable (Duration or Buffer Unset)'),
+      'the card honestly reports the unset duration/buffer before the save',
+    );
+
+    const numberInputs = [...card.querySelectorAll('input[type="number"]')];
+    setValue(adminBrowser, numberInputs[0], String(DURATION_MINUTES));
+    setValue(adminBrowser, numberInputs[1], String(BUFFER_MINUTES));
+    const saveService = [...card.querySelectorAll('button')]
+      .find((button) => button.textContent.trim() === 'Save');
+    assert.ok(saveService, 'the service card has its own Save button');
+    saveService.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(adminBrowser, `Bookable (${BUFFER_MINUTES}m buffer)`);
+    await waitForText(adminBrowser, `Saved settings for: ${SERVICE_NAME}`);
+
+    // Eligibility pill for the synthetic doctor.
+    const updatedCard = findServiceCard(adminBrowser, SERVICE);
+    assert.ok(updatedCard, 'the service card remains visible after saving');
+    const doctorPill = [...updatedCard.querySelectorAll('button')]
+      .find((button) => button.textContent.includes(DOCTOR_NAME));
+    assert.ok(doctorPill, 'the service card has the doctor eligibility pill');
+    doctorPill.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const eligibilityDeadline = Date.now() + 5_000;
+    while (!doctorPill.className.includes('bg-primary-50') && Date.now() < eligibilityDeadline) await tick(20);
+    assert.ok(doctorPill.className.includes('bg-primary-50'), 'the panel shows the saved eligibility');
+  });
+
+  test('rendered administrator publishes the weekly Cairo window', async () => {
+    press(adminBrowser, 'Weekly Hours', 'open the weekly hours tab');
+    await waitForText(adminBrowser, 'Add Recurring Weekly Working Window');
+
+    const selects = [...adminBrowser.window.document.querySelectorAll('select')];
+    assert.ok(selects.length >= 2, 'doctor and weekday pickers are rendered');
+    const waitForSelectOption = async (select, value) => {
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        if ([...select.options].some((o) => o.value === value)) return;
+        if (Date.now() > deadline) throw new Error(`select option "${value}" never rendered`);
+        await tick(30);
+      }
+    };
+    await waitForSelectOption(selects[0], DOCTOR);
+    setValue(adminBrowser, selects[0], DOCTOR);
+    await waitForSelectOption(selects[1], String(targetWeekday));
+    setValue(adminBrowser, selects[1], String(targetWeekday));
+    await tick(120);
+    assert.equal(selects[0].value, DOCTOR, 'chosen doctor is held by the rendered picker');
+    assert.equal(selects[1].value, String(targetWeekday), 'chosen weekday is held by the rendered picker');
+    const timeInputs = [...adminBrowser.window.document.querySelectorAll('input[type="time"]')];
+    assert.ok(timeInputs.length >= 2, 'window start/end time inputs are rendered');
+    setValue(adminBrowser, timeInputs[0], WINDOW_START);
+    setValue(adminBrowser, timeInputs[1], WINDOW_END);
+    await tick(60);
+    press(adminBrowser, 'Add Window', 'publish the weekly window');
+
+    await waitForText(adminBrowser, 'Weekly hours added successfully.');
+    await waitForText(adminBrowser, WINDOW_START, { timeout: 10_000 });
+    await waitForText(adminBrowser, WINDOW_END, { timeout: 10_000 });
+  });
+
+  test('the published schedule is publicly bookable (shared public RPC, unchanged)', async () => {
+    const anon = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { data: listing, error } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: targetDay,
+    });
+    assert.ifError(error);
+    assert.equal(listing.ok, true, 'the admin-published schedule offers public slots');
+    assert.ok(listing.slots.length > 0);
+
+    const slot = listing.slots[0];
+    bookedStart = slot.start;
+    const booked = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: slot.start,
+      p_full_name: PATIENT_NAME, p_phone: FIXTURE_PHONE(1), p_email: null, p_notes: null,
+    });
+    assert.ifError(booked.error);
+    assert.equal(booked.data.ok, true);
+    bookedAppointmentId = booked.data.id;
+  });
+
+  test('rendered receptionist sees ONLY the shared appointment workflow', async () => {
+    await renderSignedIn(recepBrowser, RECEPTION_EMAIL, STAFF_PASSWORD, 'Authorized Staff Member · Receptionist');
+
+    const tabs = visibleTabs(recepBrowser);
+    assert.equal(tabs.length, 1, 'the receptionist renders exactly one tab');
+    assert.ok(tabs[0].includes('Appointments'), 'the receptionist tab is the appointment workflow');
+    for (const forbidden of ['Weekly Hours', 'Schedule Exceptions', 'Services & Durations']) {
+      assert.ok(!tabs.some((t) => t.includes(forbidden)), `${forbidden} does not render for the receptionist`);
+    }
+    // The patient search (receptionist workflow) is rendered.
+    await waitForText(recepBrowser, 'Patient Search');
+  });
+
+  test('rendered receptionist searches the patient roster', async () => {
+    // The appointment book through the public RPC is on the roster.
+    await waitForText(recepBrowser, PATIENT_NAME);
+
+    // Search by the full unique name: the fixture row stays visible.
+    setValue(recepBrowser, inputByType(recepBrowser, 'search'), PATIENT_NAME);
+    await waitForText(recepBrowser, `${PATIENT_NAME.replace(/\s+/g, ' ').split(' ').at(-1)}`, { timeout: 5_000 });
+    await waitForText(recepBrowser, 'matching appointment(s)');
+
+    // A nonsense query matches nothing: the roster honestly reports it.
+    setValue(recepBrowser, inputByType(recepBrowser, 'search'), `nobody-at-all-${RUN_TAG}`);
+    await waitForText(recepBrowser, 'No matching patients.');
+
+    // Clearing the query restores the roster.
+    setValue(recepBrowser, inputByType(recepBrowser, 'search'), '');
+    await waitForText(recepBrowser, PATIENT_NAME);
+  });
+
+  test('rendered receptionist completes an appointment (shared staff workflow)', async () => {
+    const completedButton = fixtureRowButton(recepBrowser, 'Mark Completed', PATIENT_NAME);
+    assert.ok(completedButton, 'the fixture row offers the Mark Completed action');
+    assert.ok(completedButton.getAttribute('title') !== 'Call Patient');
+    completedButton.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(recepBrowser, 'Appointment updated to completed.');
+
+    const after = await service.from('appointments').select('status').eq('id', bookedAppointmentId).single();
+    assert.ifError(after.error);
+    assert.equal(after.data.status, 'completed', 'the receptionist status change is a real server effect');
+  });
+
+  test('signed-in receptionist via raw API cannot administer services, eligibility, or schedules', async () => {
+    const reception = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { error: signInErr } = await reception.auth.signInWithPassword({ email: RECEPTION_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(signInErr);
+
+    // The server-side role check agrees with the UI: not an administrator.
+    const role = await reception.rpc('is_clinic_administrator');
+    assert.ifError(role.error);
+    assert.equal(role.data, false, 'is_clinic_administrator() is server-authoritative for this session');
+
+    const doctorBefore = await service.from('doctors').select('bio_en').eq('slug', DOCTOR).single();
+    assert.ifError(doctorBefore.error);
+    const doctorInsert = await reception.from('doctors').insert({
+      slug: `dr-reception-denied-${RUN_TAG}`,
+      name_ar: 'مرفوض', name_en: 'Denied Doctor', specialty_ar: 'اختبار', specialty_en: 'Testing',
+    });
+    assert.ok(doctorInsert.error, 'a receptionist cannot create doctor profiles');
+    assert.equal(doctorInsert.error.code, '42501');
+    const doctorUpdate = await reception
+      .from('doctors')
+      .update({ bio_en: 'unauthorized receptionist edit' })
+      .eq('slug', DOCTOR)
+      .select('slug');
+    assert.ifError(doctorUpdate.error);
+    assert.equal((doctorUpdate.data ?? []).length, 0, 'a receptionist updates zero doctor profiles');
+    const doctorAfter = await service.from('doctors').select('bio_en').eq('slug', DOCTOR).single();
+    assert.ifError(doctorAfter.error);
+    assert.deepEqual(doctorAfter.data, doctorBefore.data, 'the doctor profile was not changed');
+
+    // INSERT attempts (WITH CHECK fails -> PostgREST error, code 42501):
+    const hoursInsert = await reception.from('doctor_weekly_hours').insert({
+      doctor_slug: DOCTOR, weekday: targetWeekday, starts_at_local: '20:00:00', ends_at_local: '21:00:00',
+    });
+    assert.ok(hoursInsert.error, 'schedule edit insert is refused');
+    assert.equal(hoursInsert.error.code, '42501');
+
+    const exceptionInsert = await reception.from('schedule_exceptions').insert({
+      doctor_slug: DOCTOR, exception_date: addDays(cairoToday(), 8), kind: 'closed',
+    });
+    assert.ok(exceptionInsert.error, 'closure insert is refused');
+    assert.equal(exceptionInsert.error.code, '42501');
+
+    const eligibilityInsert = await reception.from('doctor_services').insert({
+      doctor_slug: DOCTOR, service_slug: 'teeth-cleaning',
+    });
+    assert.ok(eligibilityInsert.error, 'eligibility insert is refused');
+    assert.equal(eligibilityInsert.error.code, '42501');
+
+    // UPDATE/DELETE attempts are RLS-silenced to ZERO rows, so each is
+    // verified against actual server state, not just the empty response.
+    const serviceValue = await service
+      .from('services').select('duration_minutes, buffer_minutes').eq('slug', SERVICE).single();
+    assert.ifError(serviceValue.error);
+
+    const serviceUpdate = await reception
+      .from('services')
+      .update({ buffer_minutes: 99 })
+      .eq('slug', SERVICE)
+      .select('slug');
+    assert.ifError(serviceUpdate.error);
+    assert.equal((serviceUpdate.data ?? []).length, 0, 'receptionist updates zero service rows');
+
+    const serviceAfter = await service
+      .from('services').select('duration_minutes, buffer_minutes').eq('slug', SERVICE).single();
+    assert.ifError(serviceAfter.error);
+    assert.deepEqual(serviceAfter.data, serviceValue.data, 'the service configuration was not changed');
+
+    const eligibilityDelete = await reception
+      .from('doctor_services')
+      .delete()
+      .match({ doctor_slug: DOCTOR, service_slug: SERVICE })
+      .select('doctor_slug');
+    assert.ifError(eligibilityDelete.error);
+    assert.equal((eligibilityDelete.data ?? []).length, 0, 'receptionist deletes zero eligibility rows');
+    const eligibilityAfter = await service
+      .from('doctor_services').select('service_slug').eq('doctor_slug', DOCTOR);
+    assert.ok((eligibilityAfter.data ?? []).some((r) => r.service_slug === SERVICE), 'eligibility survives');
+
+    // Administration tables are not even readable for this role.
+    const scheduleReads = await Promise.all([
+      reception.from('doctor_weekly_hours').select('*').eq('doctor_slug', DOCTOR),
+      reception.from('schedule_exceptions').select('*').eq('doctor_slug', DOCTOR),
+    ]);
+    for (const r of scheduleReads) {
+      assert.ok(r.error || r.data.length === 0, 'receptionist cannot read schedule administration tables');
+    }
+
+    // Role self-assignment also fails through the API: the roster grants no
+    // write privilege to authenticated users.
+    const selfRow = await service
+      .from('staff_members').select('user_id').eq('display_name', 'Demo Receptionist (test)').single();
+    assert.ifError(selfRow.error);
+    const roleUpdate = await reception
+      .from('staff_members')
+      .update({ role: 'administrator' })
+      .eq('user_id', selfRow.data.user_id);
+    assert.ok(roleUpdate.error, 'self-assigning the administrator role is refused');
+    // No UPDATE grant and no policy covers this table: PostgREST answers with
+    // a permission/RLS denial rather than silently zero rows here.
+    assert.ok(
+      ['42501', 'PGRST301'].includes(roleUpdate.error.code ?? ''),
+      `unexpected refusal code: ${roleUpdate.error.code}`,
+    );
+
+    // The shared appointment workflow still works over the raw API.
+    const apptUpdate = await reception
+      .from('appointments')
+      .update({ status: 'cancelled' })
+      .eq('id', bookedAppointmentId)
+      .select('status');
+    assert.ifError(apptUpdate.error);
+    assert.equal((apptUpdate.data ?? []).length, 1, 'receptionist still manages appointments');
+  });
+
+  test('signed-in administrator via raw API administers clinic data, including doctor profiles', async () => {
+    const admin = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { error: signInErr } = await admin.auth.signInWithPassword({ email: ADMIN_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(signInErr);
+
+    const role = await admin.rpc('is_clinic_administrator');
+    assert.ifError(role.error);
+    assert.equal(role.data, true, 'the administrator session passes the server-side role check');
+
+    const doctorInsert = await admin.from('doctors').insert({
+      slug: ADMIN_CREATED_DOCTOR,
+      name_ar: 'د. مسؤول الاختبار',
+      name_en: 'Admin Test Doctor',
+      specialty_ar: 'اختبار',
+      specialty_en: 'Testing',
+    }).select('slug');
+    assert.ifError(doctorInsert.error);
+    assert.equal(doctorInsert.data.length, 1, 'the administrator can create doctor profiles');
+
+    const doctorUpdate = await admin
+      .from('doctors')
+      .update({ bio_en: `Administrator profile edit ${RUN_TAG}` })
+      .eq('slug', ADMIN_CREATED_DOCTOR)
+      .select('slug');
+    assert.ifError(doctorUpdate.error);
+    assert.equal(doctorUpdate.data.length, 1, 'the administrator can edit doctor profiles');
+
+    const existingDoctorUpdate = await admin
+      .from('doctors')
+      .update({ bio_en: `Administrator profile edit ${RUN_TAG}` })
+      .eq('slug', DOCTOR)
+      .select('slug');
+    assert.ifError(existingDoctorUpdate.error);
+    assert.equal(existingDoctorUpdate.data.length, 1, 'the administrator can edit existing doctor profiles');
+
+    const hoursInsert = await admin.from('doctor_weekly_hours').insert({
+      doctor_slug: DOCTOR, weekday: (targetWeekday + 1) % 7, starts_at_local: '08:00:00', ends_at_local: '09:00:00',
+    }).select('id');
+    assert.ifError(hoursInsert.error);
+    assert.ok(hoursInsert.data.length === 1);
+
+    const exceptionInsert = await admin.from('schedule_exceptions').insert({
+      doctor_slug: DOCTOR, exception_date: addDays(cairoToday(), 9), kind: 'hours',
+      starts_at_local: '10:00:00', ends_at_local: '12:00:00',
+      reason_ar: '', reason_en: `issue 11 admin exception ${RUN_TAG}`,
+    });
+    assert.ifError(exceptionInsert.error);
+
+    const eligibilityInsert = await admin.from('doctor_services').insert({
+      doctor_slug: DOCTOR, service_slug: 'teeth-whitening',
+    });
+    assert.ifError(eligibilityInsert.error);
+
+    // Eligibility cleanup for this extra pair only (the doctor cascade
+    // covers the rest in `after`).
+    const del = await admin
+      .from('doctor_services')
+      .delete()
+      .match({ doctor_slug: DOCTOR, service_slug: 'teeth-whitening' });
+    assert.ifError(del.error);
+
+    const doctorDeactivate = await admin
+      .from('doctors')
+      .update({ is_active: false })
+      .eq('slug', ADMIN_CREATED_DOCTOR)
+      .select('slug');
+    assert.ifError(doctorDeactivate.error);
+    assert.equal(doctorDeactivate.data.length, 1, 'the administrator can deactivate a doctor profile');
+
+    // Reading administration tables works for this role.
+    const { data: hours } = await admin
+      .from('doctor_weekly_hours').select('*').eq('doctor_slug', DOCTOR);
+    assert.ok(hours.length >= 2, 'the administrator reads the schedule');
+  });
+
+  test('anonymous visitors cannot read patient, staff, or schedule data and cannot self-provision', async () => {
+    const anon = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+
+    const reads = await Promise.all([
+      anon.from('appointments').select('id').like('phone', `${PHONE_PREFIX}%`),
+      anon.from('staff_members').select('user_id'),
+      anon.from('doctor_weekly_hours').select('id').eq('doctor_slug', DOCTOR),
+      anon.from('schedule_exceptions').select('id').eq('doctor_slug', DOCTOR),
+    ]);
+    for (const r of reads) {
+      assert.ok(r.error || r.data.length === 0, 'anonymous read is denied or empty');
+    }
+
+    // A raw signup (as an API caller could do) must gain NOTHING: no roster
+    // insert, no role self-assignment, no patient/appointment data.
+    const signup = await anon.auth.signUp({ email: SIGNUP_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(signup.error);
+    assert.ok(signup.data.user);
+    createdUserIds.push(signup.data.user.id);
+
+    const missingRole = await service.from('staff_members').insert({
+      user_id: signup.data.user.id,
+      display_name: 'Missing Role',
+    });
+    assert.ok(missingRole.error, 'operator provisioning must supply a role explicitly');
+    assert.equal(missingRole.error.code, '23502', 'staff rows have no implicit role default');
+
+    const rosterInsert = await anon.from('staff_members').insert({
+      user_id: signup.data.user.id, display_name: 'Self Provisioned', role: 'administrator',
+    });
+    assert.ok(rosterInsert.error, 'self-registering on the staff roster is refused');
+    assert.equal(rosterInsert.error.code, '42501');
+
+    const roleUpdate = await anon
+      .from('staff_members')
+      .update({ role: 'administrator' })
+      .eq('user_id', signup.data.user.id);
+    assert.ok(roleUpdate.error, 'self-assigning a role is refused');
+
+    const patientRead = await anon.from('appointments').select('*').like('phone', `${PHONE_PREFIX}%`);
+    assert.ok(patientRead.error || patientRead.data.length === 0, 'a signed-up visitor cannot read patient data');
+
+    const notStaff = await anon.rpc('is_clinic_administrator');
+    assert.equal(notStaff.data, false, 'a visitor is not an administrator');
+
+    // Sign out so the leftover session never lingers.
+    await anon.auth.signOut();
+  });
+});

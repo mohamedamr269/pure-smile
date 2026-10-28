@@ -128,6 +128,7 @@ describeHelper('legacy appointment migration (issue #2) against isolated Supabas
     createdUserIds.push(created.data.user.id);
     const roster = await service.from('staff_members').upsert({
       user_id: created.data.user.id, display_name: 'Legacy Test Employee', is_active: true,
+      role: 'administrator',
     });
     assert.ifError(roster.error);
     const { error: signInErr } = await staff.auth
@@ -642,6 +643,7 @@ describeHelper('legacy appointment migration (issue #2) against isolated Supabas
     assert.ok(plainUser?.user?.id);
     const deact = await service.from('staff_members').insert({
       user_id: plainUser.user.id, display_name: 'Deactivated Employee', is_active: false,
+      role: 'receptionist',
     });
     assert.ifError(deact.error);
     try {

@@ -409,6 +409,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     createdUserIds.push(createdStaff.data.user.id);
     const roster = await service.from('staff_members').insert({
       user_id: createdStaff.data.user.id, display_name: 'Issue 5 Test Employee', is_active: true,
+      role: 'administrator',
     });
     assert.ifError(roster.error);
 
