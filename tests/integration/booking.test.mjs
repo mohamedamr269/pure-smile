@@ -140,8 +140,6 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
   // Per-run bookkeeping.
   const createdUserIds = [];
   let suiteErrors = [];
-  /** Whether the clean 06:00-23:59 fixture windows installed; loose/false otherwise. */
-  let fixtureHoursInstalled = true;
   // Cairo dates the suite inserts schedule exceptions on (cleanup targets).
   const suiteExceptionDates = new Set();
 
@@ -297,11 +295,8 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     }
 
     // Temporary fixture values (explicitly configured duration AND buffer).
-    // If a pre-existing window with identical values exists for a fixture
-    // weekday, the plain insert would conflict (unique constraint); in that
-    // case the pre-existing windows keep the schedule published, snapshot
-    // restoration still runs in `after()`, and fixture-start assertions are
-    // relaxed via `fixtureHoursInstalled`.
+    // Install each weekday independently. A single duplicate in a bulk insert
+    // would roll back fixture hours for every other weekday.
     const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10 }).eq('slug', SERVICE);
     assert.ifError(upd.error);
     const elig = await service.from('doctor_services').upsert(
@@ -322,13 +317,17 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     const rows = [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
       doctor_slug: DOCTOR, weekday, starts_at_local: '06:00:00', ends_at_local: '23:59:00',
     }));
-    const ins = await service.from('doctor_weekly_hours').insert(rows);
-    if (ins.error) {
-      console.warn(
-        `[booking tests] fixture weekly-hours insert skipped (${ins.error.message}); ` +
-        'pre-existing windows stay in charge and fixture-start assertions are relaxed.',
+    for (const row of rows) {
+      const alreadyInstalled = (snapshot?.weeklyHours ?? []).some(
+        (w) => w.doctor_slug === row.doctor_slug &&
+               w.weekday === row.weekday &&
+               w.starts_at_local === row.starts_at_local &&
+               w.ends_at_local === row.ends_at_local,
       );
-      fixtureHoursInstalled = false;
+      if (!alreadyInstalled) {
+        const ins = await service.from('doctor_weekly_hours').insert(row);
+        assert.ifError(ins.error);
+      }
     }
   });
 
@@ -410,23 +409,15 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
       assert.equal(cairoTime(slot.start), slot.label, 'Cairo wall clock matches the advertised label');
     }
 
-    // The fixture window opens at 06:00; tomorrow must first offer the exact
-    // window start (fixture hours installed cleanly). When pre-existing
-    // windows are in charge, only the presence of on-grid slots is asserted.
+    // The fixture window opens at 06:00; tomorrow must first offer its exact
+    // window start.
     const { data: tomorrow } = await anon.rpc('available_slots', {
       p_doctor: DOCTOR, p_service: SERVICE, p_day: addDays(day0, 1),
     });
     assert.equal(tomorrow.ok, true);
     assert.ok(tomorrow.slots.length > 0);
-    if (fixtureHoursInstalled) {
-      assert.equal(tomorrow.slots[0].label, '06:00');
-      assert.equal(cairoTime(tomorrow.slots[0].start), '06:00');
-    } else {
-      assert.ok(
-        tomorrow.slots.every((s) => /^(0[0-9]|1[0-9]|2[0-3]):(00|15|30|45)$/.test(s.label)),
-        'pre-existing windows still publish only 15-minute-grid starts',
-      );
-    }
+    assert.equal(tomorrow.slots[0].label, '06:00');
+    assert.equal(cairoTime(tomorrow.slots[0].start), '06:00');
   });
 
   test('date-specific exceptions: full-day closure and partial hours', async () => {
@@ -666,6 +657,37 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     assert.equal(selfService.appointment.status, 'confirmed');
     assert.equal(selfService.appointment.id, booked.id);
     assert.ok(!('phone' in selfService.appointment) && !('notes' in selfService.appointment));
+
+    const distinctSlot = listing.slots.find((cand) => timeOf(cand.label) >= timeOf(slot.label) + SPAN) ??
+      listing.slots.find((cand) => cand.start !== slot.start);
+    assert.ok(distinctSlot, 'a distinct open slot is available to reschedule into');
+    const rescheduled = await appBooking.selfServiceReschedule(booked.id, distinctSlot.start);
+    assert.deepEqual(rescheduled, { ok: true, code: null });
+
+    const afterReschedule = await appBooking.selfServiceGet(booked.id);
+    assert.equal(afterReschedule.ok, true, 'the booking UUID still reads the appointment after reschedule');
+    assert.equal(afterReschedule.appointment.id, booked.id);
+    assert.equal(afterReschedule.appointment.status, 'confirmed');
+    assert.equal(
+      new Date(afterReschedule.appointment.starts_at).toISOString(),
+      new Date(distinctSlot.start).toISOString(),
+      'appointment time was updated to the new slot',
+    );
+    assert.notEqual(
+      new Date(afterReschedule.appointment.starts_at).toISOString(),
+      new Date(slot.start).toISOString(),
+    );
+
+    const persistedAfterReschedule = await service
+      .from('appointments')
+      .select('status, starts_at')
+      .eq('id', booked.id)
+      .single();
+    assert.ifError(persistedAfterReschedule.error);
+    assert.equal(
+      new Date(persistedAfterReschedule.data.starts_at).toISOString(),
+      new Date(distinctSlot.start).toISOString(),
+    );
 
     const cancelled = await appBooking.selfServiceCancel(booked.id);
     assert.deepEqual(cancelled, { ok: true, code: null });
