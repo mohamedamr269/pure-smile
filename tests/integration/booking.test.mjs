@@ -75,6 +75,31 @@ const timeOf = (label) => {
   return h * 60 + m;
 };
 
+/**
+ * Absolute instant whose Africa/Cairo wall clock reads exactly
+ * dateStr@hh:mm. Cairo is UTC+2 with UTC+3 DST windows, so both offsets are
+ * tried and format-verified against the wall clock (same helper the
+ * schedule-to-booking suite uses).
+ */
+const instantForCairoWall = (dateStr, hh, mm) => {
+  const padded = (n) => String(n).padStart(2, '0');
+  const matchesCairoWall = (ms) => {
+    const parts = Object.fromEntries(
+      new Intl.DateTimeFormat('en-US', {
+        timeZone: CAIRO_TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+        year: 'numeric', month: '2-digit', day: '2-digit',
+      }).formatToParts(new Date(ms)).map((p) => [p.type, p.value]),
+    );
+    return `${parts.year}-${parts.month}-${parts.day}` === dateStr
+      && Number(parts.hour) === hh && Number(parts.minute) === mm;
+  };
+  for (const offsetMinutes of [120, 180]) {
+    const ms = Date.parse(`${dateStr}T${padded(hh)}:${padded(mm)}:00Z`) - offsetMinutes * 60_000;
+    if (matchesCairoWall(ms)) return new Date(ms).toISOString();
+  }
+  throw new Error(`cannot resolve Cairo wall time ${dateStr} ${padded(hh)}:${padded(mm)}`);
+};
+
 const describeHelper = tested ? describe : describe.skip;
 
 describeHelper('online booking (issue #1) against isolated Supabase', () => {
@@ -1083,6 +1108,146 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     // One-minute-out grid attempt (the instant is valid otherwise).
     const misaligned = await anon.rpc('book_appointment', base({ p_start: `${day}T12:07:00Z` }));
     assert.match(misaligned.data.code, /misaligned|too_soon|out_of_range/);
+  });
+
+  test('overlapping weekly windows are unioned: every valid start appears exactly once (issue #6)', async () => {
+    assert.equal(SPAN, 40, 'the overlap math below assumes fixture duration 30 + buffer 10');
+
+    // Pick a future date WITHOUT a schedule exception (3..9 days ahead) so
+    // the union math below is exact; assert one such day exists.
+    const exceptions = await service
+      .from('schedule_exceptions')
+      .select('exception_date')
+      .eq('doctor_slug', DOCTOR);
+    assert.ifError(exceptions.error);
+    const exceptionDates = new Set((exceptions.data ?? []).map((r) => String(r.exception_date)));
+    const day = [3, 4, 5, 6, 7, 8, 9]
+      .map((n) => addDays(cairoToday(), n))
+      .find((candidate) => !exceptionDates.has(candidate));
+    assert.ok(day, 'a schedule-exception-free future day exists within the horizon');
+    const weekday = new Date(`${day}T12:00:00Z`).getUTCDay();
+
+    // Issue #6 reproduction schedule: two FULLY overlapping windows for the
+    // same weekday (09:00-17:00 + 10:00-22:00, mirroring the live duplicated
+    // Sunday rows). The old per-window loop emitted every candidate inside
+    // the overlap twice. First remove ONLY this fixture doctor's existing
+    // weekly-hours rows for the chosen weekday so the tested schedule is
+    // exactly the two windows below (the suite's pre-test snapshot and
+    // restoreWeeklyHours() after-hook restore any original rows by ID).
+    const existing = await service
+      .from('doctor_weekly_hours')
+      .select('id')
+      .eq('doctor_slug', DOCTOR)
+      .eq('weekday', weekday);
+    assert.ifError(existing.error);
+    if ((existing.data ?? []).length > 0) {
+      const del = await service.from('doctor_weekly_hours').delete().in('id', existing.data.map((r) => r.id));
+      assert.ifError(del.error);
+    }
+    const overlapping = await service.from('doctor_weekly_hours').insert([
+      { doctor_slug: DOCTOR, weekday, starts_at_local: '09:00:00', ends_at_local: '17:00:00' },
+      { doctor_slug: DOCTOR, weekday, starts_at_local: '10:00:00', ends_at_local: '22:00:00' },
+    ]);
+    assert.ifError(overlapping.error);
+
+    const { data, error } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: day,
+    });
+    assert.ifError(error);
+    assert.equal(data.ok, true);
+    assert.equal(data.code, null);
+    assert.ok(Array.isArray(data.slots));
+    assert.ok(data.slots.length > 0);
+
+    // UNION OF AVAILABILITY (duration 30 + buffer 10 = 40-minute span):
+    //   window 09:00-17:00 admits starts 09:00..16:15 (start + 40 <= 17:00)
+    //   window 10:00-22:00 admits starts 10:00..21:15 (start + 40 <= 22:00)
+    //   union admits starts 09:00..21:15 -> 50 distinct labels, contiguous
+    //   on the grid; the old double-loop returned 76 rows for those 50
+    //   (26 duplicates).
+    const admittedStarts = new Set();
+    for (const win of [
+      { starts: '09:00', ends: '17:00' },
+      { starts: '10:00', ends: '22:00' },
+    ]) {
+      const [sh, sm] = win.starts.split(':').map(Number);
+      const [eh, em] = win.ends.split(':').map(Number);
+      const startMin = sh * 60 + sm; // 09:00 is exactly on the grid (no snap-up needed)
+      const endMin = eh * 60 + em;
+      for (let t = startMin; t < 1440 && t + SPAN <= endMin; t += 15) {
+        admittedStarts.add(t);
+      }
+    }
+
+    // The function also spends starts on confirmed/pending bookings. Earlier
+    // suite tests may have left live bookings on this fixture doctor, so the
+    // mirror subtracts any union start conflicting with one (mirror of the
+    // per-slot overlap check: [start, start + span) vs the booking range).
+    const bookings = await service
+      .from('appointments')
+      .select('starts_at, ends_at')
+      .eq('doctor', DOCTOR)
+      .in('status', ['confirmed', 'pending'])
+      .not('starts_at', 'is', null)
+      .not('ends_at', 'is', null);
+    assert.ifError(bookings.error);
+    const dayWindowStart = instantForCairoWall(day, 0, 0);
+    const dayWindowEnd = instantForCairoWall(addDays(day, 1), 0, 0);
+    const bookedOnDay = (bookings.data ?? []).filter((b) => {
+      const [bs, be] = [new Date(b.starts_at), new Date(b.ends_at)];
+      return bs < dayWindowEnd && be > dayWindowStart; // half-open [s,e)
+    });
+    for (const t of [...admittedStarts]) {
+      const slotStart = new Date(instantForCairoWall(day, Math.floor(t / 60), t % 60));
+      const slotEnd = new Date(slotStart.getTime() + SPAN * 60_000);
+      for (const b of bookedOnDay) {
+        const [bs, be] = [new Date(b.starts_at), new Date(b.ends_at)];
+        if (slotStart < be && slotEnd > bs) {
+          // half-open [s,e) overlap, exactly like the SQL tstzrange '[)'
+          admittedStarts.delete(t);
+          break;
+        }
+      }
+    }
+
+    const expectedLabels = [...admittedStarts]
+      .sort((a, b) => a - b)
+      .map((t) => `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`);
+
+    const labels = data.slots.map((s) => s.label);
+    assert.equal(labels.length, expectedLabels.length, 'one row per distinct union start, not one per window');
+    assert.equal(new Set(labels).size, labels.length, 'labels must be unique');
+    assert.deepEqual([...labels].sort(), [...expectedLabels].sort(), 'returned labels are exactly the union');
+
+    // Starts available ONLY in one window survive the union, each exactly
+    // once. Window 09:00-17:00 admits starts through 16:15; window
+    // 10:00-22:00 through 21:15.
+    const window1Only = ['09:00', '09:15', '09:45']; // before window 2 opens at 10:00
+    const window2Only = ['16:30', '21:15']; // after window 1 stops admitting starts (last: 16:15)
+    for (const label of [...window1Only, ...window2Only]) {
+      if (!labels.includes(label)) {
+        // Only live bookings on this exact day can suppress a start.
+        assert.ok(bookedOnDay.length > 0, `${label} must be present in the union when no booking exists`);
+        continue;
+      }
+      assert.equal(labels.filter((l) => l === label).length, 1, `${label} occurs exactly once`);
+    }
+
+    // Every label is an on-grid, exact-response-shape slot with a matching
+    // UTC `start` instant (same keys the API always returned).
+    for (const slot of data.slots) {
+      assert.deepEqual(Object.keys(slot).sort(), ['label', 'start']);
+      assert.match(slot.label, /^\d{2}:(00|15|30|45)$/);
+      assert.match(slot.start, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+      assert.equal(new Date(slot.start).toISOString(), `${slot.start.replace(/Z$/, '.000Z')}`);
+      assert.equal(cairoTime(slot.start), slot.label, 'label is the Cairo wall clock of start');
+    }
+
+    // The union output itself is contiguous on the 15-minute grid.
+    const minutes = labels.map((l) => 60 * Number(l.slice(0, 2)) + Number(l.slice(3)));
+    for (let i = 1; i < minutes.length; i++) {
+      assert.equal(minutes[i] - minutes[i - 1], 15, 'union availability is contiguous on the 15-min grid');
+    }
   });
 });
 

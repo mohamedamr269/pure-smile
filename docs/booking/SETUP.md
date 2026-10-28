@@ -1,5 +1,8 @@
 # Booking rollout: staff accounts, schedule entry, and e-mail (issue #1)
 
+> Demo/showcase setup for the fictional demo clinic is documented separately
+> in [DEMO-SETUP.md](DEMO-SETUP.md). Real clinic onboarding starts here.
+
 The booking feature is installed end to end but stays **disabled by design**
 until the clinic's real data is entered. Nothing below touches project
 credentials: secrets live in deployment configuration only.
