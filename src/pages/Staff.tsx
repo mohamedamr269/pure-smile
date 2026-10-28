@@ -22,6 +22,7 @@ import {
 import { supabase, isDemoMode } from '../lib/supabase';
 import { useLanguage, bilingual } from '../lib/language';
 import PageHero from '../components/PageHero';
+import StaffAppointmentWorkflow, { type StaffAppointment } from '../components/StaffAppointmentWorkflow';
 import {
   categorizeAppointments,
   createPatientRecord,
@@ -30,6 +31,7 @@ import {
   normalizePhone,
   phonesMatch,
   resolveCandidateReview,
+  staffCancelAppointment,
   type PatientRecord,
   type PatientCandidateReview,
 } from '../lib/onlineBooking';
@@ -159,6 +161,7 @@ export default function Staff() {
   const [newPatientPhone, setNewPatientPhone] = useState('');
   const [newPatientEmail, setNewPatientEmail] = useState('');
   const [loadingData, setLoadingData] = useState(false);
+  const [appointmentWorkflow, setAppointmentWorkflow] = useState<StaffAppointment | null | false>(false);
 
   // Selected doctor for hours/exceptions
   const [selectedDoctorSlug, setSelectedDoctorSlug] = useState<string>('');
@@ -433,14 +436,21 @@ export default function Staff() {
   const updateAppointmentStatus = async (id: string, newStatus: 'confirmed' | 'cancelled' | 'completed') => {
     if (!supabase) return;
     try {
-      const { error } = await supabase.from('appointments').update({ status: newStatus }).eq('id', id);
-      if (error) throw error;
+      if (newStatus === 'cancelled') {
+        const result = await staffCancelAppointment(id);
+        if (!result.ok) throw new Error(result.code ?? 'cancel_failed');
+      } else {
+        const { error } = await supabase.from('appointments').update({ status: newStatus }).eq('id', id);
+        if (error) throw error;
+      }
       setAppointments((prev) =>
         prev.map((a) => (a.id === id ? { ...a, status: newStatus } : a)),
       );
       setBannerMessage({
         type: 'success',
-        text: bilingual(language, `تم تحديث حالة الموعد إلى ${newStatus}.`, `Appointment updated to ${newStatus}.`),
+        text: newStatus === 'cancelled'
+          ? bilingual(language, 'تم إلغاء الموعد. تواصل مع المريض يدويًا لإبلاغه.', 'Appointment cancelled. Contact the patient manually.')
+          : bilingual(language, `تم تحديث حالة الموعد إلى ${newStatus}.`, `Appointment updated to ${newStatus}.`),
       });
     } catch (err) {
       console.error('Update appointment status error:', err);
@@ -1050,7 +1060,16 @@ export default function Staff() {
                   <h4 className="font-bold text-neutral-900 text-base">
                     {bilingual(language, 'قائمة المواعيد', 'Appointment Roster')}
                   </h4>
-                  <div className="flex items-center gap-1.5 bg-neutral-100 p-1 rounded-xl text-xs">
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAppointmentWorkflow(null)}
+                      className="btn-primary text-xs py-2 px-3"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {bilingual(language, 'حجز موعد جديد', 'New Appointment')}
+                    </button>
+                    <div className="flex items-center gap-1.5 bg-neutral-100 p-1 rounded-xl text-xs">
                     {(['all', 'confirmed', 'cancelled', 'completed'] as const).map((s) => (
                       <button
                         key={s}
@@ -1074,6 +1093,7 @@ export default function Staff() {
                         )}
                       </button>
                     ))}
+                    </div>
                   </div>
                 </div>
 
@@ -1125,7 +1145,7 @@ export default function Staff() {
                       </thead>
                       <tbody className="divide-y divide-neutral-100">
                         {filteredAppointments.map((a) => (
-                          <tr key={a.id} className="hover:bg-neutral-50/80">
+                          <tr key={a.id} data-testid="appointment-row" data-appointment-id={a.id} className="hover:bg-neutral-50/80">
                             <td className="p-3 font-medium text-neutral-900">
                               <div>{a.full_name}</div>
                               <div className="text-neutral-400 font-normal">{a.phone}</div>
@@ -1178,6 +1198,13 @@ export default function Staff() {
                                 {a.status === 'confirmed' && (
                                   <>
                                     <button
+                                      onClick={() => setAppointmentWorkflow(a)}
+                                      title={bilingual(language, 'تعديل الموعد وبيانات المريض', 'Edit appointment and patient details')}
+                                      className="p-1.5 rounded-lg bg-primary-50 text-primary-700 hover:bg-primary-100"
+                                    >
+                                      <Pencil className="w-4 h-4" />
+                                    </button>
+                                    <button
                                       onClick={() => updateAppointmentStatus(a.id, 'completed')}
                                       title={bilingual(language, 'اكتمال الزيارة', 'Mark Completed')}
                                       className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
@@ -1207,6 +1234,23 @@ export default function Staff() {
                       </tbody>
                     </table>
                   </div>
+                )}
+                {appointmentWorkflow !== false && (
+                  <StaffAppointmentWorkflow
+                    key={appointmentWorkflow?.id ?? 'new-appointment'}
+                    appointment={appointmentWorkflow || undefined}
+                    onCancel={() => setAppointmentWorkflow(false)}
+                    onSaved={() => {
+                      setAppointmentWorkflow(false);
+                      setBannerMessage({
+                        type: 'success',
+                        text: appointmentWorkflow
+                          ? bilingual(language, 'تم حفظ التعديلات. تواصل مع المريض يدويًا.', 'Changes saved. Contact the patient manually.')
+                          : bilingual(language, 'تم تأكيد الموعد. تواصل مع المريض يدويًا.', 'Appointment confirmed. Contact the patient manually.'),
+                      });
+                      refreshDashboard();
+                    }}
+                  />
                 )}
               </div>
             )}

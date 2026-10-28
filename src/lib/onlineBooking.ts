@@ -119,6 +119,82 @@ export async function fetchSlots(doctor: string, service: string, day: string): 
   };
 }
 
+export async function fetchStaffSlots(
+  doctor: string,
+  service: string,
+  day: string,
+  excludeAppointmentId?: string,
+): Promise<SlotDay> {
+  if (!supabase) return { ok: false, code: 'unavailable', slots: [] };
+  const { data, error } = await supabase.rpc('staff_available_slots', {
+    p_doctor: doctor,
+    p_service: service,
+    p_day: day,
+    p_exclude_appointment_id: excludeAppointmentId ?? null,
+  });
+  if (error || !data) return { ok: false, code: 'unavailable', slots: [] };
+  const parsed = data as SlotDay;
+  return {
+    ok: Boolean(parsed.ok),
+    code: parsed.code ?? null,
+    slots: Array.isArray(parsed.slots) ? parsed.slots : [],
+  };
+}
+
+export async function staffCreateAppointment(input: {
+  doctor: string;
+  service: string;
+  start: string;
+  patientRecordId?: string | null;
+  fullName?: string;
+  phone?: string;
+  email?: string | null;
+}): Promise<BookResult> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('staff_create_appointment', {
+    p_doctor: input.doctor,
+    p_service: input.service,
+    p_start: input.start,
+    p_patient_record_id: input.patientRecordId ?? null,
+    p_full_name: input.fullName ?? null,
+    p_phone: input.phone ?? null,
+    p_email: input.email || null,
+  });
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  const parsed = data as BookResult;
+  return { ok: Boolean(parsed.ok), code: parsed.code ?? null, id: parsed.id };
+}
+
+export async function staffUpdateAppointment(input: {
+  id: string;
+  doctor: string;
+  service: string;
+  start: string | null;
+  fullName: string;
+  phone: string;
+  email?: string | null;
+}): Promise<{ ok: boolean; code: string | null }> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('staff_update_appointment', {
+    p_id: input.id,
+    p_doctor: input.doctor,
+    p_service: input.service,
+    p_start: input.start,
+    p_full_name: input.fullName,
+    p_phone: input.phone,
+    p_email: input.email || null,
+  });
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  return { ok: Boolean(data.ok), code: data.code ?? null };
+}
+
+export async function staffCancelAppointment(id: string): Promise<{ ok: boolean; code: string | null }> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('staff_cancel_appointment', { p_id: id });
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  return { ok: Boolean(data.ok), code: data.code ?? null };
+}
+
 export async function bookAppointment(input: {
   doctor: string;
   service: string;
@@ -363,6 +439,13 @@ export async function createPatientRecord(input: {
     return { ok: false, code: 'error' };
   }
   return { ok: true, record: data as PatientRecord };
+}
+
+export async function searchPatientRecords(query: string): Promise<{ ok: boolean; records: PatientRecord[] }> {
+  if (!supabase) return { ok: false, records: [] };
+  const { data, error } = await supabase.rpc('search_patient_records', { p_query: query });
+  if (error) return { ok: false, records: [] };
+  return { ok: true, records: (data ?? []) as PatientRecord[] };
 }
 
 export async function linkAppointmentToPatient(
