@@ -9,6 +9,8 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
+    "demo:clinic": "node supabase/demo/setup-demo-clinic.mjs plan",
+    "demo:rollback": "node supabase/demo/setup-demo-clinic.mjs rollback",
     "test:integration": "node --test --test-force-exit --test-concurrency=1 \"tests/integration/*.test.mjs\"",
     "test:unit": "node --experimental-strip-types --test --test-concurrency=1 \"tests/unit/*.test.mjs\""
   },
