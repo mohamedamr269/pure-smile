@@ -21,3 +21,12 @@ The amount of time reserved for a service during an appointment. A service witho
 
 **Appointment buffer**:
 The configurable time reserved after a service before the doctor can accept another appointment.
+
+**Staff role**:
+The server-authoritative capability level recorded on a staff member's roster row: `receptionist` or `administrator`. Decided only by an operator at provisioning; never self-registered or self-assigned.
+
+**Receptionist**:
+A staff member whose role covers the shared appointment workflow — the appointment roster, patient search, and appointment status changes — and nothing else.
+
+**Clinic administrator**:
+A staff member whose role covers everything a receptionist can do plus clinic administration: weekly hours, schedule exceptions, service durations and buffers, and doctor/service eligibility.

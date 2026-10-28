@@ -43,6 +43,14 @@ and settled decisions below; the glossary holds the complete term list.
   doctor first → eligible services → real available times → instant on-page
   confirmation; e-mail is fire-and-forget with a bounded budget; conflicts
   are retryable (patient chooses another time).
+- **Issue #11 (two showcase staff roles)** — [ADR-0002](docs/adr/0002-two-showcase-staff-roles.md):
+  operator-provisioned **receptionist** and **clinic administrator** roles,
+  stored server-authoritatively on the roster and enforced by RLS
+  (`is_clinic_administrator()` gates clinic administration; the shared
+  `is_staff()` gate keeps both roles managing appointments). No
+  self-registration into staff access and no role self-assignment; existing
+  rows are backfilled as administrator once, while every future row must set
+  its role explicitly.
 
 ## Code map
 
@@ -51,7 +59,11 @@ and settled decisions below; the glossary holds the complete term list.
 - `src/lib/bookingFlow.ts` — pure orchestration of the final booking step
   (confirmed outcome surfaces before the optional e-mail resolves).
 - `src/pages/Booking.tsx`, `src/pages/AppointmentSelfService.tsx` — patient
-  flows; `src/pages/Staff.tsx` — staff scheduling panel.
+  flows; `src/pages/Staff.tsx` — staff scheduling panel (role-aware:
+  receptionists render the shared appointment workflow only, administrators
+  the full administration set).
+- `supabase/demo/setup-demo-clinic.mjs` — guarded operator provisioning of
+  the showcase clinic, including the two showcase role accounts.
 - `supabase/migrations/` — server-authoritative schema, RPCs, RLS, grants.
 - `supabase/functions/appointment-confirmation/` — deployment-only e-mail
   Edge Function (`handler.js` is the shared, dependency-injected core run

@@ -1,0 +1,9 @@
+# Two Showcase Staff Roles: Receptionist and Clinic Administrator
+
+**Status: accepted**
+
+The clinic panel is operated by two pre-provisioned staff roles, created only by an operator (via the demo setup tool or operator SQL): a **receptionist** and a **clinic administrator**. There is no public self-registration into staff access and no way for a signed-in user to create a roster row or assign themselves a role; only the operators' service key can provision staff. The role is stored server-authoritatively on the `staff_members` roster (`role` = `receptionist` | `administrator`), never derived from the browser, a claim, or hidden interface controls.
+
+The receptionist performs the shared appointment workflow: reading the appointment roster, searching patients by name/phone/e-mail, and changing appointment statuses. The receptionist cannot administer the clinic catalog: weekly hours, schedule exceptions, service durations/buffers, or doctor/service eligibility are invisible and inaccessible to the receptionist both in the panel and directly through the API. The clinic administrator can do everything the receptionist can do plus clinic administration. The boundary is enforced in Row Level Security, not by hiding panel tabs: an `is_clinic_administrator()` check (active staff whose role is administrator) gates the administration policies, while `is_staff()` (any active staff member) remains the gate for the shared appointment workflow, so both roles manage appointments including staff rescheduling.
+
+Every staff row created before this decision keeps the powers it had before it: the migration backfills existing rows as `administrator` once. Future rows have no role default and must state `receptionist` or `administrator` explicitly. The distinction is aimed at the demo/showcase deployment today; doctor-profile editing is enforced for administrators in the database, while its staff-panel UI is delivered separately.

@@ -11,37 +11,65 @@ credentials: secrets live in deployment configuration only.
 
 Booking management (weekly hours, exceptions, durations, eligible
 doctor/services, confirmed appointments) is restricted to authorized
-employee accounts through staff-only Row Level Security.
+employee accounts through staff-only Row Level Security. Every staff account
+has a server-authoritative **role** (issue #11, see
+[ADR-0002](../adr/0002-two-showcase-staff-roles.md)):
+
+- **`receptionist`** — the shared appointment workflow only: the appointment
+  roster, patient search, and appointment status changes.
+- **`administrator`** — everything the receptionist can do, plus clinic
+  administration: weekly hours, schedule exceptions, service durations and
+  buffers, and doctor/service eligibility.
+
+There is no self-registration into staff access and no way to self-assign a
+role; role changes are operator work.
 
 1. In the Supabase dashboard (Authentication → Users) invite/create an
    employee with their e-mail and a password. Accounts are regular Supabase
    Auth users.
-2. Register the user as an employee (SQL editor, using the new user's id):
+2. Register the user as an employee (SQL editor, using the new user's id),
+   choosing the role explicitly — it is never defaulted or inferred:
 
    ```sql
-   insert into public.staff_members (user_id, display_name)
-   values ('<auth-user-id>', 'Front Desk')
+   -- Receptionist (front desk):
+   insert into public.staff_members (user_id, display_name, role)
+   values ('<auth-user-id>', 'Front Desk', 'receptionist')
    on conflict (user_id) do nothing;
    ```
 
+   ```sql
+   -- Clinic administrator (manages schedules, services, eligibility):
+   insert into public.staff_members (user_id, display_name, role)
+   values ('<auth-user-id>', 'Clinic Manager', 'administrator')
+   on conflict (user_id) do nothing;
+   ```
+
+Rows that existed before this role was introduced are backfilled once as
+`administrator`, preserving their prior access. New rows have no role default
+and must set `receptionist` or `administrator` explicitly.
+
 Without a `staff_members` row, signing in gives the account **no** access (and
 the appointment panel stays empty). Remove access any time by setting
-`is_active = false`.
+`is_active = false`; change who does what by updating `role` (each operator
+action).
 
 ## 2. Enter the real schedule (enables automatic confirmation)
 
-Sign in at the site's `/staff` route with the employee account and enter:
+Sign in at the site's `/staff` route with a **clinic administrator** account
+and enter (receptionist accounts see the appointment workflow only):
 
-- **Each doctor's recurring weekly hours** ("Schedule" tab). Doctors without
-  published hours offer no online times because demo hours are not real.
-- **Date-specific exceptions/closures** ("Schedule" tab): full-day closures
-  or reduced-hours days, with optional Arabic/English reason.
-- **Service eligibility** ("Services" tab): which services each doctor offers
-  online (`doctor_services`).
-- **Service durations and post-service buffers** ("Services" tab). Both must be
-  configured explicitly; neither is assumed. A service whose duration or
-  buffer is left empty cannot be booked online, and no default is ever
-  invented for the buffer.
+- **Each doctor's recurring weekly hours** ("Weekly Hours" tab; the
+  administrator's). Doctors without published hours offer no online times
+  because demo hours are not real.
+- **Date-specific exceptions/closures** ("Schedule Exceptions" tab):
+  full-day closures or reduced-hours days, with optional Arabic/English
+  reason.
+- **Service eligibility** ("Services & Durations" tab): which services each
+  doctor offers online (`doctor_services`).
+- **Service durations and post-service buffers** ("Services & Durations"
+  tab). Both must be configured explicitly; neither is assumed. A service
+  whose duration or buffer is left empty cannot be booked online, and no
+  default is ever invented for the buffer.
 
 The patient page then shows real availability: Africa/Cairo wall-clock times
 in 15-minute increments, up to 30 days ahead, at least 2 hours' lead time,
@@ -90,3 +118,6 @@ employees notify patients manually by phone/WhatsApp.
   policies.
 - Anonymous users can only read what is needed to choose a doctor, service
   and time: the public catalog and generated slot listings.
+- Signed-in users gain staff powers only through an operator-provisioned
+  `staff_members` row; the roster grants no write privilege, so nobody can
+  register themselves as staff or self-assign a role (issue #11, ADR-0002).

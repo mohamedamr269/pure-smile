@@ -19,10 +19,13 @@ import { supabase, isDemoMode } from '../lib/supabase';
 import { useLanguage, bilingual } from '../lib/language';
 import PageHero from '../components/PageHero';
 
+type StaffRole = 'receptionist' | 'administrator';
+
 type StaffMember = {
   user_id: string;
   display_name: string;
   is_active: boolean;
+  role: StaffRole;
 };
 
 type DoctorRow = {
@@ -96,6 +99,10 @@ export default function Staff() {
   const [sessionUser, setSessionUser] = useState<string | null>(null);
   const [isStaffAuthorized, setIsStaffAuthorized] = useState(false);
   const [staffInfo, setStaffInfo] = useState<StaffMember | null>(null);
+  // Role boundaries are server-authoritative: the role comes from the
+  // operator-provisioned staff_members row (RLS read-your-own-row), never
+  // from client state, and the row is not writable by the owner either.
+  const isAdmin = staffInfo?.role === 'administrator';
 
   // Sign-in form state
   const [loginEmail, setLoginEmail] = useState('');
@@ -111,9 +118,12 @@ export default function Staff() {
   const [services, setServices] = useState<ServiceRow[]>([]);
   const [doctorServices, setDoctorServices] = useState<{ doctor_slug: string; service_slug: string }[]>([]);
 
+  // Search state near statusFilter (see appointments section).
   // Appointments tab state
   const [appointments, setAppointments] = useState<AppointmentRow[]>([]);
   const [statusFilter, setStatusFilter] = useState<'all' | 'confirmed' | 'cancelled' | 'completed'>('all');
+  // Receptionist patient search: filters the roster by name/phone/email.
+  const [patientQuery, setPatientQuery] = useState('');
   const [loadingData, setLoadingData] = useState(false);
 
   // Selected doctor for hours/exceptions
@@ -136,6 +146,10 @@ export default function Staff() {
 
   // Status message
   const [bannerMessage, setBannerMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Manual data refresh (the reload logic lives in the effect below).
+  const [refreshTick, setRefreshTick] = useState(0);
+  const refreshDashboard = useCallback(() => setRefreshTick((t) => t + 1), []);
 
   // Check auth & staff role
   const checkStaffStatus = useCallback(async () => {
@@ -184,47 +198,62 @@ export default function Staff() {
     checkStaffStatus();
   }, [checkStaffStatus]);
 
-  // Load clinic data once staff authorized
-  const loadDashboardData = useCallback(async () => {
-    if (!supabase || !isStaffAuthorized) return;
-    setLoadingData(true);
-    try {
-      const [docRes, srvRes, dsRes, apptRes, whRes, exRes] = await Promise.all([
-        supabase.from('doctors').select('*').order('name_en'),
-        supabase.from('services').select('*').order('name_en'),
-        supabase.from('doctor_services').select('*'),
-        supabase.from('appointments').select('*').order('starts_at', { ascending: false, nullsFirst: false }),
-        supabase.from('doctor_weekly_hours').select('*').order('weekday'),
-        supabase.from('schedule_exceptions').select('*').order('exception_date', { ascending: false }),
-      ]);
-
-      if (docRes.data) {
-        setDoctors(docRes.data);
-        if (!selectedDoctorSlug && docRes.data.length > 0) {
-          setSelectedDoctorSlug(docRes.data[0].slug);
-        }
-      }
-      if (srvRes.data) setServices(srvRes.data);
-      if (dsRes.data) setDoctorServices(dsRes.data);
-      if (apptRes.data) setAppointments(apptRes.data);
-      if (whRes.data) setWeeklyHours(whRes.data);
-      if (exRes.data) setExceptions(exRes.data);
-    } catch (e) {
-      console.error('Error loading dashboard data:', e);
-      setBannerMessage({
-        type: 'error',
-        text: bilingual(language, 'حدث خطأ أثناء تحميل بيانات لوحة التحكم.', 'Failed to load dashboard data.'),
-      });
-    } finally {
-      setLoadingData(false);
-    }
-  }, [isStaffAuthorized, selectedDoctorSlug, language]);
-
+  // Load clinic data once staff authorized. The ADMINISTRATOR administers
+  // doctors, services, and schedules; the RECEPTIONIST works the shared
+  // patient/appointment workflow only (admin-only tables are additionally
+  // invisible server-side via RLS — hiding them here is not the boundary).
   useEffect(() => {
-    if (isStaffAuthorized) {
-      loadDashboardData();
-    }
-  }, [isStaffAuthorized, loadDashboardData]);
+    if (!isStaffAuthorized) return;
+
+    let cancelled = false;
+    const load = async () => {
+      if (!supabase) return;
+      setLoadingData(true);
+      try {
+        if (isAdmin) {
+          const [docRes, srvRes, dsRes, apptRes, whRes, exRes] = await Promise.all([
+            supabase.from('doctors').select('*').order('name_en'),
+            supabase.from('services').select('*').order('name_en'),
+            supabase.from('doctor_services').select('*'),
+            supabase.from('appointments').select('*').order('starts_at', { ascending: false, nullsFirst: false }),
+            supabase.from('doctor_weekly_hours').select('*').order('weekday'),
+            supabase.from('schedule_exceptions').select('*').order('exception_date', { ascending: false }),
+          ]);
+          if (cancelled) return;
+          if (docRes.data) {
+            setDoctors(docRes.data);
+            setSelectedDoctorSlug((prev) => prev || docRes.data[0]?.slug || '');
+          }
+          if (srvRes.data) setServices(srvRes.data);
+          if (dsRes.data) setDoctorServices(dsRes.data);
+          if (whRes.data) setWeeklyHours(whRes.data);
+          if (exRes.data) setExceptions(exRes.data);
+          if (apptRes.data) setAppointments(apptRes.data);
+          return;
+        }
+
+        const apptRes = await supabase
+          .from('appointments')
+          .select('*')
+          .order('starts_at', { ascending: false, nullsFirst: false });
+        if (cancelled) return;
+        if (apptRes.data) setAppointments(apptRes.data);
+      } catch (e) {
+        console.error('Error loading dashboard data:', e);
+        setBannerMessage({
+          type: 'error',
+          text: bilingual(language, 'حدث خطأ أثناء تحميل بيانات لوحة التحكم.', 'Failed to load dashboard data.'),
+        });
+      } finally {
+        if (!cancelled) setLoadingData(false);
+      }
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [isStaffAuthorized, isAdmin, language, refreshTick]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -429,11 +458,23 @@ export default function Staff() {
     }
   };
 
-  // Filtered appointments
+  // The rendered content follows the role: a receptionist only ever lands
+  // on the shared appointment tab, even if an administration tab was
+  // selected before a role change or sign-out.
+  const activeTab: typeof currentTab = isAdmin || currentTab === 'appointments' ? currentTab : 'appointments';
+
+  // Filtered appointments: status filter plus the patient search (name /
+  // phone / email — the roster is the searchable patient index; dedicated
+  // patient records are out of scope for issue #11).
   const filteredAppointments = useMemo(() => {
-    if (statusFilter === 'all') return appointments;
-    return appointments.filter((a) => a.status === statusFilter);
-  }, [appointments, statusFilter]);
+    const q = patientQuery.trim().toLowerCase();
+    const matchesPatient = (a: AppointmentRow) =>
+      q.length === 0 ||
+      a.full_name.toLowerCase().includes(q) ||
+      a.phone.toLowerCase().includes(q) ||
+      (a.email ?? '').toLowerCase().includes(q);
+    return appointments.filter((a) => matchesPatient(a) && (statusFilter === 'all' || a.status === statusFilter));
+  }, [appointments, statusFilter, patientQuery]);
 
   // Filtered doctor hours and exceptions
   const currentDoctorWeekly = useMemo(() => {
@@ -512,9 +553,9 @@ export default function Staff() {
               <p># Required deployment secrets:</p>
               <p>VITE_SUPABASE_URL=https://your-project.supabase.co</p>
               <p>VITE_SUPABASE_ANON_KEY=eyJ...</p>
-              <p># Register authorized employee in SQL:</p>
-              <p>insert into public.staff_members (user_id, display_name)</p>
-              <p>values ('user-uuid', 'Staff Member');</p>
+              <p># Register an authorized employee (role: administrator or receptionist):</p>
+              <p>insert into public.staff_members (user_id, display_name, role)</p>
+              <p>values ('user-uuid', 'Staff Member', 'administrator');</p>
             </div>
           </div>
         ) : !isStaffAuthorized ? (
@@ -624,14 +665,24 @@ export default function Staff() {
                   </h3>
                   <span className="text-xs text-emerald-600 font-medium flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    {bilingual(language, 'حساب موظف معتمد', 'Authorized Staff Member')}
+                    {isAdmin
+                      ? bilingual(
+                          language,
+                          'حساب موظف معتمد · مدير العيادة',
+                          'Authorized Staff Member · Clinic Administrator',
+                        )
+                      : bilingual(
+                          language,
+                          'حساب موظف معتمد · موظف استقبال',
+                          'Authorized Staff Member · Receptionist',
+                        )}
                   </span>
                 </div>
               </div>
 
               <div className="flex items-center gap-2">
                 <button
-                  onClick={loadDashboardData}
+                  onClick={refreshDashboard}
                   disabled={loadingData}
                   className="btn-outline text-xs py-2 px-3"
                 >
@@ -648,35 +699,41 @@ export default function Staff() {
               </div>
             </div>
 
-            {/* Navigation Tabs */}
+            {/* Navigation Tabs — the receptionist sees the shared
+                appointment workflow; administration tabs render for the
+                administrator role only (server-side RLS owns the boundary;
+                hiding controls here never replaces it). */}
             <div className="flex border-b border-neutral-200 bg-white rounded-t-2xl px-4 overflow-x-auto">
               {[
-                { id: 'appointments', labelAr: 'المواعيد والحجوزات', labelEn: 'Appointments', icon: Calendar },
-                { id: 'weekly', labelAr: 'ساعات العمل الأسبوعية', labelEn: 'Weekly Hours', icon: Clock },
-                { id: 'exceptions', labelAr: 'الاستثناءات والإجازات', labelEn: 'Schedule Exceptions', icon: ShieldCheck },
-                { id: 'services', labelAr: 'الخدمات والتأهيل والمدد', labelEn: 'Services & Durations', icon: Stethoscope },
-              ].map((tab) => {
-                const Icon = tab.icon;
-                const active = currentTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    onClick={() => setCurrentTab(tab.id as typeof currentTab)}
-                    className={`flex items-center gap-2 py-4 px-4 text-sm font-semibold border-b-2 transition-all whitespace-nowrap ${
-                      active
-                        ? 'border-primary-600 text-primary-700'
-                        : 'border-transparent text-neutral-500 hover:text-neutral-800'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" />
-                    <span>{bilingual(language, tab.labelAr, tab.labelEn)}</span>
-                  </button>
-                );
-              })}
+                { id: 'appointments', labelAr: 'المواعيد والحجوزات', labelEn: 'Appointments', icon: Calendar, adminOnly: false },
+                { id: 'weekly', labelAr: 'ساعات العمل الأسبوعية', labelEn: 'Weekly Hours', icon: Clock, adminOnly: true },
+                { id: 'exceptions', labelAr: 'الاستثناءات والإجازات', labelEn: 'Schedule Exceptions', icon: ShieldCheck, adminOnly: true },
+                { id: 'services', labelAr: 'الخدمات والتأهيل والمدد', labelEn: 'Services & Durations', icon: Stethoscope, adminOnly: true },
+              ]
+                .filter((tab) => !tab.adminOnly || isAdmin)
+                .map((tab) => {
+                  const Icon = tab.icon;
+                  const active = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      onClick={() => setCurrentTab(tab.id as typeof currentTab)}
+                      className={`flex items-center gap-2 py-4 px-4 text-sm font-semibold border-b-2 transition-all whitespace-nowrap ${
+                        active
+                          ? 'border-primary-600 text-primary-700'
+                          : 'border-transparent text-neutral-500 hover:text-neutral-800'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" />
+                      <span>{bilingual(language, tab.labelAr, tab.labelEn)}</span>
+                    </button>
+                  );
+                })}
             </div>
 
-            {/* TAB 1: Appointments List */}
-            {currentTab === 'appointments' && (
+            {/* TAB 1: Appointments List — the shared staff workflow, open to
+                both the receptionist and the administrator */}
+            {activeTab === 'appointments' && (
               <div className="card p-6 rounded-t-none space-y-5 animate-fade-in">
                 <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-neutral-100 pb-4">
                   <h4 className="font-bold text-neutral-900 text-base">
@@ -707,6 +764,36 @@ export default function Staff() {
                       </button>
                     ))}
                   </div>
+                </div>
+
+                {/* Patient search (receptionist + administrator) over the
+                    staff-visible appointment roster. */}
+                <div>
+                  <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
+                    {bilingual(language, 'بحث المريض', 'Patient Search')}
+                  </label>
+                  <input
+                    type="search"
+                    value={patientQuery}
+                    onChange={(e) => setPatientQuery(e.target.value)}
+                    placeholder={bilingual(
+                      language,
+                      'ابحث باسم المريض أو رقم الهاتف أو البريد الإلكتروني…',
+                      'Search by patient name, phone, or e-mail…',
+                    )}
+                    className="input-field text-sm"
+                  />
+                  {patientQuery.trim() !== '' && (
+                    <p className="text-xs text-neutral-500 mt-1.5">
+                      {filteredAppointments.length === 0
+                        ? bilingual(language, 'لا يوجد مريض مطابق.', 'No matching patients.')
+                        : bilingual(
+                            language,
+                            `${filteredAppointments.length} موعد مطابق.`,
+                            `${filteredAppointments.length} matching appointment(s).`,
+                          )}
+                    </p>
+                  )}
                 </div>
 
                 {filteredAppointments.length === 0 ? (
@@ -813,8 +900,9 @@ export default function Staff() {
               </div>
             )}
 
-            {/* TAB 2: Doctor Weekly Hours */}
-            {currentTab === 'weekly' && (
+            {/* TAB 2: Doctor Weekly Hours (administrator only; RLS enforces
+                this server-side regardless of this render condition) */}
+            {activeTab === 'weekly' && isAdmin && (
               <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
                 {/* Doctor Picker */}
                 <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-neutral-100 pb-4">
@@ -951,8 +1039,8 @@ export default function Staff() {
               </div>
             )}
 
-            {/* TAB 3: Schedule Exceptions */}
-            {currentTab === 'exceptions' && (
+            {/* TAB 3: Schedule Exceptions (administrator only) */}
+            {activeTab === 'exceptions' && isAdmin && (
               <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
                 {/* Doctor Picker */}
                 <div className="flex items-center gap-3 border-b border-neutral-100 pb-4">
@@ -1131,8 +1219,9 @@ export default function Staff() {
               </div>
             )}
 
-            {/* TAB 4: Services Durations, Buffers & Doctor Eligibility */}
-            {currentTab === 'services' && (
+            {/* TAB 4: Services Durations, Buffers & Doctor Eligibility
+                (administrator only) */}
+            {activeTab === 'services' && isAdmin && (
               <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
                 <div>
                   <h4 className="font-bold text-neutral-900 text-base mb-1">

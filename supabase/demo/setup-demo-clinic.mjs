@@ -8,13 +8,17 @@
 //   * teeth-cleaning keeps duration 45 minutes and gains a 10-minute buffer
 //   * teeth-cleaning becomes eligible for dr-mariam-ahmed
 //   * weekly hours Sat-Thu 10:00-22:00 Africa/Cairo (DB weekday 0=Sunday)
-//   * an optional demo staff account (Supabase Auth admin API) + roster row
+//   * optional showcase staff accounts (issue #11): one RECEPTIONIST and one
+//     ADMINISTRATOR, provisioned by the operator through the Supabase Auth
+//     admin API + roster rows with explicit server-authoritative roles
 //
 // Hard safety lines:
 //   * never creates appointments, patients, contact messages,
 //     schedule exceptions, or new doctor/service catalog rows
 //   * never hard-codes or prints secrets (passwords, service keys)
 //   * never resets the password of an existing account
+//   * never defaults, guesses, or lets a client self-assign a staff role:
+//     roles live in the operator-provisioned staff_members row only
 //   * remote execution is opt-in and valid only for the expected project
 //     ref; without it, only a local Supabase stack is accepted
 //
@@ -356,18 +360,129 @@ export function mergeUndoState(previous = {}, current = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Demo staff account (Supabase Auth admin API)
+// Showcase staff accounts (issue #11): operator-provisioned, role-bound
 // ---------------------------------------------------------------------------
 
+// Server-authoritative roles (mirrors the staff_members.check constraint).
+// RLS enforces them; this script only ever WRITES the role the operator
+// asked for. 'receptionist' may run patient/appointment workflows;
+// 'administrator' can additionally administer doctors, services, and
+// schedules. Since pre-#11 the legacy showcase account had every staff
+// power, so it provisions as 'administrator' for backward compatibility.
+export const SHOWCASE_ROLES = {
+  legacyStaff: 'administrator',
+  reception: 'receptionist',
+  admin: 'administrator',
+};
+
+const SHOWCASE_ACCOUNTS = {
+  legacy: {
+    emailEnv: 'DEMO_STAFF_EMAIL',
+    passwordEnv: 'DEMO_STAFF_PASSWORD',
+    role: SHOWCASE_ROLES.legacyStaff,
+    displayName: 'Demo Front Desk (showcase, not a real employee)',
+  },
+  reception: {
+    emailEnv: 'DEMO_RECEPTION_EMAIL',
+    passwordEnv: 'DEMO_RECEPTION_PASSWORD',
+    role: SHOWCASE_ROLES.reception,
+    displayName: 'Demo Receptionist (showcase, not a real employee)',
+  },
+  admin: {
+    emailEnv: 'DEMO_ADMIN_EMAIL',
+    passwordEnv: 'DEMO_ADMIN_PASSWORD',
+    role: SHOWCASE_ROLES.admin,
+    displayName: 'Demo Clinic Administrator (showcase, not a real person)',
+  },
+};
+
 /**
- * Create the demo staff account, or reuse an existing one only when the
- * explicitly confirmed. NEVER resets an existing account's password.
+ * Validate one optional credential pair (email present -> password needed).
+ * Values are never defaulted, hard-coded, or printed.
+ */
+export function validateOptionalStaffCredentials(
+  { skip = false, email, password, emailEnv = 'DEMO_STAFF_EMAIL', passwordEnv = 'DEMO_STAFF_PASSWORD' },
+) {
+  if (!skip && email && !password) {
+    throw new Error(`${emailEnv} is set but ${passwordEnv} is missing; refusing partial account setup.`);
+  }
+  if (!skip && !email && password) {
+    throw new Error(`${passwordEnv} is set but ${emailEnv} is missing; refusing partial account setup.`);
+  }
+}
+
+/**
+ * Map the operator's environment to the showcase accounts to provision:
+ * at most the three documented accounts, each with its fixed, explicit
+ * role. Refuses partial pairs and one e-mail covering two accounts.
+ * @returns {{ skipped: true } | { skipped: false, accounts: Array<{
+ *   kind: 'legacy' | 'reception' | 'admin', email: string, password: string,
+ *   role: 'receptionist' | 'administrator', displayName: string,
+ * }>}}
+ */
+export function resolveShowcaseAccounts({
+  skip = false,
+  legacyEmail,
+  legacyPassword,
+  receptionEmail,
+  receptionPassword,
+  adminEmail,
+  adminPassword,
+} = {}) {
+  if (skip) return { skipped: true };
+
+  const hasLegacyCredentials = Boolean(legacyEmail || legacyPassword);
+  const hasRoleSpecificCredentials = Boolean(
+    receptionEmail || receptionPassword || adminEmail || adminPassword,
+  );
+  if (hasLegacyCredentials && hasRoleSpecificCredentials) {
+    throw new Error(
+      'Do not mix DEMO_STAFF_* with role-specific showcase credentials; use either the legacy pair or the receptionist/administrator pairs.',
+    );
+  }
+
+  const values = {
+    legacy: { email: legacyEmail, password: legacyPassword },
+    reception: { email: receptionEmail, password: receptionPassword },
+    admin: { email: adminEmail, password: adminPassword },
+  };
+
+  const accounts = [];
+  const owner = new Map(); // lower-cased email -> kind, so one inbox cannot carry two accounts
+  for (const kind of ['legacy', 'reception', 'admin']) {
+    const spec = SHOWCASE_ACCOUNTS[kind];
+    const { email, password } = values[kind];
+    validateOptionalStaffCredentials({
+      skip: false,
+      email,
+      password,
+      emailEnv: spec.emailEnv,
+      passwordEnv: spec.passwordEnv,
+    });
+    if (!email) continue;
+    const key = email.toLowerCase();
+    if (owner.has(key)) {
+      throw new Error(
+        `${spec.emailEnv} repeats the e-mail of ${SHOWCASE_ACCOUNTS[owner.get(key)].emailEnv}; ` +
+          'each showcase account needs its own inbox.',
+      );
+    }
+    owner.set(key, kind);
+    accounts.push({ kind, email, password, role: spec.role, displayName: spec.displayName });
+  }
+  return { skipped: false, accounts };
+}
+
+/**
+ * Create one showcase auth account, or reuse an existing one only when the
+ * reuse is explicitly confirmed. NEVER resets an existing account's
+ * password.
  */
 export async function ensureDemoStaffAccount({ client, email, password, allowExisting = false }) {
   if (!email || !password) {
     throw new Error(
-      'Set DEMO_STAFF_EMAIL and DEMO_STAFF_PASSWORD (required values are never ' +
-        'defaulted, hard-coded, or printed).',
+      'Set DEMO_RECEPTION_EMAIL / DEMO_ADMIN_EMAIL (or DEMO_STAFF_EMAIL) plus the matching ' +
+        'password env values (required values are never defaulted, hard-coded, or printed).',
     );
   }
 
@@ -396,12 +511,55 @@ export async function ensureDemoStaffAccount({ client, email, password, allowExi
   return { created: true, userId: created.data.user.id };
 }
 
-export async function registerStaffRow({ client, userId, displayName }) {
+export async function registerStaffRow({ client, userId, displayName, role }) {
   if (!userId) throw new Error('Registration requires an auth user id (none resolved).');
+  if (role !== 'receptionist' && role !== 'administrator') {
+    throw new Error(
+      "A showcase staff row requires an explicit role 'receptionist' or 'administrator'; " +
+        'it is never defaulted or self-claimed.',
+    );
+  }
   const { error } = await client
     .from('staff_members')
-    .insert({ user_id: userId, display_name: displayName }, { ignoreDuplicates: true });
+    .insert({ user_id: userId, display_name: displayName, role }, { ignoreDuplicates: true });
   if (error) throw new Error(`register staff row: ${error.message}`);
+
+  // Role safety: the roster row is the server-authoritative source. If this
+  // auth user is ALREADY on the roster with a different role, keep that row
+  // untouched and refuse — granting or dropping powers silently (or while a
+  // reused account is being registered "as-is") is an operator SQL decision
+  // made consciously, never a setup side effect.
+  const { data: row, error: readError } = await client
+    .from('staff_members')
+    .select('role')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (readError) throw new Error(`read staff row role: ${readError.message}`);
+  if (row && row.role !== role) {
+    throw new Error(
+      `A roster row for this account already carries role '${row.role}'; this setup asks for ` +
+        `'${role}'. The stored role is kept as-is — change it deliberately via SQL ` +
+        `(update public.staff_members set role = ...) as the operator.`,
+    );
+  }
+}
+
+/**
+ * All distinct showcase accounts named in the environment (any of
+ * DEMO_STAFF_EMAIL / DEMO_RECEPTION_EMAIL / DEMO_ADMIN_EMAIL). The same
+ * inbox set on two variables is removed once.
+ */
+export function resolveRemovalEmails({ legacyEmail, receptionEmail, adminEmail } = {}) {
+  const emails = [];
+  const seen = new Set();
+  for (const email of [legacyEmail, receptionEmail, adminEmail]) {
+    if (!email) continue;
+    const key = email.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    emails.push(email);
+  }
+  return emails;
 }
 
 /**
@@ -415,7 +573,11 @@ export async function removeDemoStaffAccount({ client, email, confirmed }) {
       'Account removal is destructive. Re-run with DEMO_REMOVE_ACCOUNT=1 to confirm.',
     );
   }
-  if (!email) throw new Error('DEMO_STAFF_EMAIL is required to identify the account.');
+  if (!email) {
+    throw new Error(
+      'Set DEMO_STAFF_EMAIL (or DEMO_RECEPTION_EMAIL / DEMO_ADMIN_EMAIL) to identify the account.',
+    );
+  }
 
   const listed = await client.auth.admin.listUsers({ perPage: 1000 });
   if (listed.error) throw new Error(`auth admin: ${listed.error.message}`);
@@ -438,30 +600,26 @@ export async function removeDemoStaffAccount({ client, email, confirmed }) {
   return { deleted: true, userId: match.id };
 }
 
-export function validateOptionalStaffCredentials({ skip = false, email, password }) {
-  if (!skip && email && !password) {
-    throw new Error('DEMO_STAFF_EMAIL is set but DEMO_STAFF_PASSWORD is missing; refusing partial account setup.');
-  }
-}
-
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
 const USAGE = `Usage:
   node supabase/demo/setup-demo-clinic.mjs plan                 # intended steps, no network
-  node supabase/demo/setup-demo-clinic.mjs setup                # apply schedule/service config (+ optional staff account)
+  node supabase/demo/setup-demo-clinic.mjs setup                # apply schedule/service config (+ showcase accounts)
   node supabase/demo/setup-demo-clinic.mjs rollback             # remove the schedule/service config
-  node supabase/demo/setup-demo-clinic.mjs remove-staff-account # delete the demo staff user (DEMO_REMOVE_ACCOUNT=1)
+  node supabase/demo/setup-demo-clinic.mjs remove-staff-account # delete showcase auth users (DEMO_REMOVE_ACCOUNT=1)
 
 Environment (all credentials are read from env, never hard-coded or printed):
   SUPABASE_URL                  target URL; default is the local stack (${LOCAL_SUPABASE_URL})
   SUPABASE_SERVICE_KEY          service key of that target
   DEMO_ALLOW_REMOTE=1           opt in to the linked remote project (ref-guarded)
-  DEMO_STAFF_EMAIL / DEMO_STAFF_PASSWORD   showcase account credentials
+  DEMO_RECEPTION_EMAIL / DEMO_RECEPTION_PASSWORD   showcase receptionist account
+  DEMO_ADMIN_EMAIL / DEMO_ADMIN_PASSWORD           showcase clinic administrator account
+  DEMO_STAFF_EMAIL / DEMO_STAFF_PASSWORD        legacy single account (provisions as administrator)
   DEMO_ALLOW_EXISTING_ACCOUNT=1 register an existing auth user without touching its password
-  DEMO_REMOVE_ACCOUNT=1         confirm remove-staff-account
-  DEMO_SKIP_STAFF_ACCOUNT=1     schedule/service only (no account step)`;
+  DEMO_REMOVE_ACCOUNT=1         confirm remove-staff-account (one run removes every configured inbox)
+  DEMO_SKIP_STAFF_ACCOUNT=1     schedule/service only (no account steps)`;
 
 function describeHost(url) {
   try {
@@ -483,11 +641,18 @@ export function isDirectRun(argv = process.argv) {
 }
 
 export async function run(target, command, log = logLine) {
+  // Resolve account requests BEFORE any network/client work: partial or
+  // ambiguous credential setups must fail fast, never halfway.
+  let showcase = null;
   if (command === 'setup') {
-    validateOptionalStaffCredentials({
+    showcase = resolveShowcaseAccounts({
       skip: process.env.DEMO_SKIP_STAFF_ACCOUNT === '1',
-      email: process.env.DEMO_STAFF_EMAIL,
-      password: process.env.DEMO_STAFF_PASSWORD,
+      legacyEmail: process.env.DEMO_STAFF_EMAIL,
+      legacyPassword: process.env.DEMO_STAFF_PASSWORD,
+      receptionEmail: process.env.DEMO_RECEPTION_EMAIL,
+      receptionPassword: process.env.DEMO_RECEPTION_PASSWORD,
+      adminEmail: process.env.DEMO_ADMIN_EMAIL,
+      adminPassword: process.env.DEMO_ADMIN_PASSWORD,
     });
   }
   const { createClient } = await import('@supabase/supabase-js');
@@ -511,27 +676,33 @@ export async function run(target, command, log = logLine) {
         await persistSetupState(target, state);
       },
     });
-    const email = process.env.DEMO_STAFF_EMAIL;
-    if (process.env.DEMO_SKIP_STAFF_ACCOUNT) {
-      logLine('Staff account step skipped by request (DEMO_SKIP_STAFF_ACCOUNT=1).');
-    } else if (!email) {
-      logLine('No DEMO_STAFF_EMAIL set — skipping the demo staff account step.');
-    } else {
-      const { created, userId } = await ensureDemoStaffAccount({
-        client,
-        email,
-        password: process.env.DEMO_STAFF_PASSWORD,
-        allowExisting: process.env.DEMO_ALLOW_EXISTING_ACCOUNT === '1',
-      });
-      await registerStaffRow({
-        client,
-        userId,
-        displayName: 'Demo Front Desk (showcase, not a real employee)',
-      });
+    if (showcase.skipped) {
+      logLine('Showcase accounts skipped by request (DEMO_SKIP_STAFF_ACCOUNT=1).');
+    } else if (showcase.accounts.length === 0) {
       logLine(
-        `Demo staff account ${created ? 'created' : 'reused without touching its password'}; ` +
-          'roster row added (idempotent).',
+        'No showcase account env values set (DEMO_RECEPTION_EMAIL / DEMO_ADMIN_EMAIL / ' +
+          'DEMO_STAFF_EMAIL) — skipping account provisioning.',
       );
+    } else {
+      for (const account of showcase.accounts) {
+        const { created, userId } = await ensureDemoStaffAccount({
+          client,
+          email: account.email,
+          password: account.password,
+          allowExisting: process.env.DEMO_ALLOW_EXISTING_ACCOUNT === '1',
+        });
+        await registerStaffRow({
+          client,
+          userId,
+          displayName: account.displayName,
+          role: account.role,
+        });
+        logLine(
+          `Showcase ${account.role} account ${created ? 'created' : 'reused without touching its password'}; ` +
+            'roster row ensured (idempotent).',
+        );
+      }
+      logLine('Role boundaries are enforced by staff_members.role + RLS, not by these credentials.');
     }
     logLine('Demo configuration applied. Verify availability in the patient booking flow.');
   } else if (command === 'rollback') {
@@ -541,14 +712,26 @@ export async function run(target, command, log = logLine) {
     }
     await rollbackPlan({ client, snapshot: snapshot.snapshot, created: snapshot.created, log });
     await clearSavedSnapshot(target);
-    logLine('The demo staff account is not removed here; see docs/booking/DEMO-SETUP.md.');
+    logLine('Showcase accounts are not removed here; see docs/booking/DEMO-SETUP.md.');
   } else if (command === 'remove-staff-account') {
-    await removeDemoStaffAccount({
-      client,
-      email: process.env.DEMO_STAFF_EMAIL,
-      confirmed: process.env.DEMO_REMOVE_ACCOUNT === '1',
+    const removals = resolveRemovalEmails({
+      legacyEmail: process.env.DEMO_STAFF_EMAIL,
+      receptionEmail: process.env.DEMO_RECEPTION_EMAIL,
+      adminEmail: process.env.DEMO_ADMIN_EMAIL,
     });
-    logLine('Demo staff account removed (auth user + roster row).');
+    if (removals.length === 0) {
+      throw new Error(
+        'Set DEMO_STAFF_EMAIL (or DEMO_RECEPTION_EMAIL / DEMO_ADMIN_EMAIL) to identify the account.',
+      );
+    }
+    for (const email of removals) {
+      await removeDemoStaffAccount({
+        client,
+        email,
+        confirmed: process.env.DEMO_REMOVE_ACCOUNT === '1',
+      });
+    }
+    logLine(`Showcase accounts removed: ${removals.length} (auth user + roster row each).`);
   }
 }
 
@@ -586,7 +769,15 @@ async function main(argv) {
 
   if (command === 'plan') {
     for (const step of buildPlan().map((op) => op.name)) logLine(`  + ${step}`);
-    logLine('  + optional demo staff account (needs DEMO_STAFF_EMAIL / DEMO_STAFF_PASSWORD)');
+    logLine(
+      '  + optional showcase receptionist account (needs DEMO_RECEPTION_EMAIL / DEMO_RECEPTION_PASSWORD)',
+    );
+    logLine(
+      '  + optional showcase administrator account (needs DEMO_ADMIN_EMAIL / DEMO_ADMIN_PASSWORD)',
+    );
+    logLine(
+      '  + optional legacy single showcase account (DEMO_STAFF_EMAIL / DEMO_STAFF_PASSWORD) provisions as administrator',
+    );
     logLine('Nothing above runs without the explicit setup/rollback command.');
     return 0;
   }
