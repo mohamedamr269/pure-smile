@@ -50,7 +50,9 @@ and settled decisions below; the glossary holds the complete term list.
   `is_staff()` gate keeps both roles managing appointments). No
   self-registration into staff access and no role self-assignment; existing
   rows are backfilled as administrator once, while every future row must set
-  its role explicitly.
+  its role explicitly. Follow-up tickets split the remaining work: #14 for
+  doctor profiles and availability, #15 for reusable patient records, and #16
+  for receptionist appointment creation and changes.
 
 ## Code map
 
