@@ -50,6 +50,7 @@
 //   SUPABASE_TEST_SERVICE_KEY    - that stack's service key
 //   SUPABASE_TEST_ANON_KEY       - that stack's anon/publishable key
 //   SUPABASE_TEST_STAFF_PASSWORD - password for the accounts created by the suite
+//   SUPABASE_TEST_MAILPIT_URL    - that stack's local Mailpit URL (no-send assertion)
 //
 // If the configuration is missing, the suite is reported as skipped — per
 // the project gate it is never a silent pass, and it never substitutes a
@@ -70,6 +71,7 @@ const STACK_URL = process.env.SUPABASE_TEST_URL;
 const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
 const ANON_KEY = process.env.SUPABASE_TEST_ANON_KEY;
 const STAFF_PASSWORD = process.env.SUPABASE_TEST_STAFF_PASSWORD ?? 'test-staff-password-1';
+const MAILPIT_URL = process.env.SUPABASE_TEST_MAILPIT_URL;
 
 const tested = Boolean(STACK_URL && SERVICE_KEY && ANON_KEY);
 
@@ -123,13 +125,17 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
   // Per-run unique identifiers (see ISOLATION CONTRACT).
   const RUN_TAG = crypto.randomBytes(6).toString('hex');
   const DOCTOR = `dr-issue11-${RUN_TAG}`;
+  const ALTERNATE_DOCTOR = `dr-issue16-alt-${RUN_TAG}`;
   const ADMIN_CREATED_DOCTOR = `dr-issue11-admin-${RUN_TAG}`;
   const RENDERED_DOCTOR = `dr-issue14-rendered-${RUN_TAG}`;
   const DOCTOR_NAME = `Dr. Test Eleven ${RUN_TAG}`;
   const RENDERED_DOCTOR_NAME = `Dr. Rendered Fourteen ${RUN_TAG}`;
   const SERVICE = `svc-issue11-${RUN_TAG}`;
+  const ALTERNATE_SERVICE = `svc-issue16-alt-${RUN_TAG}`;
   const SERVICE_NAME = `Test Service Eleven ${RUN_TAG}`;
+  const ALTERNATE_SERVICE_NAME = `Test Service Issue 16 ${RUN_TAG}`;
   const PATIENT_NAME = `Issue 11 Patient ${RUN_TAG}`;
+  const PATIENT_EMAIL = `issue11-patient-${RUN_TAG}@clinic-test.local`;
   const PHONE_PREFIX = `+2010${String(Date.now() % 10_000_000).padStart(7, '0')}`;
   const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n)}`;
   const RECEPTION_EMAIL = `issue11-reception-${RUN_TAG}@clinic-test.local`;
@@ -143,6 +149,18 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
   let targetWeekday = null;
   let bookedAppointmentId = null;
   let bookedStart = null;
+  let mailpitMessageBaseline = null;
+
+  const readMailpitMessageCount = async () => {
+    assert.ok(MAILPIT_URL, 'SUPABASE_TEST_MAILPIT_URL must point to the isolated local Mailpit instance');
+    const host = new globalThis.URL(MAILPIT_URL).hostname;
+    assert.ok(['localhost', '127.0.0.1', '[::1]', '::1'].includes(host), 'Mailpit test URL must be loopback');
+    const response = await fetch(`${MAILPIT_URL.replace(/\/$/, '')}/api/v1/messages`);
+    assert.equal(response.ok, true, 'isolated Mailpit API is available for no-notification verification');
+    const payload = await response.json();
+    assert.equal(typeof payload.total, 'number', 'Mailpit returns a total message count');
+    return payload.total;
+  };
 
   // -----------------------------------------------------------------------
   // jsdom browser plumbing (same pattern as schedule-to-booking.test.mjs):
@@ -264,6 +282,25 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
       await tick(25);
     }
     assert.fail(`button did not render (${why})`);
+  };
+
+  const waitForWorkflow = async (browser) => {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const dialog = browser.window.document.querySelector('[data-testid="staff-appointment-workflow"]');
+      if (dialog) return dialog;
+      await tick(25);
+    }
+    assert.fail('staff appointment workflow did not render');
+  };
+
+  const waitForWorkflowClosed = async (browser) => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (!browser.window.document.querySelector('[data-testid="staff-appointment-workflow"]')) return;
+      await tick(25);
+    }
+    assert.fail('staff appointment workflow did not close after save');
   };
 
   const press = (browser, matcher, why) => {
@@ -424,6 +461,15 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
       bio_en: `Synthetic doctor for the issue #11 run ${RUN_TAG}`,
     });
     assert.ifError(doc.error);
+    const alternateDoctor = await service.from('doctors').insert({
+      slug: ALTERNATE_DOCTOR,
+      name_ar: 'د. اختبار إعادة الجدولة',
+      name_en: `Dr. Issue 16 Alternate ${RUN_TAG}`,
+      specialty_ar: 'اختبار',
+      specialty_en: 'Testing',
+      bio_en: `Synthetic alternate doctor for issue #16 run ${RUN_TAG}`,
+    });
+    assert.ifError(alternateDoctor.error);
 
     // Created WITHOUT duration/buffer: not bookable until the ADMINISTRATOR
     // (role workflow) configures both.
@@ -434,10 +480,33 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
       description_en: `Synthetic service for the issue #11 run ${RUN_TAG}`,
     });
     assert.ifError(svc.error);
-
+    const alternateService = await service.from('services').insert({
+      slug: ALTERNATE_SERVICE,
+      name_ar: 'خدمة اختبار بديلة',
+      name_en: ALTERNATE_SERVICE_NAME,
+      description_en: `Synthetic alternate service for issue #16 run ${RUN_TAG}`,
+      duration_minutes: DURATION_MINUTES,
+      buffer_minutes: BUFFER_MINUTES,
+    });
+    assert.ifError(alternateService.error);
+    const alternateEligibility = await service.from('doctor_services').insert({
+      doctor_slug: DOCTOR, service_slug: ALTERNATE_SERVICE,
+    });
+    assert.ifError(alternateEligibility.error);
+    const alternateDoctorEligibility = await service.from('doctor_services').insert({
+      doctor_slug: ALTERNATE_DOCTOR, service_slug: ALTERNATE_SERVICE,
+    });
+    assert.ifError(alternateDoctorEligibility.error);
     // Dynamic, Cairo-local, lead/horizon-safe target day.
     targetDay = addDays(cairoToday(), 3);
     targetWeekday = new Date(`${targetDay}T12:00:00Z`).getUTCDay();
+    const alternateDoctorHours = await service.from('doctor_weekly_hours').insert({
+      doctor_slug: ALTERNATE_DOCTOR,
+      weekday: targetWeekday,
+      starts_at_local: WINDOW_START,
+      ends_at_local: WINDOW_END,
+    });
+    assert.ifError(alternateDoctorHours.error);
 
     // Sanity: the harness itself is alive end-to-end before rendering pages.
     assert.equal(await healthCheck(), 200, 'isolated stack auth health');
@@ -464,23 +533,27 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
         assert.ifError(del.error);
       });
       await track('weekly hours', async () => {
-        const del = await service.from('doctor_weekly_hours').delete().eq('doctor_slug', DOCTOR);
+        const del = await service.from('doctor_weekly_hours').delete().in('doctor_slug', [DOCTOR, ALTERNATE_DOCTOR]);
         assert.ifError(del.error);
       });
       await track('schedule exceptions', async () => {
-        const del = await service.from('schedule_exceptions').delete().eq('doctor_slug', DOCTOR);
+        const del = await service.from('schedule_exceptions').delete().in('doctor_slug', [DOCTOR, ALTERNATE_DOCTOR]);
         assert.ifError(del.error);
       });
       await track('doctor eligibility', async () => {
-        const del = await service.from('doctor_services').delete().eq('doctor_slug', DOCTOR);
+        const del = await service.from('doctor_services').delete().in('doctor_slug', [DOCTOR, ALTERNATE_DOCTOR]);
         assert.ifError(del.error);
       });
       await track('service row', async () => {
-        const del = await service.from('services').delete().eq('slug', SERVICE);
+        const del = await service.from('services').delete().in('slug', [SERVICE, ALTERNATE_SERVICE]);
         assert.ifError(del.error);
       });
       await track('doctor row', async () => {
         const del = await service.from('doctors').delete().eq('slug', DOCTOR);
+        assert.ifError(del.error);
+      });
+      await track('alternate doctor row', async () => {
+        const del = await service.from('doctors').delete().eq('slug', ALTERNATE_DOCTOR);
         assert.ifError(del.error);
       });
       await track('administrator-created doctor row', async () => {
@@ -501,12 +574,16 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
           service.from('appointments').select('id').like('phone', `${PHONE_PREFIX}%`),
           service.from('patient_records').select('id').like('phone', `${PHONE_PREFIX}%`),
           service.from('doctors').select('slug').eq('slug', DOCTOR),
+          service.from('doctors').select('slug').eq('slug', ALTERNATE_DOCTOR),
           service.from('doctors').select('slug').eq('slug', ADMIN_CREATED_DOCTOR),
           service.from('doctors').select('slug').eq('slug', RENDERED_DOCTOR),
           service.from('services').select('slug').eq('slug', SERVICE),
+          service.from('services').select('slug').eq('slug', ALTERNATE_SERVICE),
           service.from('doctor_weekly_hours').select('id').eq('doctor_slug', DOCTOR),
+          service.from('doctor_weekly_hours').select('id').eq('doctor_slug', ALTERNATE_DOCTOR),
           service.from('schedule_exceptions').select('id').eq('doctor_slug', DOCTOR),
           service.from('doctor_services').select('doctor_slug').eq('doctor_slug', DOCTOR),
+          service.from('doctor_services').select('doctor_slug').eq('doctor_slug', ALTERNATE_DOCTOR),
           service.from('staff_members').select('user_id').in('user_id', createdUserIds),
         ]);
         for (const c of checks) assert.ifError(c.error);
@@ -794,6 +871,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.ok(textOf(recepBrowser).includes(FIXTURE_PHONE(1)), 'record detail shows the phone number');
 
     recepBrowser.window.confirm = () => true;
+    await waitForButton(recepBrowser, 'Confirm link', 'wait for the matching legacy appointment to load');
     press(recepBrowser, 'Confirm link', 'confirm reviewed historical appointment match');
     let linkedHistory;
     const linkDeadline = Date.now() + 5_000;
@@ -873,6 +951,367 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const after = await service.from('appointments').select('status').eq('id', bookedAppointmentId).single();
     assert.ifError(after.error);
     assert.equal(after.data.status, 'completed', 'the receptionist status change is a real server effect');
+  });
+
+  test('receptionist books for an existing patient and admin can use the same staff booking RPC', async () => {
+    mailpitMessageBaseline = await readMailpitMessageCount();
+    const emailPatient = await service.from('patient_records').insert({
+      full_name: PATIENT_NAME, phone: FIXTURE_PHONE(20), email: PATIENT_EMAIL,
+    }).select('id').single();
+    assert.ifError(emailPatient.error);
+    press(recepBrowser, 'New Appointment', 'open staff booking');
+    const dialog = await waitForWorkflow(recepBrowser);
+    const patientSearch = dialog.querySelector('#appointment-patient-search');
+    assert.ok(patientSearch, 'existing patient search is available in the booking form');
+    setValue(recepBrowser, patientSearch, PATIENT_EMAIL);
+    const searchButton = [...dialog.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Search');
+    assert.ok(searchButton, 'patient search action is rendered');
+    searchButton.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const patientDeadline = Date.now() + 5_000;
+    let patientResult;
+    while (Date.now() < patientDeadline) {
+      patientResult = [...dialog.querySelectorAll('[aria-label="Patient matches"] button')]
+        .find((button) => button.textContent.includes(PATIENT_NAME));
+      if (patientResult) break;
+      await tick(25);
+    }
+    assert.ok(patientResult, 'the receptionist can select the existing patient record');
+    patientResult.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+
+    const selectors = [...dialog.querySelectorAll('select')];
+    assert.equal(selectors.length, 3, 'doctor, service, and available-time pickers are rendered');
+    const waitForOption = async (select, value) => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if ([...select.options].some((option) => option.value === value)) return;
+        await tick(25);
+      }
+      assert.fail(`select option "${value}" never rendered`);
+    };
+    await waitForOption(selectors[0], DOCTOR);
+    setValue(recepBrowser, selectors[0], DOCTOR);
+    await waitForOption(selectors[1], SERVICE);
+    setValue(recepBrowser, selectors[1], SERVICE);
+    setValue(recepBrowser, dialog.querySelector('input[type="date"]'), targetDay);
+    const slotDeadline = Date.now() + 10_000;
+    let choices = [];
+    while (Date.now() < slotDeadline) {
+      choices = [...selectors[2].options].map((option) => option.value).filter(Boolean);
+      if (choices.length) break;
+      await tick(25);
+    }
+    assert.ok(choices.length, 'available slots load from the server');
+    const chosenStart = choices[0];
+    setValue(recepBrowser, selectors[2], chosenStart);
+    press(recepBrowser, 'Confirm appointment', 'confirm a receptionist booking');
+    await waitForWorkflowClosed(recepBrowser);
+    await waitForText(recepBrowser, 'Appointment confirmed. Contact the patient manually.');
+
+    const record = await service.from('patient_records').select('id').eq('id', emailPatient.data.id).single();
+    assert.ifError(record.error);
+    const created = await service.from('appointments').select('id,status,patient_record_id,starts_at')
+      .eq('starts_at', chosenStart).eq('doctor', DOCTOR).eq('service', SERVICE)
+      .eq('patient_record_id', record.data.id).order('created_at', { ascending: false }).limit(1).single();
+    assert.ifError(created.error);
+    assert.equal(created.data.status, 'confirmed', 'staff booking is confirmed only after the database accepts it');
+    assert.equal(created.data.patient_record_id, record.data.id, 'the selected reusable patient record is linked');
+
+    // The shared component and server-authoritative RPC are available to the
+    // administrator role as well as the receptionist.
+    assert.ok(visibleTabs(adminBrowser).includes('Appointments'), 'the administrator retains the shared appointment workflow');
+    press(adminBrowser, 'Appointments', 'switch administrator to the appointment roster');
+    const newAppointmentButton = await waitForButton(adminBrowser, 'New Appointment', 'open the shared administrator booking form');
+    newAppointmentButton.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const adminDialog = await waitForWorkflow(adminBrowser);
+    const admin = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { error: signInError } = await admin.auth.signInWithPassword({ email: ADMIN_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(signInError);
+    const adminSlots = await admin.rpc('staff_available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: targetDay, p_exclude_appointment_id: null,
+    });
+    assert.ifError(adminSlots.error);
+    assert.equal(adminSlots.data.ok, true, 'administrator can read staff-only availability');
+    const baseStarts = adminSlots.data.slots.map((slot) => slot.start);
+    assert.equal(new Set(baseStarts).size, baseStarts.length, 'staff availability contains unique starts');
+    const overlappingWindow = await service.from('doctor_weekly_hours').insert({
+      doctor_slug: DOCTOR, weekday: targetWeekday, starts_at_local: '10:00', ends_at_local: '15:00',
+    }).select('id').single();
+    assert.ifError(overlappingWindow.error);
+    const overlappingSlots = await admin.rpc('staff_available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: targetDay, p_exclude_appointment_id: null,
+    });
+    assert.ifError(overlappingSlots.error);
+    const starts = overlappingSlots.data.slots.map((slot) => slot.start);
+    assert.equal(new Set(starts).size, starts.length, 'overlapping clinic hours do not duplicate staff booking slots');
+    const removeOverlappingWindow = await service.from('doctor_weekly_hours').delete().eq('id', overlappingWindow.data.id);
+    assert.ifError(removeOverlappingWindow.error);
+
+    const adminPatientSearch = adminDialog.querySelector('#appointment-patient-search');
+    setValue(adminBrowser, adminPatientSearch, PATIENT_EMAIL);
+    const adminSearchButton = [...adminDialog.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Search');
+    adminSearchButton.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const adminPatientDeadline = Date.now() + 5_000;
+    let adminPatientResult;
+    while (Date.now() < adminPatientDeadline) {
+      adminPatientResult = [...adminDialog.querySelectorAll('[aria-label="Patient matches"] button')]
+        .find((button) => button.textContent.includes(PATIENT_NAME));
+      if (adminPatientResult) break;
+      await tick(25);
+    }
+    assert.ok(adminPatientResult, 'the administrator can search the same patient record by e-mail');
+    adminPatientResult.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const adminSelectors = [...adminDialog.querySelectorAll('select')];
+    const waitForAdminOption = async (select, value) => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if ([...select.options].some((option) => option.value === value)) return;
+        await tick(25);
+      }
+      assert.fail(`administrator select option "${value}" never rendered`);
+    };
+    await waitForAdminOption(adminSelectors[0], DOCTOR);
+    setValue(adminBrowser, adminSelectors[0], DOCTOR);
+    await waitForAdminOption(adminSelectors[1], SERVICE);
+    setValue(adminBrowser, adminSelectors[1], SERVICE);
+    const adminBookingDay = addDays(targetDay, 7);
+    setValue(adminBrowser, adminDialog.querySelector('input[type="date"]'), adminBookingDay);
+    const adminSlotDeadline = Date.now() + 10_000;
+    let adminChoices = [];
+    while (Date.now() < adminSlotDeadline) {
+      adminChoices = [...adminSelectors[2].options].map((option) => option.value).filter((value) =>
+        value && new Date(value).toISOString().slice(0, 10) === adminBookingDay,
+      );
+      if (adminChoices.length) break;
+      await tick(25);
+    }
+    assert.ok(adminChoices.length, 'the administrator can choose a real available slot in the staff form');
+    const adminStart = adminChoices[0];
+    setValue(adminBrowser, adminSelectors[2], adminStart);
+    press(adminBrowser, 'Confirm appointment', 'confirm the administrator booking from the rendered form');
+    await waitForWorkflowClosed(adminBrowser);
+    await waitForText(adminBrowser, 'Appointment confirmed. Contact the patient manually.');
+    const adminCreated = await service.from('appointments').select('id,status,patient_record_id,starts_at')
+      .eq('starts_at', adminStart).eq('doctor', DOCTOR).eq('service', SERVICE)
+      .eq('patient_record_id', record.data.id).order('created_at', { ascending: false }).limit(1).single();
+    assert.ifError(adminCreated.error);
+    assert.equal(adminCreated.data.status, 'confirmed', 'administrator creation is confirmed through the rendered staff flow');
+    const adminRowSelector = `[data-appointment-id="${adminCreated.data.id}"]`;
+    const adminEditDeadline = Date.now() + 5_000;
+    let adminEdit = adminBrowser.window.document.querySelector(`${adminRowSelector} button[title="Edit appointment and patient details"]`);
+    while (!adminEdit && Date.now() < adminEditDeadline) {
+      await tick(25);
+      adminEdit = adminBrowser.window.document.querySelector(`${adminRowSelector} button[title="Edit appointment and patient details"]`);
+    }
+    assert.ok(adminEdit, 'administrator can edit the newly booked appointment in the rendered roster');
+    adminEdit.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const adminEditDialog = await waitForWorkflow(adminBrowser);
+    const adminRescheduleDay = addDays(targetDay, 14);
+    setValue(adminBrowser, adminEditDialog.querySelector('input[type="date"]'), adminRescheduleDay);
+    const adminEditSelectors = [...adminEditDialog.querySelectorAll('select')];
+    const adminEditSlotDeadline = Date.now() + 10_000;
+    let adminEditChoices = [];
+    while (Date.now() < adminEditSlotDeadline) {
+      adminEditChoices = [...adminEditSelectors[2].options].map((option) => option.value).filter((value) =>
+        value && new Date(value).toISOString().slice(0, 10) === adminRescheduleDay,
+      );
+      if (adminEditChoices.length) break;
+      await tick(25);
+    }
+    assert.ok(adminEditChoices.length, 'administrator can choose an available reschedule time');
+    const adminMovedStart = adminEditChoices[0];
+    setValue(adminBrowser, adminEditSelectors[2], adminMovedStart);
+    press(adminBrowser, 'Save changes', 'reschedule the appointment as administrator');
+    await waitForWorkflowClosed(adminBrowser);
+    await waitForText(adminBrowser, 'Changes saved. Contact the patient manually.');
+    const adminRescheduled = await service.from('appointments').select('status,starts_at')
+      .eq('id', adminCreated.data.id).single();
+    assert.ifError(adminRescheduled.error);
+    assert.equal(adminRescheduled.data.status, 'confirmed');
+    assert.equal(new Date(adminRescheduled.data.starts_at).toISOString(), new Date(adminMovedStart).toISOString());
+
+    const adminCancelDeadline = Date.now() + 5_000;
+    let adminCancel = adminBrowser.window.document.querySelector(`${adminRowSelector} button[title="Cancel Appointment"]`);
+    while (!adminCancel && Date.now() < adminCancelDeadline) {
+      await tick(25);
+      adminCancel = adminBrowser.window.document.querySelector(`${adminRowSelector} button[title="Cancel Appointment"]`);
+    }
+    assert.ok(adminCancel, 'administrator can cancel from the rendered roster');
+    adminCancel.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(adminBrowser, 'Appointment cancelled. Contact the patient manually.');
+    const adminCancelled = await service.from('appointments').select('status').eq('id', adminCreated.data.id).single();
+    assert.ifError(adminCancelled.error);
+    assert.equal(adminCancelled.data.status, 'cancelled', 'administrator cancellation preserves the appointment row');
+    assert.equal(await readMailpitMessageCount(), mailpitMessageBaseline, 'staff booking, editing, rescheduling, and cancellation send no e-mail notifications');
+  });
+
+  test('receptionist creates a new patient with a booking, edits and reschedules atomically, then cancels', async () => {
+    const mailpitBaseline = await readMailpitMessageCount();
+    const patientName = `Issue 16 New Patient ${RUN_TAG}`;
+    const patientPhone = FIXTURE_PHONE(16);
+    setValue(recepBrowser, inputByType(recepBrowser, 'search'), '');
+    press(recepBrowser, 'New Appointment', 'open staff booking for a new patient');
+    const dialog = await waitForWorkflow(recepBrowser);
+    const newPatientButton = [...dialog.querySelectorAll('button')].find((button) => button.textContent.trim() === 'New patient');
+    assert.ok(newPatientButton, 'the receptionist can create a new patient as part of booking');
+    newPatientButton.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(recepBrowser, 'Patient name');
+    const nameLabel = [...dialog.querySelectorAll('label')].find((label) => label.textContent.includes('Patient name'));
+    const nameInput = nameLabel?.querySelector('input');
+    assert.ok(nameInput, 'new patient name field is shown');
+    setValue(recepBrowser, nameInput, patientName);
+    setValue(recepBrowser, dialog.querySelector('input[type="tel"]'), patientPhone);
+
+    const selectors = [...dialog.querySelectorAll('select')];
+    const waitForOption = async (select, value) => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if ([...select.options].some((option) => option.value === value)) return;
+        await tick(25);
+      }
+      assert.fail(`select option "${value}" never rendered`);
+    };
+    await waitForOption(selectors[0], DOCTOR);
+    setValue(recepBrowser, selectors[0], DOCTOR);
+    await waitForOption(selectors[1], SERVICE);
+    setValue(recepBrowser, selectors[1], SERVICE);
+    setValue(recepBrowser, dialog.querySelector('input[type="date"]'), targetDay);
+    const slotDeadline = Date.now() + 10_000;
+    let choices = [];
+    while (Date.now() < slotDeadline) {
+      choices = [...selectors[2].options].map((option) => option.value).filter(Boolean);
+      if (choices.length) break;
+      await tick(25);
+    }
+    assert.ok(choices.length, 'the server supplies slots for the selected synthetic schedule');
+    const firstStart = choices[0];
+    setValue(recepBrowser, selectors[2], firstStart);
+    press(recepBrowser, 'Confirm appointment', 'create a new patient and confirmed appointment');
+    await waitForWorkflowClosed(recepBrowser);
+    await waitForText(recepBrowser, 'Appointment confirmed. Contact the patient manually.');
+
+    const patient = await service.from('patient_records').select('id,full_name,phone').eq('phone', patientPhone).single();
+    assert.ifError(patient.error);
+    assert.equal(patient.data.full_name, patientName, 'the new contact-only patient record is stored');
+    let created = await service.from('appointments').select('*')
+      .eq('starts_at', firstStart).eq('doctor', DOCTOR).eq('service', SERVICE).single();
+    assert.ifError(created.error);
+    assert.equal(created.data.patient_record_id, patient.data.id, 'the new appointment links its newly created patient record');
+
+    let row = recepBrowser.window.document.querySelector(`[data-appointment-id="${created.data.id}"]`);
+    assert.ok(row, 'the confirmed staff appointment appears in the receptionist roster');
+    const editDeadline = Date.now() + 5_000;
+    let edit = row.querySelector('button[title="Edit appointment and patient details"]');
+    while (!edit && Date.now() < editDeadline) {
+      await tick(25);
+      row = recepBrowser.window.document.querySelector(`[data-appointment-id="${created.data.id}"]`);
+      edit = row?.querySelector('button[title="Edit appointment and patient details"]');
+    }
+    assert.ok(edit, 'the receptionist can edit the appointment');
+    edit.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const editDialog = await waitForWorkflow(recepBrowser);
+    const editPhone = editDialog.querySelector('input[type="tel"]');
+    setValue(recepBrowser, editPhone, FIXTURE_PHONE(17));
+    const editSelectors = [...editDialog.querySelectorAll('select')];
+    await waitForOption(editSelectors[0], ALTERNATE_DOCTOR);
+    setValue(recepBrowser, editSelectors[0], ALTERNATE_DOCTOR);
+    await waitForOption(editDialog.querySelectorAll('select')[1], ALTERNATE_SERVICE);
+    setValue(recepBrowser, editDialog.querySelectorAll('select')[1], ALTERNATE_SERVICE);
+    const editDay = addDays(targetDay, 7);
+    setValue(recepBrowser, editDialog.querySelector('input[type="date"]'), editDay);
+    const editSlotDeadline = Date.now() + 10_000;
+    let editChoices = [];
+    while (Date.now() < editSlotDeadline) {
+      editChoices = [...editSelectors[2].options].map((option) => option.value).filter((value) =>
+        value && new Date(value).toISOString().slice(0, 10) === editDay,
+      );
+      if (editChoices.some((value) => value !== firstStart)) break;
+      await tick(25);
+    }
+    assert.ok(editChoices.length, 'edit availability excludes the appointment being moved');
+    const movedStart = editChoices.find((value) => value !== firstStart);
+    assert.notEqual(movedStart, firstStart, 'the rescheduled start changes');
+    setValue(recepBrowser, editSelectors[2], movedStart);
+    press(recepBrowser, 'Save changes', 'save contact and appointment changes');
+    await waitForText(recepBrowser, 'Changes saved. Contact the patient manually.');
+
+    created = await service.from('appointments').select('id,phone,doctor,service,starts_at,status,patient_record_id').eq('id', created.data.id).single();
+    assert.ifError(created.error);
+    assert.equal(created.data.phone, FIXTURE_PHONE(17), 'appointment contact is corrected');
+    assert.equal(created.data.doctor, ALTERNATE_DOCTOR, 'staff can move the appointment to another eligible doctor');
+    assert.equal(created.data.service, ALTERNATE_SERVICE, 'staff can change an appointment to another service offered by the doctor');
+    assert.equal(new Date(created.data.starts_at).toISOString(), new Date(movedStart).toISOString(), 'the appointment moves to the selected available time');
+    assert.equal(created.data.status, 'confirmed', 'the confirmed appointment stays confirmed after rescheduling');
+    const updatedPatient = await service.from('patient_records').select('phone').eq('id', patient.data.id).single();
+    assert.ifError(updatedPatient.error);
+    assert.equal(updatedPatient.data.phone, FIXTURE_PHONE(17), 'linked patient contact details are updated as well');
+
+    const reception = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { error: signInError } = await reception.auth.signInWithPassword({ email: RECEPTION_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(signInError);
+    const updatedRow = recepBrowser.window.document.querySelector(`[data-appointment-id="${created.data.id}"]`);
+    let editAgain = updatedRow?.querySelector('button[title="Edit appointment and patient details"]');
+    const reopenDeadline = Date.now() + 5_000;
+    while (!editAgain && Date.now() < reopenDeadline) {
+      await tick(25);
+      editAgain = recepBrowser.window.document.querySelector(`[data-appointment-id="${created.data.id}"] button[title="Edit appointment and patient details"]`);
+    }
+    assert.ok(editAgain, `the receptionist can reopen the appointment after editing: ${updatedRow?.textContent.replace(/\s+/g, ' ').trim() ?? 'row missing'}`);
+    editAgain.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const conflictDialog = await waitForWorkflow(recepBrowser);
+    setValue(recepBrowser, conflictDialog.querySelector('input[type="date"]'), targetDay);
+    const conflictSelects = [...conflictDialog.querySelectorAll('select')];
+    const conflictDeadline = Date.now() + 10_000;
+    let conflictChoices = [];
+    while (Date.now() < conflictDeadline) {
+      conflictChoices = [...conflictSelects[2].options].map((option) => option.value).filter((value) =>
+        value && new Date(value).toISOString().slice(0, 10) === targetDay,
+      );
+      if (conflictChoices.length) break;
+      await tick(25);
+    }
+    assert.ok(conflictChoices.length, 'the reschedule form shows currently available slots');
+    const racedStart = conflictChoices[0];
+    const competingBooking = await reception.rpc('staff_create_appointment', {
+      p_doctor: ALTERNATE_DOCTOR, p_service: ALTERNATE_SERVICE, p_start: racedStart,
+      p_full_name: `Issue 16 Competing Patient ${RUN_TAG}`, p_phone: FIXTURE_PHONE(18),
+    });
+    assert.ifError(competingBooking.error);
+    assert.equal(competingBooking.data.ok, true, 'a competing receptionist booking takes the selected slot');
+    setValue(recepBrowser, conflictSelects[2], racedStart);
+    press(recepBrowser, 'Save changes', 'attempt to reschedule into a slot booked moments ago');
+    await waitForText(recepBrowser, 'That time was just booked by someone else. Please choose another time.');
+    const afterConflict = await service.from('appointments').select('phone,starts_at,status').eq('id', created.data.id).single();
+    assert.ifError(afterConflict.error);
+    assert.equal(new Date(afterConflict.data.starts_at).toISOString(), new Date(movedStart).toISOString(), 'failed reschedule keeps the old reservation');
+    assert.equal(afterConflict.data.phone, FIXTURE_PHONE(17), 'failed reschedule preserves the corrected contact details');
+
+    const closeConflict = [...conflictDialog.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Close');
+    closeConflict.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const rowBeforeCancel = recepBrowser.window.document.querySelector(`[data-appointment-id="${created.data.id}"]`);
+    const cancel = rowBeforeCancel?.querySelector('button[title="Cancel Appointment"]');
+    assert.ok(cancel, 'the receptionist can cancel a confirmed appointment');
+    cancel.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(recepBrowser, 'Appointment cancelled. Contact the patient manually.');
+    const cancelled = await service.from('appointments').select('status').eq('id', created.data.id).single();
+    assert.ifError(cancelled.error);
+    assert.equal(cancelled.data.status, 'cancelled', 'cancel keeps the appointment history row');
+    const released = await service.rpc('available_slots', {
+      p_doctor: ALTERNATE_DOCTOR, p_service: ALTERNATE_SERVICE, p_day: addDays(targetDay, 7),
+    });
+    assert.ifError(released.error);
+    assert.ok(released.data.slots.some((slot) => slot.start === movedStart), 'the cancelled appointment releases its time');
+
+    const anon = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const deniedSlots = await anon.rpc('staff_available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: targetDay, p_exclude_appointment_id: null,
+    });
+    assert.ok(deniedSlots.error, 'anonymous visitors cannot call the staff-only availability RPC');
+    const deniedCreate = await anon.rpc('staff_create_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: bookedStart,
+      p_full_name: `Anonymous ${RUN_TAG}`, p_phone: FIXTURE_PHONE(18),
+    });
+    assert.ok(deniedCreate.error, 'anonymous visitors cannot create through the staff-only RPC');
+    assert.equal(await readMailpitMessageCount(), mailpitBaseline, 'new-patient booking, failed reschedule, and cancellation send no e-mail notifications');
   });
 
   test('signed-in receptionist via raw API cannot administer services, eligibility, or schedules', async () => {
