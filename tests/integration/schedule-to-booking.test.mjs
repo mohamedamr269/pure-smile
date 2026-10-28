@@ -195,6 +195,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
   /** The reserved instants (set by the rendered patient booking). */
   let reservedStart = null;
   let reservedCompetingStart = null;
+  let bookedId = null;
 
   // -----------------------------------------------------------------------
   // jsdom browser plumbing: two persistent per-role windows; exactly one
@@ -208,7 +209,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     'Node', 'Element',
     'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent',
     'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'MutationObserver',
-    'screen', 'Image',
+    'screen', 'Image', 'confirm',
   ];
   const savedGlobals = new Map();
 
@@ -751,6 +752,11 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     assert.ok(page.includes(SERVICE_NAME), 'the service is visible on the confirmation card');
     assert.ok(page.includes(targetDay), 'the chosen date is visible on the confirmation card');
 
+    const refCode = patientBrowser.window.document.querySelector('[data-testid="booking-reference"] code');
+    assert.ok(refCode, 'booking ID is rendered on the confirmation card');
+    bookedId = refCode.textContent.trim();
+    assert.match(bookedId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, 'booking ID is a valid UUID');
+
     // Decode the reserved instant from the visible slot label.
     const m = slotLabel.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/);
     assert.ok(m, `slot label "${slotLabel}" is parseable`);
@@ -779,6 +785,82 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
       assert.equal(refused.data.code, 'conflict');
       assert.equal(refused.data.id, undefined, 'a conflicting request reserves nothing');
     }
+  });
+
+  test('rendered patient uses booking ID to track, reschedule, and cancel via self-service', async () => {
+    assert.ok(bookedId, 'confirmed booking ID from previous step is present');
+
+    // 1. Open/render the actual AppointmentSelfService page
+    await patientBrowser.render('/src/pages/AppointmentSelfService.tsx');
+    await waitForText(patientBrowser, 'Enter your booking ID to track it');
+
+    // 2. Enter the ID through the page's form and submit
+    const refInput = patientBrowser.window.document.getElementById('appointment-reference');
+    assert.ok(refInput, 'appointment reference input is found');
+    setValue(patientBrowser, refInput, bookedId);
+    press(patientBrowser, 'Find appointment', 'submit booking ID lookup');
+
+    // 3. Verify the confirmed appointment appears
+    await waitForText(patientBrowser, 'Appointment is confirmed', { timeout: 15_000 });
+    const pageBefore = textOf(patientBrowser);
+    assert.ok(pageBefore.includes(PATIENT_NAME), 'patient name is shown');
+    assert.ok(pageBefore.includes(DOCTOR_NAME), 'doctor name is shown');
+    assert.ok(pageBefore.includes(SERVICE_NAME), 'service name is shown');
+    assert.ok(pageBefore.includes(bookedId), 'booking ID is shown');
+
+    // 4. Reschedule through the page controls
+    press(patientBrowser, 'Reschedule', 'open reschedule mode');
+    await waitForText(patientBrowser, 'Available times', { timeout: 15_000 });
+
+    const slotButtons = () => findButton(
+      patientBrowser,
+      (b) => /^\s*\d{1,2}:\d{2}\s*(AM|PM)\s*$/.test(b.textContent),
+    );
+    let slots = slotButtons();
+    let waited = 0;
+    while (slots.length === 0 && waited < 15_000) {
+      await tick(60);
+      waited += 60;
+      slots = slotButtons();
+    }
+    assert.ok(slots.length > 0, 'available times are rendered for reschedule');
+
+    const newSlotLabel = slots[0].textContent.trim();
+    press(patientBrowser, newSlotLabel, 'select new slot');
+    const confirmBtn = expectButton(patientBrowser, 'Confirm new time', 'reschedule submit button');
+    const slotDeadline = Date.now() + 3_000;
+    while (confirmBtn.disabled && Date.now() < slotDeadline) await tick(20);
+    assert.ok(!confirmBtn.disabled, 'selecting a slot enables Confirm new time');
+    press(patientBrowser, 'Confirm new time', 'submit reschedule');
+
+    // 5. Verify the updated appointment remains visible
+    await waitForText(patientBrowser, 'Appointment is confirmed', { timeout: 15_000 });
+    await waitForText(patientBrowser, 'Reschedule', { timeout: 15_000 });
+    const pageAfterReschedule = textOf(patientBrowser);
+    assert.ok(pageAfterReschedule.includes(PATIENT_NAME), 'patient name still visible after reschedule');
+    assert.ok(pageAfterReschedule.includes(DOCTOR_NAME), 'doctor name still visible after reschedule');
+    assert.ok(pageAfterReschedule.includes(bookedId), 'booking ID still visible after reschedule');
+
+    const persisted = await service.from('appointments').select('status, starts_at').eq('id', bookedId).single();
+    assert.ifError(persisted.error);
+    assert.equal(persisted.data.status, 'confirmed');
+    assert.notEqual(persisted.data.starts_at, reservedStart, 'persisted start time changed from original');
+
+    // 6. Cancel through the page and verify cancelled state
+    patientBrowser.window.confirm = () => true;
+    globalThis.confirm = () => true;
+    press(patientBrowser, 'Cancel', 'click cancel appointment');
+
+    await waitForText(patientBrowser, 'Appointment cancelled', { timeout: 15_000 });
+    await waitForText(patientBrowser, 'This appointment was cancelled and cannot be changed.', { timeout: 15_000 });
+    const pageAfterCancel = textOf(patientBrowser);
+    assert.ok(pageAfterCancel.includes(bookedId), 'booking ID remains visible on cancelled appointment');
+    assert.ok(pageAfterCancel.includes(PATIENT_NAME), 'patient name remains visible on cancelled appointment');
+    assert.equal(findButton(patientBrowser, (b) => b.textContent.includes('Reschedule')).length, 0, 'reschedule button is absent once cancelled');
+
+    const persistedCancelled = await service.from('appointments').select('status').eq('id', bookedId).single();
+    assert.ifError(persistedCancelled.error);
+    assert.equal(persistedCancelled.data.status, 'cancelled');
   });
 
   test('anonymous clients cannot manage schedules or read patient appointments', async () => {
