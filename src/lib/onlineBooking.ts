@@ -5,6 +5,11 @@
 // rows directly. This module only marshals calls and shapes.
 
 import { supabase } from './supabase';
+import { validatePatientContact } from './patientRecords';
+import type { PatientRecord } from './patientRecords';
+
+export { categorizeAppointments, isAmbiguousMatch, normalizePhone, phonesMatch, validatePatientContact } from './patientRecords';
+export type { PatientCandidateReview, PatientRecord } from './patientRecords';
 
 export type SlotDay = {
   ok: boolean;
@@ -328,4 +333,76 @@ export function bookingCodeMessage(
     default:
       return m('حدث خطأ أثناء الحجز. حاول مرة أخرى أو تواصل معنا.', 'Something went wrong. Please try again or contact us.');
   }
+}
+
+
+// --- Patient records (issue #15) --------------------------------------------
+
+export async function createPatientRecord(input: {
+  fullName: string;
+  phone: string;
+  email?: string | null;
+}): Promise<{ ok: boolean; code?: string; record?: PatientRecord }> {
+  const validation = validatePatientContact(input);
+  if (!validation.valid) {
+    return { ok: false, code: validation.code };
+  }
+  if (!supabase) return { ok: false, code: 'unavailable' };
+
+  const { data, error } = await supabase
+    .from('patient_records')
+    .insert({
+      full_name: input.fullName.trim(),
+      phone: input.phone.trim(),
+      email: input.email?.trim() || null,
+    })
+    .select('*')
+    .single();
+
+  if (error || !data) {
+    return { ok: false, code: 'error' };
+  }
+  return { ok: true, record: data as PatientRecord };
+}
+
+export async function linkAppointmentToPatient(
+  appointmentId: string,
+  patientRecordId: string,
+): Promise<{ ok: boolean; code?: string }> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('link_appointment_to_patient', {
+    p_appointment_id: appointmentId,
+    p_patient_record_id: patientRecordId,
+  });
+  if (error || !data) return { ok: false, code: 'error' };
+  const res = data as { ok: boolean; code?: string };
+  return { ok: Boolean(res.ok), code: res.code };
+}
+
+export async function mergePatientRecords(
+  primaryPatientId: string,
+  secondaryPatientId: string,
+): Promise<{ ok: boolean; code?: string }> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('merge_patient_records', {
+    p_primary_patient_id: primaryPatientId,
+    p_secondary_patient_id: secondaryPatientId,
+  });
+  if (error || !data) return { ok: false, code: 'error' };
+  const res = data as { ok: boolean; code?: string };
+  return { ok: Boolean(res.ok), code: res.code };
+}
+
+export async function resolveCandidateReview(
+  reviewId: string,
+  resolution: 'confirmed_match' | 'dismissed_different',
+): Promise<{ ok: boolean; code?: string }> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('resolve_patient_candidate_review', {
+    p_review_id: reviewId,
+    p_resolution: resolution,
+  });
+  if (error || !data) return { ok: false, code: 'error' };
+  const res = data as { ok: boolean; code?: string };
+  return { ok: Boolean(res.ok), code: res.code };
 }

@@ -1,5 +1,5 @@
-// Rendered role-workflow integration test for issue #11:
-// "Provision receptionist and administrator showcase roles".
+// Rendered role-workflow integration test for issue #11, extended for issue #15:
+// "Provision showcase roles and add reusable patient records".
 //
 // THE SEAM UNDER TEST IS THE RENDERED STAFF PANEL plus the exact API calls
 // its role users could make directly. This suite mounts the actual Staff
@@ -128,9 +128,8 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
   const SERVICE = `svc-issue11-${RUN_TAG}`;
   const SERVICE_NAME = `Test Service Eleven ${RUN_TAG}`;
   const PATIENT_NAME = `Issue 11 Patient ${RUN_TAG}`;
-  const PHONE_PREFIX =
-    `+2012${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
-  const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
+  const PHONE_PREFIX = `+2010${String(Date.now() % 10_000_000).padStart(7, '0')}`;
+  const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n)}`;
   const RECEPTION_EMAIL = `issue11-reception-${RUN_TAG}@clinic-test.local`;
   const ADMIN_EMAIL = `issue11-admin-${RUN_TAG}@clinic-test.local`;
   const SIGNUP_EMAIL = `issue11-signup-${RUN_TAG}@clinic-test.local`;
@@ -255,6 +254,16 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     return found[0];
   };
 
+  const waitForButton = async (browser, matcher, why, timeout = 10_000) => {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const found = findButton(browser, matcher);
+      if (found.length) return found[0];
+      await tick(25);
+    }
+    assert.fail(`button did not render (${why})`);
+  };
+
   const press = (browser, matcher, why) => {
     const button = expectButton(browser, matcher, why);
     assert.ok(!button.disabled, `button must be enabled (${why})`);
@@ -279,6 +288,12 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const inputs = [...browser.window.document.querySelectorAll(`input[type="${type}"]`)];
     assert.ok(inputs.length > n, `input[type=${type}] #${n} not found`);
     return inputs[n];
+  };
+
+  const patientRecordSearch = (browser) => {
+    const input = browser.window.document.querySelector('input[aria-label="Search by phone or name"]');
+    assert.ok(input, 'patient-record search input is rendered');
+    return input;
   };
 
   const healthCheck = async () =>
@@ -327,7 +342,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     [...browser.window.document.querySelectorAll('button')]
       .map((b) => b.textContent.replace(/\s+/g, ' ').trim())
       .filter((t) =>
-        ['Appointments', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations'].some((label) => t.includes(label)));
+        ['Appointments', 'Patient Records', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations'].some((label) => t.includes(label)));
 
   const renderSignedIn = async (browser, email, password, roleTextFragment) => {
     await browser.render('/src/pages/Staff.tsx');
@@ -436,6 +451,16 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
         const appt = await service.from('appointments').delete().like('phone', `${PHONE_PREFIX}%`);
         assert.ifError(appt.error);
       });
+      if (bookedAppointmentId) {
+        await track('primary booked appointment cleanup', async () => {
+          const appt = await service.from('appointments').delete().eq('id', bookedAppointmentId);
+          assert.ifError(appt.error);
+        });
+      }
+      await track('patient records', async () => {
+        const del = await service.from('patient_records').delete().like('phone', `${PHONE_PREFIX}%`);
+        assert.ifError(del.error);
+      });
       await track('weekly hours', async () => {
         const del = await service.from('doctor_weekly_hours').delete().eq('doctor_slug', DOCTOR);
         assert.ifError(del.error);
@@ -468,6 +493,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
       await track('zero leftovers', async () => {
         const checks = await Promise.all([
           service.from('appointments').select('id').like('phone', `${PHONE_PREFIX}%`),
+          service.from('patient_records').select('id').like('phone', `${PHONE_PREFIX}%`),
           service.from('doctors').select('slug').eq('slug', DOCTOR),
           service.from('doctors').select('slug').eq('slug', ADMIN_CREATED_DOCTOR),
           service.from('services').select('slug').eq('slug', SERVICE),
@@ -631,8 +657,9 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     await renderSignedIn(recepBrowser, RECEPTION_EMAIL, STAFF_PASSWORD, 'Authorized Staff Member · Receptionist');
 
     const tabs = visibleTabs(recepBrowser);
-    assert.equal(tabs.length, 1, 'the receptionist renders exactly one tab');
-    assert.ok(tabs[0].includes('Appointments'), 'the receptionist tab is the appointment workflow');
+    assert.equal(tabs.length, 2, 'the receptionist renders appointment and patient-record tabs');
+    assert.ok(tabs.some((tab) => tab.includes('Appointments')), 'the receptionist has the appointment workflow');
+    assert.ok(tabs.some((tab) => tab.includes('Patient Records')), 'the receptionist can open reusable patient records');
     for (const forbidden of ['Weekly Hours', 'Schedule Exceptions', 'Services & Durations']) {
       assert.ok(!tabs.some((t) => t.includes(forbidden)), `${forbidden} does not render for the receptionist`);
     }
@@ -649,6 +676,13 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     await waitForText(recepBrowser, `${PATIENT_NAME.replace(/\s+/g, ' ').split(' ').at(-1)}`, { timeout: 5_000 });
     await waitForText(recepBrowser, 'matching appointment(s)');
 
+    // Searching with the local Egyptian form finds the same appointment even
+    // though online booking stored its phone in +20 format.
+    const localPhone = `0${FIXTURE_PHONE(1).replace(/\D/g, '').slice(2)}`;
+    setValue(recepBrowser, inputByType(recepBrowser, 'search'), localPhone);
+    await waitForText(recepBrowser, PATIENT_NAME);
+    assert.ok(!textOf(recepBrowser).includes('No matching patients.'), 'normalized phone search finds the international-format appointment');
+
     // A nonsense query matches nothing: the roster honestly reports it.
     setValue(recepBrowser, inputByType(recepBrowser, 'search'), `nobody-at-all-${RUN_TAG}`);
     await waitForText(recepBrowser, 'No matching patients.');
@@ -658,7 +692,101 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     await waitForText(recepBrowser, PATIENT_NAME);
   });
 
+  test('rendered patient-record search, history, legacy link review, and ambiguous public booking', async () => {
+    const recordLookup = await service.from('patient_records').select('*').eq('phone', FIXTURE_PHONE(1)).single();
+    assert.ifError(recordLookup.error);
+    const originalRecordId = recordLookup.data.id;
+    const appointmentBefore = await service.from('appointments').select('phone').eq('id', bookedAppointmentId).single();
+    assert.ifError(appointmentBefore.error);
+    const localPhone = `0${FIXTURE_PHONE(1).replace(/\D/g, '').slice(2)}`;
+
+    // Simulate an existing legacy appointment: it remains unlinked until
+    // staff review and explicitly confirms the match in the rendered UI. Store
+    // its phone in local format while the patient record retains +20 format.
+    const legacyUnlink = await service.from('appointments').update({ patient_record_id: null, phone: localPhone }).eq('id', bookedAppointmentId);
+    assert.ifError(legacyUnlink.error);
+    press(recepBrowser, 'Patient Records', 'open the staff patient-record tab');
+    await waitForText(recepBrowser, 'Search patient records');
+    setValue(recepBrowser, patientRecordSearch(recepBrowser), localPhone);
+    press(recepBrowser, 'Search', 'search patient records by phone');
+    const resultButton = await waitForButton(recepBrowser, (button) => button.textContent.includes(PATIENT_NAME), 'open a phone search result');
+    resultButton.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(recepBrowser, 'Unlinked legacy appointments');
+    await waitForText(recepBrowser, 'Contact details only');
+    assert.ok(textOf(recepBrowser).includes(PATIENT_NAME), 'record detail shows the patient name');
+    assert.ok(textOf(recepBrowser).includes(FIXTURE_PHONE(1)), 'record detail shows the phone number');
+
+    recepBrowser.window.confirm = () => true;
+    press(recepBrowser, 'Confirm link', 'confirm reviewed historical appointment match');
+    let linkedHistory;
+    const linkDeadline = Date.now() + 5_000;
+    do {
+      linkedHistory = await service.from('appointments').select('patient_record_id').eq('id', bookedAppointmentId).single();
+      assert.ifError(linkedHistory.error);
+      if (linkedHistory.data.patient_record_id === originalRecordId) break;
+      await tick(25);
+    } while (Date.now() < linkDeadline);
+    assert.equal(linkedHistory.data.patient_record_id, originalRecordId, 'legacy history links only after staff confirmation');
+    const restoredPhone = await service.from('appointments').update({ phone: appointmentBefore.data.phone }).eq('id', bookedAppointmentId);
+    assert.ifError(restoredPhone.error);
+
+    // An online booking with the same phone and a different name creates a
+    // separate record and a pending candidate review, never an auto-merge.
+    const anon = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const listing = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: targetDay });
+    assert.ifError(listing.error);
+    assert.ok(listing.data.slots.length > 1, 'fixture schedule has another synthetic booking slot');
+    const ambiguousName = `Ambiguous Patient ${RUN_TAG}`;
+    const ambiguousBooking = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: listing.data.slots[1].start,
+      p_full_name: ambiguousName, p_phone: FIXTURE_PHONE(1), p_email: null, p_notes: null,
+    });
+    assert.ifError(ambiguousBooking.error);
+    assert.equal(ambiguousBooking.data.ok, true);
+    const newAppointment = await service.from('appointments').select('patient_record_id').eq('id', ambiguousBooking.data.id).single();
+    assert.ifError(newAppointment.error);
+    assert.notEqual(newAppointment.data.patient_record_id, originalRecordId, 'ambiguous booking has its own record');
+    const pendingReview = await service.from('patient_candidate_reviews').select('id,status').eq('patient_record_id', newAppointment.data.patient_record_id).eq('candidate_patient_record_id', originalRecordId).single();
+    assert.ifError(pendingReview.error);
+    assert.equal(pendingReview.data.status, 'pending', 'ambiguous candidate is visible to receptionists');
+
+    setValue(recepBrowser, patientRecordSearch(recepBrowser), FIXTURE_PHONE(1));
+    press(recepBrowser, 'Search', 'search both records sharing the phone');
+    const ambiguousResult = await waitForButton(recepBrowser, (button) => button.textContent.includes(ambiguousName), 'explicitly select the new ambiguous record');
+    ambiguousResult.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(recepBrowser, 'Phone matches for review');
+    assert.ok(textOf(recepBrowser).includes(PATIENT_NAME), 'candidate identity is visible for staff review');
+    press(recepBrowser, 'Different person', 'dismiss ambiguity without merging');
+    await waitForText(recepBrowser, 'Phone matches for review', { absent: true });
+    const separateRecords = await service.from('patient_records').select('id').like('phone', `${PHONE_PREFIX}%`);
+    assert.ifError(separateRecords.error);
+    assert.ok(separateRecords.data.some((row) => row.id === originalRecordId));
+    assert.ok(separateRecords.data.some((row) => row.id === newAppointment.data.patient_record_id), 'the dismissed match remains a separate record');
+
+    const unmatchedName = `Receptionist Created ${RUN_TAG}`;
+    setValue(recepBrowser, patientRecordSearch(recepBrowser), unmatchedName);
+    press(recepBrowser, 'Search', 'search a patient with no existing record');
+    await waitForText(recepBrowser, 'No matching records.');
+    const createSummary = [...recepBrowser.window.document.querySelectorAll('summary')].find((summary) => summary.textContent.includes('Create patient record'));
+    assert.ok(createSummary, 'record creation section is rendered');
+    createSummary.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await tick(30);
+    const nameInput = createSummary.parentElement.querySelector('input:not([type]), input[type="text"]');
+    assert.ok(nameInput, 'patient name field is rendered');
+    setValue(recepBrowser, nameInput, unmatchedName);
+    setValue(recepBrowser, inputByType(recepBrowser, 'tel'), FIXTURE_PHONE(9));
+    press(recepBrowser, 'Create record', 'create a patient record after no match');
+    await waitForText(recepBrowser, 'Patient record created.');
+    const created = await service.from('patient_records').select('id,full_name').eq('phone', FIXTURE_PHONE(9)).single();
+    assert.ifError(created.error);
+    assert.equal(created.data.full_name, unmatchedName, 'the receptionist-created record is persisted');
+  });
+
   test('rendered receptionist completes an appointment (shared staff workflow)', async () => {
+    press(recepBrowser, 'Appointments', 'return to the receptionist appointment workflow');
+    await waitForText(recepBrowser, 'Patient Search');
+    setValue(recepBrowser, inputByType(recepBrowser, 'search'), '');
+    await waitForText(recepBrowser, PATIENT_NAME);
     const completedButton = fixtureRowButton(recepBrowser, 'Mark Completed', PATIENT_NAME);
     assert.ok(completedButton, 'the fixture row offers the Mark Completed action');
     assert.ok(completedButton.getAttribute('title') !== 'Call Patient');
@@ -864,6 +992,8 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
 
     const reads = await Promise.all([
       anon.from('appointments').select('id').like('phone', `${PHONE_PREFIX}%`),
+      anon.from('patient_records').select('id'),
+      anon.from('patient_candidate_reviews').select('id'),
       anon.from('staff_members').select('user_id'),
       anon.from('doctor_weekly_hours').select('id').eq('doctor_slug', DOCTOR),
       anon.from('schedule_exceptions').select('id').eq('doctor_slug', DOCTOR),
@@ -900,6 +1030,8 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
 
     const patientRead = await anon.from('appointments').select('*').like('phone', `${PHONE_PREFIX}%`);
     assert.ok(patientRead.error || patientRead.data.length === 0, 'a signed-up visitor cannot read patient data');
+    const patientRecordRead = await anon.from('patient_records').select('*');
+    assert.ok(patientRecordRead.error || patientRecordRead.data.length === 0, 'a signed-up visitor cannot read reusable patient records');
 
     const notStaff = await anon.rpc('is_clinic_administrator');
     assert.equal(notStaff.data, false, 'a visitor is not an administrator');
