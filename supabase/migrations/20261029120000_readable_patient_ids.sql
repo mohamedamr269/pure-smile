@@ -157,7 +157,7 @@ as $$
     cross join query
    where public.is_staff()
      and (
-       (query.normalized_phone <> '' and public.normalize_phone(patient.phone) like query.normalized_phone || '%')
+       (query.normalized_phone <> '' and public.normalize_phone(patient.phone) like '%' || query.normalized_phone || '%')
        or (query.text_query <> '' and patient.full_name ilike '%' || query.text_query || '%')
        or (query.text_query <> '' and coalesce(patient.email, '') ilike '%' || query.text_query || '%')
        or (query.id_query like 'P%'
@@ -179,8 +179,9 @@ as $$
             and patient.patient_code like 'P' || query.id_query || '%' then 2
        when query.normalized_phone <> '' and public.normalize_phone(patient.phone) = query.normalized_phone then 3
        when query.normalized_phone <> '' and public.normalize_phone(patient.phone) like query.normalized_phone || '%' then 4
-       when coalesce(patient.email, '') ilike query.text_query then 5
-       else 6
+       when query.normalized_phone <> '' and public.normalize_phone(patient.phone) like '%' || query.normalized_phone || '%' then 5
+       when coalesce(patient.email, '') ilike query.text_query then 6
+       else 7
      end,
      lower(patient.full_name)
    limit 50;

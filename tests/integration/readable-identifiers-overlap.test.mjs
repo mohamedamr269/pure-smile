@@ -363,19 +363,16 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
   });
 
   test('staff search finds partial readable Patient IDs with formatting tolerated', async () => {
-    // An explicitly provided, format-valid code survives the trigger (the
-    // server only generates one when it is missing) and is deterministic:
-    // the body mixes letters and digits, so the prefix-less ID-candidate
-    // rule always applies (a random generated body may hold only letters).
-    const explicitCode = 'PH7K2QX';
+    // Client values are ignored; identifiers are allocated by the database.
     const created = await service
       .from('patient_records')
-      .insert({ full_name: 'Searchable Patient', phone: FIXTURE_PHONE(24), email: null, patient_code: explicitCode })
+      .insert({ full_name: 'Searchable Patient', phone: FIXTURE_PHONE(24), email: null, patient_code: 'PH7K2QX' })
       .select('id, patient_code')
       .single();
     assert.ifError(created.error);
     const code = created.data.patient_code;
-    assert.equal(code, explicitCode, 'the provided code is kept verbatim');
+    assert.match(code, PATIENT_CODE);
+    assert.notEqual(code, 'PH7K2QX', 'the server ignores a caller-supplied Patient ID');
 
     const byExact = await staff.rpc('search_patient_records', { p_query: code });
     assert.ifError(byExact.error);
@@ -386,12 +383,14 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
     assert.ifError(byFormatted.error);
     assert.ok(byFormatted.data.some((r) => r.id === created.data.id), 'lowercase/dashed partial code still matches');
 
-    const byBody = await staff.rpc('search_patient_records', { p_query: code.slice(1) });
-    assert.ifError(byBody.error);
-    assert.ok(byBody.data.some((r) => r.id === created.data.id), 'prefix-less letters+digits fragment matches the P-prefixed code');
-
     const fullRow = byExact.data.find((r) => r.id === created.data.id);
     assert.equal(fullRow.patient_code, code, 'search results return the readable ID for display');
+
+    const phoneDigits = FIXTURE_PHONE(24).replace(/\D/g, '');
+    const middlePhoneFragment = phoneDigits.slice(3, 8);
+    const byMiddlePhone = await staff.rpc('search_patient_records', { p_query: middlePhoneFragment });
+    assert.ifError(byMiddlePhone.error);
+    assert.ok(byMiddlePhone.data.some((r) => r.id === created.data.id), 'normalized fragments inside a phone number match');
   });
 
   test('Patient IDs stay staff-facing: anonymous callers can never read or search them', async () => {
@@ -545,7 +544,7 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
     assert.equal(byReference.data.appointment.status, 'cancelled');
   });
 
-  test('DB boundary: duplicate readable identifiers are rejected with 23505', async () => {
+  test('DB boundary: readable identifiers are server-owned, immutable, and unique', async () => {
     const seeded = await service.from('patient_records')
       .insert({ full_name: 'Unique Seed', phone: FIXTURE_PHONE(36), email: null })
       .select('id, patient_code')
@@ -553,9 +552,14 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
     assert.ifError(seeded.error);
 
     const dupPatient = await service.from('patient_records')
-      .insert({ full_name: 'Dup Patient', phone: FIXTURE_PHONE(37), email: null, patient_code: seeded.data.patient_code });
-    assert.ok(dupPatient.error);
-    assert.equal(dupPatient.error.code, '23505', 'unique patient_code index rejects the duplicate');
+      .insert({ full_name: 'Dup Patient', phone: FIXTURE_PHONE(37), email: null, patient_code: seeded.data.patient_code })
+      .select('patient_code')
+      .single();
+    assert.ifError(dupPatient.error);
+    assert.notEqual(dupPatient.data.patient_code, seeded.data.patient_code, 'server generation ignores duplicate supplied codes');
+    const changedPatientCode = await service.from('patient_records')
+      .update({ patient_code: 'PZZZZZZ' }).eq('id', seeded.data.id);
+    assert.equal(changedPatientCode.error?.code, '23514', 'Patient IDs cannot be changed after creation');
 
     const day = addDays(cairoToday(), 25);
     const seededAppt = await service.from('appointments')
@@ -574,9 +578,12 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
       appointment_date: day, appointment_time: '11:00 AM', status: 'confirmed',
       starts_at: `${day}T09:00:00Z`, duration_minutes: 30, buffer_minutes: 10,
       booking_reference: seededAppt.data.booking_reference,
-    });
-    assert.ok(dupRef.error);
-    assert.equal(dupRef.error.code, '23505', 'unique booking_reference index rejects the duplicate');
+    }).select('booking_reference').single();
+    assert.ifError(dupRef.error);
+    assert.notEqual(dupRef.data.booking_reference, seededAppt.data.booking_reference, 'server generation ignores duplicate supplied references');
+    const changedReference = await service.from('appointments')
+      .update({ booking_reference: 'ZZZZZZZZ' }).eq('id', seededAppt.data.id);
+    assert.equal(changedReference.error?.code, '23514', 'Booking IDs cannot be changed after creation');
 
     const concurrentPatients = await Promise.all(Array.from({ length: 8 }, (_, i) =>
       service.from('patient_records')
