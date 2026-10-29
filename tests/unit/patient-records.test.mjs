@@ -6,6 +6,10 @@ import {
   validatePatientContact,
   isAmbiguousMatch,
   categorizeAppointments,
+  normalizeReadableIdQuery,
+  isPatientIdCandidate,
+  isBookingReferenceCandidate,
+  appointmentMatchesContactQuery,
 } from '../../src/lib/patientRecords.ts';
 
 describe('patient records unit tests (issue #15)', () => {
@@ -233,6 +237,77 @@ describe('patient records unit tests (issue #15)', () => {
       assert.equal(upcoming[0].id, '1');
       assert.equal(past.length, 1);
       assert.equal(past[0].id, '2');
+    });
+  });
+
+  describe('readable patient IDs (issue #25)', () => {
+    test('query cleaning strips separators and uppercases for readable-ID matching', () => {
+      assert.equal(normalizeReadableIdQuery('p-7kq 2xh'), 'P7KQ2XH');
+      assert.equal(normalizeReadableIdQuery('7kq2xh'), '7KQ2XH');
+      assert.equal(normalizeReadableIdQuery(''), '');
+    });
+
+    test('patient-ID candidate detection keeps phone and name fragments out', () => {
+      assert.equal(isPatientIdCandidate('P7KQ2X'), true, 'explicit P prefix is a patient-ID query');
+      assert.equal(isPatientIdCandidate('p 7kq'), true, 'lowercase/separated P prefix normalizes');
+      assert.equal(isPatientIdCandidate('7KQ2XH'), true, 'letters+digits mix without prefix still matches');
+      assert.equal(isPatientIdCandidate('01001234'), false, 'digit-only fragments stay phone searches');
+      assert.equal(isPatientIdCandidate('Ahmed Helmy'), false, 'letter-only fragments stay name searches');
+      assert.equal(isPatientIdCandidate('P'), false, 'a lone P is too broad to be a live patient-ID search');
+      assert.equal(isPatientIdCandidate(''), false);
+    });
+  });
+
+  describe('readable booking references (issue #26)', () => {
+    test('candidate detection covers live partial reference fragments', () => {
+      assert.equal(isBookingReferenceCandidate('7KQ2XH3M'), true);
+      assert.equal(isBookingReferenceCandidate('7kq2'), true, 'lowercase and short fragments stay live-searchable');
+      assert.equal(isBookingReferenceCandidate(''), false);
+      assert.equal(isBookingReferenceCandidate('7KQ2XH3M1234'), false, 'longer than the fixed reference length is not a reference');
+    });
+
+    test('roster filter matches partial booking references case-insensitively', () => {
+      const appointment = {
+        full_name: 'Mona Zaki',
+        phone: '01005551234',
+        email: 'mona@example.com',
+        booking_reference: '7KQ2XH3M',
+      };
+      assert.equal(appointmentMatchesContactQuery(appointment, '7kq2'), true);
+      assert.equal(appointmentMatchesContactQuery(appointment, 'H3M'), true);
+      assert.equal(appointmentMatchesContactQuery(appointment, 'ZZZZ'), false);
+    });
+  });
+
+  describe('appointment roster filter (issue #26; name/phone/email preserved)', () => {
+    const appointment = {
+      full_name: 'Mona Zaki',
+      phone: '+20 100 555 1234',
+      email: 'Mona@Example.com',
+      booking_reference: '7KQ2XH3M',
+    };
+
+    test('empty query matches everything', () => {
+      assert.equal(appointmentMatchesContactQuery(appointment, ''), true);
+      assert.equal(appointmentMatchesContactQuery(appointment, '   '), true);
+    });
+
+    test('name, raw, and normalized phone fragments match', () => {
+      assert.equal(appointmentMatchesContactQuery(appointment, 'mona'), true);
+      assert.equal(appointmentMatchesContactQuery(appointment, 'zaki m'), false);
+      assert.equal(appointmentMatchesContactQuery(appointment, '0100 555'), true, 'normalized phone containment');
+      assert.equal(appointmentMatchesContactQuery(appointment, '+20 100 555 1234'), true, 'raw phone containment');
+    });
+
+    test('e-mail fragments match', () => {
+      assert.equal(appointmentMatchesContactQuery(appointment, 'mona@example.com'), true);
+      assert.equal(appointmentMatchesContactQuery(appointment, '@example'), true);
+    });
+
+    test('appointments without a booking reference still filter by contact fields', () => {
+      const legacy = { full_name: 'Mona Zaki', phone: '01005551234', email: null, booking_reference: null };
+      assert.equal(appointmentMatchesContactQuery(legacy, 'mona'), true);
+      assert.equal(appointmentMatchesContactQuery(legacy, '7KQ'), false);
     });
   });
 });

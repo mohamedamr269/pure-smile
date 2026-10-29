@@ -8,8 +8,9 @@ import { supabase } from './supabase';
 import { validatePatientContact } from './patientRecords';
 import type { PatientRecord } from './patientRecords';
 
-export { categorizeAppointments, isAmbiguousMatch, normalizePhone, phonesMatch, validatePatientContact } from './patientRecords';
+export { appointmentMatchesContactQuery, categorizeAppointments, isAmbiguousMatch, normalizePhone, phonesMatch, validatePatientContact } from './patientRecords';
 export type { PatientCandidateReview, PatientRecord } from './patientRecords';
+export { isPatientIdCandidate, normalizeReadableIdQuery } from './patientRecords';
 
 export type SlotDay = {
   ok: boolean;
@@ -21,6 +22,8 @@ export type BookResult = {
   ok: boolean;
   code: string | null;
   id?: string;
+  /** Readable booking reference (issue #26), e.g. "7KQ2XH3M". */
+  booking_reference?: string;
 };
 
 export type Catalog = {
@@ -162,7 +165,7 @@ export async function staffCreateAppointment(input: {
   });
   if (error || !data) return { ok: false, code: 'unavailable' };
   const parsed = data as BookResult;
-  return { ok: Boolean(parsed.ok), code: parsed.code ?? null, id: parsed.id };
+  return { ok: Boolean(parsed.ok), code: parsed.code ?? null, id: parsed.id, booking_reference: parsed.booking_reference };
 }
 
 export async function staffUpdateAppointment(input: {
@@ -216,7 +219,7 @@ export async function bookAppointment(input: {
   });
   if (error || !data) return { ok: false, code: 'unavailable' };
   const parsed = data as BookResult;
-  return { ok: Boolean(parsed.ok), code: parsed.code ?? null, id: parsed.id };
+  return { ok: Boolean(parsed.ok), code: parsed.code ?? null, id: parsed.id, booking_reference: parsed.booking_reference };
 }
 
 // Fire-and-forget confirmation e-mail (optional, deployment-only). This must
@@ -241,6 +244,8 @@ export type SelfServiceInfo = {
   code: string | null;
   appointment: {
     id: string;
+    /** Readable booking reference (issue #26); equals a stable second bearer reference. */
+    booking_reference?: string;
     status: string;
     patient_name: string;
     doctor_slug: string;

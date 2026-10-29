@@ -191,7 +191,7 @@ export default function AppointmentSelfService() {
                 <dl className="space-y-3 text-sm mb-8">
                   <div className="flex justify-between gap-4">
                     <dt className="text-neutral-500">{bilingual(language, 'رقم الحجز', 'Booking ID')}</dt>
-                    <dd className="font-mono text-xs break-all text-right" data-testid="appointment-reference">{appt.id}</dd>
+                    <dd className="font-mono text-xs break-all text-right" data-testid="appointment-reference">{appt.booking_reference ?? appt.id}</dd>
                   </div>
                   <div className="flex justify-between">
                     <dt className="text-neutral-500">{bilingual(language, 'الاسم', 'Name')}</dt>

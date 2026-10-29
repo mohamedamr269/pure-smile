@@ -31,7 +31,8 @@ export type StaffAppointment = {
 type Props = {
   appointment?: StaffAppointment;
   onCancel: () => void;
-  onSaved: (appointmentId: string | null) => void;
+  /** Called after a save; new bookings carry the readable booking reference. */
+  onSaved: (booking: { id: string | null; bookingReference: string | null }) => void;
 };
 
 const localDateOf = (instant: string): string => new Intl.DateTimeFormat('en-CA', {
@@ -146,7 +147,7 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
     }
 
     setSaving(true);
-    let result: { ok: boolean; code: string | null; id?: string };
+    let result: { ok: boolean; code: string | null; id?: string; booking_reference?: string };
     if (appointment) {
       result = await staffUpdateAppointment({
           id: appointment.id,
@@ -173,7 +174,7 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
       setMessage(bookingCodeMessage(result.code, language));
       return;
     }
-    onSaved(appointment ? null : result.id ?? null);
+    onSaved(appointment ? { id: null, bookingReference: null } : { id: result.id ?? null, bookingReference: result.booking_reference ?? null });
   };
 
   return (
@@ -198,7 +199,7 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
               <>
                 {selectedPatient ? (
                   <div className="flex items-center justify-between rounded-lg bg-primary-50 p-3 text-sm" data-testid="selected-patient">
-                    <span>{selectedPatient.full_name} · {selectedPatient.phone}</span>
+                    <span>{bilingual(language, 'رقم المريض', 'Patient ID')}: <code className="select-all">{selectedPatient.patient_code}</code> · {selectedPatient.full_name} · {selectedPatient.phone}</span>
                     <button type="button" className="text-primary-700 underline" onClick={() => setSelectedPatient(null)}>{bilingual(language, 'تغيير', 'Change')}</button>
                   </div>
                 ) : (
@@ -209,7 +210,7 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
                       <button type="button" className="btn-outline text-sm" onClick={() => void searchPatients()} disabled={loading || !patientQuery.trim()}>{bilingual(language, 'بحث', 'Search')}</button>
                     </div>
                     {patientMatches.length > 0 && <ul className="max-h-36 space-y-1 overflow-y-auto" aria-label={bilingual(language, 'نتائج البحث', 'Patient matches')}>
-                      {patientMatches.map((patient) => <li key={patient.id}><button type="button" className="w-full rounded-lg border border-neutral-200 px-3 py-2 text-left text-sm hover:bg-neutral-50" onClick={() => { setSelectedPatient(patient); setPatientMatches([]); }}><span className="font-medium">{patient.full_name}</span><span className="ml-2 text-neutral-500">{patient.phone}</span></button></li>)}
+                      {patientMatches.map((patient) => <li key={patient.id}><button type="button" className="w-full rounded-lg border border-neutral-200 px-3 py-2 text-left text-sm hover:bg-neutral-50" onClick={() => { setSelectedPatient(patient); setPatientMatches([]); }}><span className="font-medium">{patient.full_name}</span><span className="ml-2 text-neutral-500">{bilingual(language, 'رقم المريض', 'Patient ID')}: <code className="select-all">{patient.patient_code}</code> · {patient.phone}</span></button></li>)}
                     </ul>}
                   </>
                 )}
