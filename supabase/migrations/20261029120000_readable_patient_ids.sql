@@ -133,12 +133,12 @@ create trigger patient_records_patient_code_immutable
   execute function public.prevent_patient_code_change();
 
 -- Staff search gains live partial Patient ID lookup alongside phone, name,
--- and e-mail. A query fragment counts as a patient-ID candidate only when
--- it cannot be a phone fragment (digits only) or a name (letters only):
---   * it starts with the P prefix (users may type "P7KQ", "p-7kq-2xh");
---   * or it mixes letters and digits (a bare "7KQ2X" without the prefix).
--- Phone normalization, phone-prefix ranking, name and e-mail behavior are
--- unchanged; never auto-merging anything remains the rule (issue #15).
+-- and e-mail. IDs match either by prefix (including a typed P) or by an
+-- internal fragment of at least three alphanumeric characters; that supports
+-- fragments containing only letters or digits while keeping one-character
+-- searches from flooding the staff results. Phone searches match normalized
+-- digit fragments anywhere in the number. Ambiguous records remain explicit;
+-- never auto-merging anything remains the rule (issue #15).
 create or replace function public.search_patient_records(p_query text)
 returns setof public.patient_records
 language sql
@@ -168,6 +168,8 @@ as $$
            and not (query.id_query like 'P%')
            and length(query.id_query) between 3 and 7
            and patient.patient_code like 'P' || query.id_query || '%')
+       or (length(query.id_query) between 3 and 7
+           and patient.patient_code like '%' || query.id_query || '%')
      )
    order by
      case
@@ -177,11 +179,13 @@ as $$
        when query.id_query ~ '[0-9]' and query.id_query ~ '[A-Z]'
             and length(query.id_query) between 3 and 7
             and patient.patient_code like 'P' || query.id_query || '%' then 2
-       when query.normalized_phone <> '' and public.normalize_phone(patient.phone) = query.normalized_phone then 3
-       when query.normalized_phone <> '' and public.normalize_phone(patient.phone) like query.normalized_phone || '%' then 4
-       when query.normalized_phone <> '' and public.normalize_phone(patient.phone) like '%' || query.normalized_phone || '%' then 5
-       when coalesce(patient.email, '') ilike query.text_query then 6
-       else 7
+       when length(query.id_query) between 3 and 7
+            and patient.patient_code like '%' || query.id_query || '%' then 3
+       when query.normalized_phone <> '' and public.normalize_phone(patient.phone) = query.normalized_phone then 4
+       when query.normalized_phone <> '' and public.normalize_phone(patient.phone) like query.normalized_phone || '%' then 5
+       when query.normalized_phone <> '' and public.normalize_phone(patient.phone) like '%' || query.normalized_phone || '%' then 6
+       when coalesce(patient.email, '') ilike query.text_query then 7
+       else 8
      end,
      lower(patient.full_name)
    limit 50;

@@ -383,6 +383,11 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
     assert.ifError(byFormatted.error);
     assert.ok(byFormatted.data.some((r) => r.id === created.data.id), 'lowercase/dashed partial code still matches');
 
+    const internalFragment = code.slice(2, 6);
+    const byInternalFragment = await staff.rpc('search_patient_records', { p_query: internalFragment });
+    assert.ifError(byInternalFragment.error);
+    assert.ok(byInternalFragment.data.some((r) => r.id === created.data.id), 'an internal Patient ID fragment matches');
+
     const fullRow = byExact.data.find((r) => r.id === created.data.id);
     assert.equal(fullRow.patient_code, code, 'search results return the readable ID for display');
 
