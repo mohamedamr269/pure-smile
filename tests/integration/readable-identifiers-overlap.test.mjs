@@ -33,6 +33,7 @@
 //   SUPABASE_TEST_URL            e.g. http://127.0.0.1:54321 (`supabase start`)
 //   SUPABASE_TEST_SERVICE_KEY    the stack's service key
 //   SUPABASE_TEST_ANON_KEY       the stack's anon key
+//   SUPABASE_TEST_DB_URL         optional loopback Postgres URL (migration backfill test)
 //   SUPABASE_TEST_STAFF_PASSWORD password for the staff user the suite creates
 //
 // Missing configuration reports skipped tests — never a silent pass.
@@ -41,11 +42,17 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 
 const URL = process.env.SUPABASE_TEST_URL;
 const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
 const ANON_KEY = process.env.SUPABASE_TEST_ANON_KEY;
+const DB_URL = process.env.SUPABASE_TEST_DB_URL;
 const STAFF_PASSWORD = process.env.SUPABASE_TEST_STAFF_PASSWORD ?? 'test-staff-password-1';
 
 const STACK_HOST = (() => {
@@ -56,6 +63,15 @@ const STACK_HOST = (() => {
   }
 })();
 const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(STACK_HOST);
+
+const DB_HOST = (() => {
+  try {
+    return new globalThis.URL(DB_URL ?? 'about:blank').hostname;
+  } catch {
+    return 'invalid';
+  }
+})();
+const dbLoopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(DB_HOST);
 
 const tested = Boolean(URL && SERVICE_KEY && ANON_KEY) && loopback;
 
@@ -96,6 +112,35 @@ const slotAt = (listing, baseStart, minutesAhead) =>
 const PATIENT_CODE = /^P[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{6}$/;
 const BOOKING_REFERENCE = /^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const runLocalSql = (sql) => {
+  assert.ok(DB_URL && dbLoopback, 'SUPABASE_TEST_DB_URL must point to an isolated loopback Supabase database');
+  const tempDir = mkdtempSync(join(tmpdir(), 'clinic-migration-test-'));
+  const sqlFile = join(tempDir, 'query.sql');
+  writeFileSync(sqlFile, sql, 'utf8');
+  try {
+    execFileSync('npx', [
+      'supabase', 'db', 'query', '--db-url', encodeURIComponent(DB_URL), '--file', sqlFile,
+    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
+  } catch {
+    throw new Error('Supabase local SQL test command failed; output omitted to avoid exposing the database URL.');
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+};
+
+const runLocalSqlFile = (sqlFile) => {
+  assert.ok(DB_URL && dbLoopback, 'SUPABASE_TEST_DB_URL must point to an isolated loopback Supabase database');
+  try {
+    execFileSync('npx', [
+      'supabase', 'db', 'query', '--db-url', encodeURIComponent(DB_URL), '--file', sqlFile,
+    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
+  } catch {
+    throw new Error('Supabase local migration command failed; output omitted to avoid exposing the database URL.');
+  }
+};
+
+const migrationPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../supabase/migrations/20261029120000_readable_patient_ids.sql');
 
 const describeHelper = tested ? describe : describe.skip;
 
@@ -360,6 +405,51 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
 
     const codes = new Set([created.record.patient_code, directRow.patient_code, rec.data.patient_code]);
     assert.equal(codes.size, 3, 'allocated Patient IDs are unique');
+  });
+
+  test('patient ID migration backfills records that predate the migration', { skip: !DB_URL }, async () => {
+    const record = await service.from('patient_records')
+      .insert({ full_name: 'Legacy Patient ID Backfill', phone: FIXTURE_PHONE(26), email: null })
+      .select('id, patient_code')
+      .single();
+    assert.ifError(record.error);
+
+    try {
+      runLocalSql(`
+        ALTER TABLE public.patient_records ALTER COLUMN patient_code DROP NOT NULL;
+        DROP TRIGGER IF EXISTS patient_records_patient_code_immutable ON public.patient_records;
+        ALTER TABLE public.patient_records DISABLE TRIGGER patient_records_ensure_code;
+        UPDATE public.patient_records SET patient_code = NULL WHERE id = '${record.data.id}';
+        ALTER TABLE public.patient_records ENABLE TRIGGER patient_records_ensure_code;
+      `);
+
+      const legacyState = await service.from('patient_records')
+        .select('patient_code')
+        .eq('id', record.data.id)
+        .single();
+      assert.ifError(legacyState.error);
+      assert.equal(legacyState.data.patient_code, null, 'fixture is genuinely missing an ID before migration');
+
+      runLocalSqlFile(migrationPath);
+
+      const backfilled = await service.from('patient_records')
+        .select('id, patient_code')
+        .eq('id', record.data.id)
+        .single();
+      assert.ifError(backfilled.error);
+      assert.match(backfilled.data.patient_code, PATIENT_CODE, 'the migration assigns a valid Patient ID to an existing row');
+    } finally {
+      runLocalSql(`
+        ALTER TABLE public.patient_records DISABLE TRIGGER USER;
+        UPDATE public.patient_records
+           SET patient_code = COALESCE(patient_code, public.generate_patient_code())
+         WHERE id = '${record.data.id}';
+        ALTER TABLE public.patient_records ALTER COLUMN patient_code SET NOT NULL;
+        ALTER TABLE public.patient_records ENABLE TRIGGER USER;
+      `);
+      const cleanup = await service.from('patient_records').delete().eq('id', record.data.id);
+      assert.ifError(cleanup.error);
+    }
   });
 
   test('staff search finds partial readable Patient IDs with formatting tolerated', async () => {
