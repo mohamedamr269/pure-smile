@@ -268,7 +268,9 @@ export default function Booking() {
 
       // Reservation confirmed immediately! Show success without waiting for
       // email (the followup resolves independently whenever it settles).
-      setAppointmentReference(outcome.appointmentId);
+      // Prefer the readable booking reference (#26); the UUID remains valid
+      // wherever the server did not hand back a reference.
+      setAppointmentReference(outcome.bookingReference ?? outcome.appointmentId);
       setSuccess(true);
       setSubmitting(false);
 

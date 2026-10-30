@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Calendar,
@@ -25,11 +25,11 @@ import { useLanguage, bilingual } from '../lib/language';
 import PageHero from '../components/PageHero';
 import StaffAppointmentWorkflow, { type StaffAppointment } from '../components/StaffAppointmentWorkflow';
 import {
+  appointmentMatchesContactQuery,
   categorizeAppointments,
   createPatientRecord,
   linkAppointmentToPatient,
   mergePatientRecords,
-  normalizePhone,
   phonesMatch,
   resolveCandidateReview,
   staffCancelAppointment,
@@ -105,6 +105,8 @@ type AppointmentRow = {
   needs_reconciliation: boolean;
   created_at: string;
   patient_record_id?: string | null;
+  /** Readable booking reference (issue #26). */
+  booking_reference?: string | null;
 };
 
 type PatientReviewRow = PatientCandidateReview & { candidate?: PatientRecord | null };
@@ -158,6 +160,7 @@ export default function Staff() {
   const [patientAppointments, setPatientAppointments] = useState<AppointmentRow[]>([]);
   const [patientReviews, setPatientReviews] = useState<PatientReviewRow[]>([]);
   const [patientSearchLoading, setPatientSearchLoading] = useState(false);
+  const patientSearchRequest = useRef(0);
   const [newPatientName, setNewPatientName] = useState('');
   const [newPatientPhone, setNewPatientPhone] = useState('');
   const [newPatientEmail, setNewPatientEmail] = useState('');
@@ -205,7 +208,7 @@ export default function Staff() {
   const [editDocImage, setEditDocImage] = useState('');
 
   // Status message
-  const [bannerMessage, setBannerMessage] = useState<{ type: 'success' | 'error'; text: string; appointmentId?: string | null } | null>(null);
+  const [bannerMessage, setBannerMessage] = useState<{ type: 'success' | 'error'; text: string; appointmentId?: string | null; bookingReference?: string | null } | null>(null);
 
   // Manual data refresh (the reload logic lives in the effect below).
   const [refreshTick, setRefreshTick] = useState(0);
@@ -345,25 +348,43 @@ export default function Staff() {
     setStaffInfo(null);
   };
 
-  const searchPatientRecords = async () => {
+  const searchPatientRecords = useCallback(async (query = recordQuery) => {
+    const requestId = ++patientSearchRequest.current;
     if (!supabase || !isStaffAuthorized) return;
-    const query = recordQuery.trim();
-    if (!query) {
+    const normalizedQuery = query.trim();
+    if (!normalizedQuery) {
       setPatientMatches([]);
+      setPatientSearchLoading(false);
       return;
     }
     setPatientSearchLoading(true);
     try {
-      const { data, error } = await supabase.rpc('search_patient_records', { p_query: query });
+      const { data, error } = await supabase.rpc('search_patient_records', { p_query: normalizedQuery });
       if (error) throw error;
+      if (requestId !== patientSearchRequest.current) return;
       setPatientMatches((data ?? []) as PatientRecord[]);
     } catch (err) {
+      if (requestId !== patientSearchRequest.current) return;
       console.error('Patient record search failed:', err);
       setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر البحث في سجلات المرضى.', 'Patient record search failed.') });
     } finally {
-      setPatientSearchLoading(false);
+      if (requestId === patientSearchRequest.current) setPatientSearchLoading(false);
     }
-  };
+  }, [recordQuery, isStaffAuthorized, language]);
+
+  useEffect(() => {
+    if (!isStaffAuthorized) return;
+    const query = recordQuery.trim();
+    if (!query) {
+      void searchPatientRecords('');
+      return;
+    }
+    const timer = window.setTimeout(() => void searchPatientRecords(query), 250);
+    return () => {
+      window.clearTimeout(timer);
+      patientSearchRequest.current += 1;
+    };
+  }, [isStaffAuthorized, recordQuery, searchPatientRecords]);
 
   const openPatientRecord = async (record: PatientRecord) => {
     if (!supabase) return;
@@ -781,19 +802,14 @@ export default function Staff() {
   const activeTab: typeof currentTab = isAdmin || currentTab === 'appointments' || currentTab === 'patients' ? currentTab : 'appointments';
 
   // Filtered appointments: status filter plus the patient search (name /
-  // phone / email). Phone comparison uses the shared normalizer so that a
-  // receptionist can search with either the local 0... or the +20... form
-  // and still find the matching appointment regardless of how it was stored.
+  // phone / email) plus partial booking reference (#26). Phone comparison
+  // uses the shared normalizer so that a receptionist can search with either
+  // the local 0... or the +20... form and still find the matching appointment
+  // regardless of how it was stored; reference fragments match by containment.
   const filteredAppointments = useMemo(() => {
-    const q = patientQuery.trim().toLowerCase();
-    const normQ = normalizePhone(q);
-    const matchesPatient = (a: AppointmentRow) =>
-      q.length === 0 ||
-      a.full_name.toLowerCase().includes(q) ||
-      (normQ !== '' && normalizePhone(a.phone).includes(normQ)) ||
-      a.phone.toLowerCase().includes(q) ||
-      (a.email ?? '').toLowerCase().includes(q);
-    return appointments.filter((a) => matchesPatient(a) && (statusFilter === 'all' || a.status === statusFilter));
+    return appointments.filter(
+      (a) => appointmentMatchesContactQuery(a, patientQuery) && (statusFilter === 'all' || a.status === statusFilter),
+    );
   }, [appointments, statusFilter, patientQuery]);
 
   // Filtered doctor hours and exceptions
@@ -836,7 +852,7 @@ export default function Staff() {
               ) : (
                 <AlertCircle className="w-4 h-4 flex-shrink-0" />
               )}
-              <span>{bannerMessage.text}{bannerMessage.appointmentId && <> · {bilingual(language, 'رقم الحجز', 'Booking ID')}: <code className="select-all" data-testid="staff-booking-reference">{bannerMessage.appointmentId}</code> <Link className="underline font-semibold" to={`/appointment/${bannerMessage.appointmentId}`}>{bilingual(language, 'تتبّع', 'Track')}</Link></>}</span>
+              <span>{bannerMessage.text}{(bannerMessage.bookingReference || bannerMessage.appointmentId) && <> · {bilingual(language, 'رقم الحجز', 'Booking ID')}: <code className="select-all" data-testid="staff-booking-reference">{bannerMessage.bookingReference ?? bannerMessage.appointmentId}</code> <Link className="underline font-semibold" to={`/appointment/${bannerMessage.bookingReference ?? bannerMessage.appointmentId}`}>{bilingual(language, 'تتبّع', 'Track')}</Link></>}</span>
             </div>
             <button
               onClick={() => setBannerMessage(null)}
@@ -1099,7 +1115,9 @@ export default function Staff() {
                 </div>
 
                 {/* Patient search (receptionist + administrator) over the
-                    staff-visible appointment roster. */}
+                    staff-visible appointment roster, including partial booking
+                    reference lookup (issue #26; #28's roster filters stay out
+                    of scope). */}
                 <div>
                   <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
                     {bilingual(language, 'بحث المريض', 'Patient Search')}
@@ -1110,8 +1128,8 @@ export default function Staff() {
                     onChange={(e) => setPatientQuery(e.target.value)}
                     placeholder={bilingual(
                       language,
-                      'ابحث باسم المريض أو رقم الهاتف أو البريد الإلكتروني…',
-                      'Search by patient name, phone, or e-mail…',
+                      'ابحث باسم المريض أو رقم الهاتف أو البريد الإلكتروني أو جزء من رقم الحجز…',
+                      'Search by patient name, phone, e-mail, or partial booking ID…',
                     )}
                     className="input-field text-sm"
                   />
@@ -1151,6 +1169,7 @@ export default function Staff() {
                               <div>{a.full_name}</div>
                               <div className="text-neutral-400 font-normal">{a.phone}</div>
                               {a.email && <div className="text-neutral-400 font-normal">{a.email}</div>}
+                              {a.booking_reference && <div className="text-neutral-400 font-normal">{bilingual(language, 'رقم الحجز', 'Booking ID')}: <code className="select-all">{a.booking_reference}</code></div>}
                               {a.needs_reconciliation && (
                                 <div
                                   className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-semibold max-w-full"
@@ -1241,14 +1260,15 @@ export default function Staff() {
                     key={appointmentWorkflow?.id ?? 'new-appointment'}
                     appointment={appointmentWorkflow || undefined}
                     onCancel={() => setAppointmentWorkflow(false)}
-                    onSaved={(appointmentId) => {
+                    onSaved={(booking) => {
                       setAppointmentWorkflow(false);
                       setBannerMessage({
                         type: 'success',
                         text: appointmentWorkflow
                           ? bilingual(language, 'تم حفظ التعديلات. تواصل مع المريض يدويًا.', 'Changes saved. Contact the patient manually.')
                           : bilingual(language, 'تم تأكيد الموعد. أعطِ المريض رقم الحجز لمتابعته.', 'Appointment confirmed. Share the booking ID with the patient.'),
-                        appointmentId,
+                        appointmentId: booking.id,
+                        bookingReference: booking.bookingReference,
                       });
                       refreshDashboard();
                     }}
@@ -1266,8 +1286,8 @@ export default function Staff() {
                       type="search"
                       value={recordQuery}
                       onChange={(event) => setRecordQuery(event.target.value)}
-                      placeholder={bilingual(language, 'رقم الهاتف أولاً، أو الاسم', 'Phone number first, or patient name')}
-                      aria-label={bilingual(language, 'بحث برقم الهاتف أو الاسم', 'Search by phone or name')}
+                      placeholder={bilingual(language, 'الهاتف، أو معرّف المريض، أو الاسم، أو البريد الإلكتروني', 'Phone, patient ID, name, or email')}
+                      aria-label={bilingual(language, 'بحث برقم الهاتف أو معرّف المريض أو الاسم أو البريد الإلكتروني', 'Search by phone, patient ID, name, or email')}
                       className="input-field text-sm flex-1"
                     />
                     <button className="btn-primary text-sm" disabled={patientSearchLoading || !recordQuery.trim()}>
@@ -1275,13 +1295,13 @@ export default function Staff() {
                       {bilingual(language, 'بحث', 'Search')}
                     </button>
                   </form>
-                  <p className="text-xs text-neutral-500">{bilingual(language, 'يتم عرض مطابقات الهاتف أولاً. اختر السجل صراحةً عند وجود أكثر من نتيجة.', 'Phone matches appear first. Select a record explicitly when several results match.')}</p>
+                  <p className="text-xs text-neutral-500">{bilingual(language, 'يُعرض تطابق معرّف المريض والهاتف أولاً. اختر السجل صراحةً عند وجود أكثر من نتيجة.', 'Patient ID and phone matches appear first. Select a record explicitly when several results match.')}</p>
                   {patientMatches.length > 0 && (
                     <ul className="divide-y divide-neutral-100 border border-neutral-200 rounded-xl" aria-label={bilingual(language, 'نتائج سجلات المرضى', 'Patient record results')}>
                       {patientMatches.map((record) => (
                         <li key={record.id}>
                           <button type="button" onClick={() => void openPatientRecord(record)} className="w-full text-left rtl:text-right p-3 hover:bg-neutral-50 flex items-center justify-between gap-3">
-                            <span><strong className="block text-sm text-neutral-900">{record.full_name}</strong><span className="text-xs text-neutral-500">{record.phone}{record.email ? ` · ${record.email}` : ''}</span></span>
+                            <span><strong className="block text-sm text-neutral-900">{record.full_name}</strong><span className="text-xs text-neutral-500">{bilingual(language, 'رقم المريض', 'Patient ID')}: <code className="select-all">{record.patient_code}</code> · {record.phone}{record.email ? ` · ${record.email}` : ''}</span></span>
                             <ChevronDown className="w-4 h-4 text-neutral-400 -rotate-90" />
                           </button>
                         </li>
@@ -1307,7 +1327,7 @@ export default function Staff() {
                 {selectedPatient && (
                   <section className="border-t border-neutral-200 pt-5 space-y-4" aria-label={bilingual(language, 'تفاصيل سجل المريض', 'Patient record details')}>
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div><h4 className="font-bold text-lg text-neutral-900">{selectedPatient.full_name}</h4><p className="text-sm text-neutral-600">{selectedPatient.phone}{selectedPatient.email ? ` · ${selectedPatient.email}` : ''}</p></div>
+                      <div><h4 className="font-bold text-lg text-neutral-900">{selectedPatient.full_name}</h4><p className="text-sm text-neutral-600">{bilingual(language, 'رقم المريض', 'Patient ID')}: <code className="select-all" data-testid="selected-patient-id">{selectedPatient.patient_code}</code> · {selectedPatient.phone}{selectedPatient.email ? ` · ${selectedPatient.email}` : ''}</p></div>
                       <span className="text-xs text-neutral-500">{bilingual(language, 'بيانات التواصل فقط', 'Contact details only')}</span>
                     </div>
 

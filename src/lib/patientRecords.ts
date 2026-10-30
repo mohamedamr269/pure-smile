@@ -3,6 +3,8 @@
 
 export type PatientRecord = {
   id: string;
+  /** Staff-facing readable Patient ID, e.g. "P7KQ2X" (issue #25). */
+  patient_code: string;
   full_name: string;
   phone: string;
   email: string | null;
@@ -136,4 +138,77 @@ export function categorizeAppointments<
   }
 
   return { upcoming, past };
+}
+
+// --- Readable identifier helpers (issues #25/#26) ---------------------------
+//
+// Patient IDs ("P7KQ2X") and booking references ("7KQ2XH3M") are generated
+// server-side from an alphabet without visually ambiguous characters
+// (no O/0, I/1/L). These pure helpers only classify staff search input so
+// client-side roster filtering behaves like the server RPCs.
+
+/**
+ * Uppercase alphanumeric fragment used for partial readable-ID matching
+ * (separators like spaces or dashes never carry meaning there).
+ */
+export function normalizeReadableIdQuery(query: string): string {
+  return (query || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * True when a staff query fragment should also be treated as a partial
+ * readable Patient ID. An explicit "P..." prefix qualifies; a bare fragment
+ * qualifies only when it mixes letters and digits (so digit-only phone
+ * fragments and letter-only name fragments stay their own searches).
+ */
+export function isPatientIdCandidate(query: string): boolean {
+  const id = normalizeReadableIdQuery(query);
+  if (id.length >= 2 && id.length <= 7 && id.startsWith('P')) return true;
+  return (
+    id.length >= 3 &&
+    id.length <= 7 &&
+    !id.startsWith('P') &&
+    /[0-9]/.test(id) &&
+    /[A-Z]/.test(id)
+  );
+}
+
+/**
+ * True when a staff query fragment should also be treated as a partial
+ * booking reference (2-8 cleaned characters is a sensible live-search
+ * fragment of the fixed 8-character reference).
+ */
+export function isBookingReferenceCandidate(query: string): boolean {
+  const id = normalizeReadableIdQuery(query);
+  return id.length >= 2 && id.length <= 8;
+}
+
+/**
+ * Receptionist appointment-roster filter (name / phone / e-mail, plus partial
+ * booking reference). Pure so the rendered panel behavior is unit-testable.
+ * Kept in lockstep with the panel's historic filter semantics: fragment
+ * containment for name/e-mail/raw phone, normalized-containment for phones,
+ * and plain containment for booking references.
+ */
+export function appointmentMatchesContactQuery(
+  appointment: {
+    full_name: string;
+    phone: string;
+    email?: string | null;
+    booking_reference?: string | null;
+  },
+  query: string,
+): boolean {
+  const q = (query ?? '').trim().toLowerCase();
+  if (q.length === 0) return true;
+  const normQ = normalizePhone(q);
+  const refQ = normalizeReadableIdQuery(query);
+  return (
+    appointment.full_name.toLowerCase().includes(q) ||
+    (normQ !== '' && normalizePhone(appointment.phone).includes(normQ)) ||
+    appointment.phone.toLowerCase().includes(q) ||
+    (appointment.email ?? '').toLowerCase().includes(q) ||
+    (isBookingReferenceCandidate(query) &&
+      (appointment.booking_reference ?? '').toUpperCase().includes(refQ))
+  );
 }

@@ -755,7 +755,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     const refCode = patientBrowser.window.document.querySelector('[data-testid="booking-reference"] code');
     assert.ok(refCode, 'booking ID is rendered on the confirmation card');
     bookedId = refCode.textContent.trim();
-    assert.match(bookedId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, 'booking ID is a valid UUID');
+    assert.match(bookedId, /^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$/, 'booking reference uses the readable alphabet');
 
     // Decode the reserved instant from the visible slot label.
     const m = slotLabel.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/);
@@ -841,7 +841,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     assert.ok(pageAfterReschedule.includes(DOCTOR_NAME), 'doctor name still visible after reschedule');
     assert.ok(pageAfterReschedule.includes(bookedId), 'booking ID still visible after reschedule');
 
-    const persisted = await service.from('appointments').select('status, starts_at').eq('id', bookedId).single();
+    const persisted = await service.from('appointments').select('status, starts_at').eq('booking_reference', bookedId).single();
     assert.ifError(persisted.error);
     assert.equal(persisted.data.status, 'confirmed');
     assert.notEqual(persisted.data.starts_at, reservedStart, 'persisted start time changed from original');
@@ -858,7 +858,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     assert.ok(pageAfterCancel.includes(PATIENT_NAME), 'patient name remains visible on cancelled appointment');
     assert.equal(findButton(patientBrowser, (b) => b.textContent.includes('Reschedule')).length, 0, 'reschedule button is absent once cancelled');
 
-    const persistedCancelled = await service.from('appointments').select('status').eq('id', bookedId).single();
+    const persistedCancelled = await service.from('appointments').select('status').eq('booking_reference', bookedId).single();
     assert.ifError(persistedCancelled.error);
     assert.equal(persistedCancelled.data.status, 'cancelled');
   });

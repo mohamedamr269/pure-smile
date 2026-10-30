@@ -68,6 +68,8 @@ export type BookingAttemptOutcome = {
   code: string | null;
   /** Reserved appointment id (null when refused). */
   appointmentId: string | null;
+  /** Readable booking reference (issue #26; null when refused or unknown). */
+  bookingReference: string | null;
   /**
    * True when the patient can fix the refusal by choosing another time
    * (conflict / outside_hours): the page should return to the time step and
@@ -115,19 +117,20 @@ export async function attemptBooking(options: AttemptBookingOptions): Promise<Bo
       onRetry?.();
     }
     return {
-      outcome: { confirmed: false, code, appointmentId: null, retryToTimeStep },
+      outcome: { confirmed: false, code, appointmentId: null, bookingReference: null, retryToTimeStep },
       emailFollowup: null,
     };
   }
 
   const appointmentId = result.id ?? null;
+  const bookingReference = result.booking_reference ?? null;
   const emailFollowup =
     input.email && appointmentId
       ? dispatchConfirmationEmail(send, appointmentId, emailBudgetMs)
       : null;
 
   return {
-    outcome: { confirmed: true, code: null, appointmentId, retryToTimeStep: false },
+    outcome: { confirmed: true, code: null, appointmentId, bookingReference, retryToTimeStep: false },
     emailFollowup,
   };
 }
