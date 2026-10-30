@@ -64,6 +64,14 @@ and settled decisions below; the glossary holds the complete term list.
   legacy appointments remain unmerged until staff reviews/confirms a match;
   public booking with an ambiguous phone match creates a separate record and
   surfaces a candidate review; anonymous visitors denied all read access.
+- **Issue #28 (filtered staff appointment roster)** — receptionists and
+  administrators share one server-side roster seam
+  (`staff_appointment_roster` RPC): the date window defaults to today in
+  Africa/Cairo, date range / doctor / status / partial search (Booking ID,
+  Patient ID, name, phone, e-mail) all combine at the database with bounded
+  pagination and a stable filtered total; the browser never receives full
+  appointment history to filter client-side. Status actions, staff RBAC, and
+  anonymous restrictions are unchanged.
 
 ## Code map
 
@@ -74,7 +82,10 @@ and settled decisions below; the glossary holds the complete term list.
 - `src/pages/Booking.tsx`, `src/pages/AppointmentSelfService.tsx` — patient
   flows; `src/pages/Staff.tsx` — staff scheduling panel (role-aware:
   receptionists render the shared appointment & patient workflow, administrators
-  the full administration set).
+  the full administration set); the appointments tab renders the filtered,
+  paged roster through `fetchStaffRoster` and opens
+  `src/components/StaffAppointmentDetail.tsx` for the per-appointment detail
+  (appointment + linked patient profile, existing staff actions reused).
 - `supabase/demo/setup-demo-clinic.mjs` — guarded operator provisioning of
   the showcase clinic, including the two showcase role accounts.
 - `supabase/migrations/` — server-authoritative schema, RPCs, RLS, grants.

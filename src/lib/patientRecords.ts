@@ -183,6 +183,37 @@ export function isBookingReferenceCandidate(query: string): boolean {
   return id.length >= 2 && id.length <= 8;
 }
 
+// --- Roster pagination helpers (issue #28) ----------------------------------
+
+/** Page size used by the staff appointment roster (server-bounded, 1..100). */
+export const STAFF_ROSTER_PAGE_SIZE = 20;
+
+/**
+ * Clamps a roster page index (0-based) into the valid range for a filtered
+ * total and page size. Pure so the rendered pager behavior is unit-testable:
+ * drilling past the last page (e.g. after filters shrink the result grid)
+ * snaps back to the final page instead of showing an empty gap.
+ */
+export function clampRosterPage(
+  page: number,
+  total: number,
+  pageSize: number = STAFF_ROSTER_PAGE_SIZE,
+): number {
+  const size = Math.max(1, Math.floor(pageSize) || 1);
+  const requested = Math.max(0, Math.floor(Number.isFinite(page) ? page : 0));
+  const lastPage = Math.max(0, Math.ceil(Math.max(0, Math.floor(total)) / size) - 1);
+  return Math.min(requested, lastPage);
+}
+
+/** Number of roster pages (>= 1) for a filtered total and page size. */
+export function rosterTotalPages(
+  total: number,
+  pageSize: number = STAFF_ROSTER_PAGE_SIZE,
+): number {
+  const size = Math.max(1, Math.floor(pageSize) || 1);
+  return Math.max(1, Math.ceil(Math.max(0, Math.floor(total)) / size));
+}
+
 /**
  * Receptionist appointment-roster filter (name / phone / e-mail, plus partial
  * booking reference). Pure so the rendered panel behavior is unit-testable.

@@ -5,12 +5,12 @@
 // rows directly. This module only marshals calls and shapes.
 
 import { supabase } from './supabase';
-import { validatePatientContact } from './patientRecords';
+import { validatePatientContact, STAFF_ROSTER_PAGE_SIZE } from './patientRecords';
 import type { PatientRecord } from './patientRecords';
 
 export { appointmentMatchesContactQuery, categorizeAppointments, isAmbiguousMatch, normalizePhone, phonesMatch, validatePatientContact } from './patientRecords';
 export type { PatientCandidateReview, PatientRecord } from './patientRecords';
-export { isPatientIdCandidate, normalizeReadableIdQuery } from './patientRecords';
+export { clampRosterPage, isPatientIdCandidate, normalizeReadableIdQuery, rosterTotalPages, STAFF_ROSTER_PAGE_SIZE } from './patientRecords';
 
 export type SlotDay = {
   ok: boolean;
@@ -301,6 +301,99 @@ export async function staffReschedule(
   });
   if (error || !data) return { ok: false, code: 'unavailable' };
   return { ok: Boolean(data.ok), code: data.code ?? null };
+}
+
+// --- Staff appointment roster (issue #28) ----------------------------------
+//
+// A single shared RPC seam for the receptionist and the administrator:
+// server-side filtering (Cairo-default date window, date range, doctor,
+// status) plus one live partial-search query (Booking ID, Patient ID, patient
+// name, phone, e-mail), sorted by appointment date/time and returned as
+// bounded server pages with the exact filtered total.
+
+export type StaffRosterStatusFilter =
+  | 'all'
+  | 'pending'
+  | 'confirmed'
+  | 'cancelled'
+  | 'completed';
+
+export type StaffRosterSort = 'newest' | 'oldest';
+
+export type StaffRosterFilters = {
+  /** Cairo local dates (YYYY-MM-DD) when null; the server defaults to today. */
+  dateFrom: string | null;
+  dateTo: string | null;
+  /** True when the call intentionally ignores the date window. */
+  allDates: boolean;
+  /** Doctor slug; empty string means every doctor. */
+  doctor: string;
+  status: StaffRosterStatusFilter;
+  /** Live partial search fragment (trimmed by the server). */
+  query: string;
+  sort: StaffRosterSort;
+};
+
+export type StaffRosterRow = {
+  id: string;
+  /** Readable Booking ID (issue #26), e.g. "7KQ2XH3M". */
+  booking_reference: string;
+  /** Readable Patient ID (issue #25), or null for unlinked legacy rows. */
+  patient_code: string | null;
+  patient_record_id: string | null;
+  doctor: string;
+  doctor_l10n: { ar: string | null; en: string | null };
+  service: string;
+  service_l10n: { ar: string | null; en: string | null };
+  status: 'pending' | 'confirmed' | 'cancelled' | 'completed';
+  full_name: string;
+  phone: string;
+  email: string | null;
+  notes: string | null;
+  appointment_date: string;
+  appointment_time: string;
+  starts_at: string | null;
+  ends_at: string | null;
+  duration_minutes: number | null;
+  buffer_minutes: number | null;
+  needs_reconciliation: boolean;
+  created_at: string;
+};
+
+export type StaffRosterPage = {
+  ok: boolean;
+  code: string | null;
+  rows: StaffRosterRow[];
+  /** Exact count of appointments matching the filters, across all pages. */
+  total: number;
+};
+
+export async function fetchStaffRoster(
+  filters: StaffRosterFilters,
+  page: number,
+  pageSize: number = STAFF_ROSTER_PAGE_SIZE,
+): Promise<StaffRosterPage> {
+  const empty: StaffRosterPage = { ok: false, code: 'unavailable', rows: [], total: 0 };
+  if (!supabase) return empty;
+  const { data, error } = await supabase.rpc('staff_appointment_roster', {
+    p_date_from: filters.allDates ? null : filters.dateFrom,
+    p_date_to: filters.allDates ? null : filters.dateTo,
+    p_doctor: filters.doctor || null,
+    p_status: filters.status === 'all' ? null : filters.status,
+    p_query: filters.query || null,
+    p_sort: filters.sort,
+    p_limit: pageSize,
+    p_offset: Math.max(0, Math.floor(page)) * pageSize,
+    p_all_dates: filters.allDates,
+  });
+  if (error || !data) return { ...empty, code: error?.code ?? 'unavailable' };
+  const parsed = data as StaffRosterPage;
+  return {
+    ok: Boolean(parsed.ok),
+    code: parsed.code ?? null,
+    rows: Array.isArray(parsed.rows) ? parsed.rows : [],
+    total: Number.isFinite(parsed.total) ? parsed.total : 0,
+  };
 }
 
 // --- Small display helpers -------------------------------------------------
