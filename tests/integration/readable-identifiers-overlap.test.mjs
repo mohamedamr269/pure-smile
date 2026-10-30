@@ -43,9 +43,8 @@ import assert from 'node:assert/strict';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 
@@ -72,6 +71,20 @@ const DB_HOST = (() => {
   }
 })();
 const dbLoopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(DB_HOST);
+
+const supabaseConfigPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../supabase/config.toml');
+const supabaseConfig = readFileSync(supabaseConfigPath, 'utf8');
+const supabaseProjectId = supabaseConfig.match(/^project_id\s*=\s*"([^"]+)"/m)?.[1];
+const configSectionPort = (section) => {
+  const sectionStart = supabaseConfig.indexOf(`[${section}]`);
+  if (sectionStart < 0) return null;
+  const nextSectionStart = supabaseConfig.indexOf('\n[', sectionStart + section.length + 2);
+  const sectionText = supabaseConfig.slice(sectionStart, nextSectionStart < 0 ? undefined : nextSectionStart);
+  const port = sectionText?.match(/^port\s*=\s*(\d+)/m)?.[1];
+  return port ? Number(port) : null;
+};
+const supabaseApiPort = configSectionPort('api');
+const supabaseDbPort = configSectionPort('db');
 
 const tested = Boolean(URL && SERVICE_KEY && ANON_KEY) && loopback;
 
@@ -115,29 +128,22 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 const runLocalSql = (sql) => {
   assert.ok(DB_URL && dbLoopback, 'SUPABASE_TEST_DB_URL must point to an isolated loopback Supabase database');
-  const tempDir = mkdtempSync(join(tmpdir(), 'clinic-migration-test-'));
-  const sqlFile = join(tempDir, 'query.sql');
-  writeFileSync(sqlFile, sql, 'utf8');
+  assert.ok(supabaseProjectId && /^[A-Za-z0-9_-]+$/.test(supabaseProjectId), 'Supabase local project_id must be configured');
+  assert.ok(supabaseApiPort && supabaseDbPort, 'Supabase local API and database ports must be configured');
+  assert.equal(new globalThis.URL(URL).port, String(supabaseApiPort), 'SUPABASE_TEST_URL must target this local Supabase project');
+  assert.equal(new globalThis.URL(DB_URL).port, String(supabaseDbPort), 'SUPABASE_TEST_DB_URL must target this local Supabase project');
   try {
-    execFileSync('npx', [
-      'supabase', 'db', 'query', '--db-url', encodeURIComponent(DB_URL), '--file', sqlFile,
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
-  } catch {
-    throw new Error('Supabase local SQL test command failed; output omitted to avoid exposing the database URL.');
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
+    execFileSync('docker', [
+      'exec', '-i', `supabase_db_${supabaseProjectId}`, 'psql', '-U', 'supabase_admin', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1',
+    ], { encoding: 'utf8', input: sql, stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (error) {
+    throw new Error(`Supabase local SQL test command failed: ${String(error.stderr || error.message || '').trim()}`);
   }
 };
 
 const runLocalSqlFile = (sqlFile) => {
   assert.ok(DB_URL && dbLoopback, 'SUPABASE_TEST_DB_URL must point to an isolated loopback Supabase database');
-  try {
-    execFileSync('npx', [
-      'supabase', 'db', 'query', '--db-url', encodeURIComponent(DB_URL), '--file', sqlFile,
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
-  } catch {
-    throw new Error('Supabase local migration command failed; output omitted to avoid exposing the database URL.');
-  }
+  runLocalSql(readFileSync(sqlFile, 'utf8'));
 };
 
 const migrationPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../supabase/migrations/20261029120000_readable_patient_ids.sql');
