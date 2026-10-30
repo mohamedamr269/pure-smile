@@ -19,22 +19,30 @@ import {
   UserPlus,
   ChevronDown,
   Pencil,
+  Eye,
 } from 'lucide-react';
 import { supabase, isDemoMode } from '../lib/supabase';
 import { useLanguage, bilingual } from '../lib/language';
 import PageHero from '../components/PageHero';
 import StaffAppointmentWorkflow, { type StaffAppointment } from '../components/StaffAppointmentWorkflow';
+import StaffAppointmentDetail from '../components/StaffAppointmentDetail';
 import {
-  appointmentMatchesContactQuery,
+  cairoToday,
   categorizeAppointments,
+  clampRosterPage,
   createPatientRecord,
+  fetchStaffRoster,
   linkAppointmentToPatient,
   mergePatientRecords,
   phonesMatch,
   resolveCandidateReview,
+  rosterTotalPages,
   staffCancelAppointment,
+  STAFF_ROSTER_PAGE_SIZE,
   type PatientRecord,
   type PatientCandidateReview,
+  type StaffRosterFilters,
+  type StaffRosterRow,
 } from '../lib/onlineBooking';
 
 type StaffRole = 'receptionist' | 'administrator';
@@ -148,12 +156,25 @@ export default function Staff() {
   const [services, setServices] = useState<ServiceRow[]>([]);
   const [doctorServices, setDoctorServices] = useState<{ doctor_slug: string; service_slug: string }[]>([]);
 
-  // Search state near statusFilter (see appointments section).
-  // Appointments tab state
-  const [appointments, setAppointments] = useState<AppointmentRow[]>([]);
-  const [statusFilter, setStatusFilter] = useState<'all' | 'confirmed' | 'cancelled' | 'completed'>('all');
-  // Receptionist patient search: filters the roster by name/phone/email.
-  const [patientQuery, setPatientQuery] = useState('');
+  // Appointment roster (issue #28): server-filtered, sorted, and paged; the
+  // date window defaults to today in Africa/Cairo. No full history is
+  // fetched to the browser.
+  const [roster, setRoster] = useState<{ rows: StaffRosterRow[]; total: number }>({ rows: [], total: 0 });
+  const [rosterFilters, setRosterFilters] = useState<StaffRosterFilters & { page: number }>(() => ({
+    dateFrom: cairoToday(),
+    dateTo: cairoToday(),
+    allDates: false,
+    doctor: '',
+    status: 'all',
+    query: '',
+    sort: 'newest',
+    page: 0,
+  }));
+  const [rosterLoading, setRosterLoading] = useState(false);
+  const [rosterError, setRosterError] = useState<string | null>(null);
+  const [rosterDetail, setRosterDetail] = useState<StaffRosterRow | null>(null);
+  const [rosterBusy, setRosterBusy] = useState(false);
+  const rosterRequest = useRef(0);
   const [recordQuery, setRecordQuery] = useState('');
   const [patientMatches, setPatientMatches] = useState<PatientRecord[]>([]);
   const [selectedPatient, setSelectedPatient] = useState<PatientRecord | null>(null);
@@ -265,6 +286,8 @@ export default function Staff() {
   // doctors, services, and schedules; the RECEPTIONIST works the shared
   // patient/appointment workflow only (admin-only tables are additionally
   // invisible server-side via RLS — hiding them here is not the boundary).
+  // The roster itself never loads its full history here: it is fetched as
+  // bounded server pages by the dedicated roster effect below.
   useEffect(() => {
     if (!isStaffAuthorized) return;
 
@@ -274,11 +297,10 @@ export default function Staff() {
       setLoadingData(true);
       try {
         if (isAdmin) {
-          const [docRes, srvRes, dsRes, apptRes, whRes, exRes] = await Promise.all([
+          const [docRes, srvRes, dsRes, whRes, exRes] = await Promise.all([
             supabase.from('doctors').select('*').order('name_en'),
             supabase.from('services').select('*').order('name_en'),
             supabase.from('doctor_services').select('*'),
-            supabase.from('appointments').select('*').order('starts_at', { ascending: false, nullsFirst: false }),
             supabase.from('doctor_weekly_hours').select('*').order('weekday'),
             supabase.from('schedule_exceptions').select('*').order('exception_date', { ascending: false }),
           ]);
@@ -291,16 +313,20 @@ export default function Staff() {
           if (dsRes.data) setDoctorServices(dsRes.data);
           if (whRes.data) setWeeklyHours(whRes.data);
           if (exRes.data) setExceptions(exRes.data);
-          if (apptRes.data) setAppointments(apptRes.data);
           return;
         }
 
-        const apptRes = await supabase
-          .from('appointments')
-          .select('*')
-          .order('starts_at', { ascending: false, nullsFirst: false });
+        // Receptionists only need the doctor list for the roster's doctor
+        // filter; active profiles are publicly readable via RLS, so the
+        // filter options stay within the same read boundary as the patient
+        // booking catalog.
+        const docRes = await supabase
+          .from('doctors')
+          .select('slug, name_ar, name_en, specialty_ar, specialty_en, is_active')
+          .eq('is_active', true)
+          .order('name_en');
         if (cancelled) return;
-        if (apptRes.data) setAppointments(apptRes.data);
+        if (docRes.data) setDoctors(docRes.data);
       } catch (e) {
         console.error('Error loading dashboard data:', e);
         setBannerMessage({
@@ -317,6 +343,66 @@ export default function Staff() {
       cancelled = true;
     };
   }, [isStaffAuthorized, isAdmin, language, refreshTick]);
+
+  // ---------------- Appointment roster (issue #28) -------------------------
+  // One shared server-side seam for both staff roles: Cairo-default date
+  // window, date range, doctor, status, and the live partial search all
+  // combine server-side; results come back as bounded pages with the exact
+  // filtered total. Debounced so live typing does not hammer the database.
+  const loadRoster = useCallback(async (filters: StaffRosterFilters & { page: number }) => {
+    if (!supabase || !isStaffAuthorized) return;
+    const requestId = ++rosterRequest.current;
+    setRosterLoading(true);
+    try {
+      const page = await fetchStaffRoster(filters, filters.page, STAFF_ROSTER_PAGE_SIZE);
+      if (requestId !== rosterRequest.current) return;
+      if (!page.ok) {
+        setRosterError(
+          page.code === 'forbidden'
+            ? bilingual(language, 'غير مصرح لك برؤية قائمة المواعيد.', 'You are not authorized to view the appointment roster.')
+            : bilingual(language, 'تعذر تحميل قائمة المواعيد.', 'Failed to load the appointment roster.'),
+        );
+        return;
+      }
+      // Snapping back into the valid page range keeps the pager honest when
+      // filters shrink the result grid between fetches.
+      const clampedPage = clampRosterPage(filters.page, page.total, STAFF_ROSTER_PAGE_SIZE);
+      if (clampedPage !== filters.page) {
+        if (requestId !== rosterRequest.current) return;
+        setRosterFilters((prev) => ({ ...prev, page: clampedPage }));
+        return;
+      }
+      setRosterError(null);
+      setRoster({ rows: page.rows, total: page.total });
+    } catch (e) {
+      console.error('Error loading appointment roster:', e);
+      if (requestId !== rosterRequest.current) return;
+      setRosterError(bilingual(language, 'تعذر تحميل قائمة المواعيد.', 'Failed to load the appointment roster.'));
+    } finally {
+      if (requestId === rosterRequest.current) setRosterLoading(false);
+    }
+  }, [isStaffAuthorized, language]);
+
+  useEffect(() => {
+    if (!isStaffAuthorized) return;
+    const timer = window.setTimeout(() => void loadRoster(rosterFilters), 250);
+    return () => {
+      window.clearTimeout(timer);
+      rosterRequest.current += 1;
+    };
+  }, [isStaffAuthorized, loadRoster, rosterFilters, refreshTick]);
+
+  /** Merges filter changes and (unless the page is given) resets to page 0. */
+  const patchRosterFilters = useCallback(
+    (patch: Partial<StaffRosterFilters> & { page?: number }) => {
+      setRosterFilters((prev) => ({ ...prev, ...patch, page: patch.page ?? 0 }));
+    },
+    [],
+  );
+
+  const shiftRosterPage = useCallback((delta: -1 | 1) => {
+    setRosterFilters((prev) => ({ ...prev, page: Math.max(0, prev.page + delta) }));
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -457,6 +543,7 @@ export default function Staff() {
   // Appointment Status Update
   const updateAppointmentStatus = async (id: string, newStatus: 'confirmed' | 'cancelled' | 'completed') => {
     if (!supabase) return;
+    setRosterBusy(true);
     try {
       if (newStatus === 'cancelled') {
         const result = await staffCancelAppointment(id);
@@ -465,21 +552,26 @@ export default function Staff() {
         const { error } = await supabase.from('appointments').update({ status: newStatus }).eq('id', id);
         if (error) throw error;
       }
-      setAppointments((prev) =>
-        prev.map((a) => (a.id === id ? { ...a, status: newStatus } : a)),
-      );
+      setRoster((prev) => ({
+        total: prev.total,
+        rows: prev.rows.map((a) => (a.id === id ? { ...a, status: newStatus } : a)),
+      }));
+      setRosterDetail((prev) => (prev && prev.id === id ? { ...prev, status: newStatus } : prev));
       setBannerMessage({
         type: 'success',
         text: newStatus === 'cancelled'
           ? bilingual(language, 'تم إلغاء الموعد. تواصل مع المريض يدويًا لإبلاغه.', 'Appointment cancelled. Contact the patient manually.')
           : bilingual(language, `تم تحديث حالة الموعد إلى ${newStatus}.`, `Appointment updated to ${newStatus}.`),
       });
+      refreshDashboard();
     } catch (err) {
       console.error('Update appointment status error:', err);
       setBannerMessage({
         type: 'error',
         text: bilingual(language, 'فشل تحديث حالة الموعد.', 'Failed to update appointment status.'),
       });
+    } finally {
+      setRosterBusy(false);
     }
   };
 
@@ -801,16 +893,7 @@ export default function Staff() {
   // is redirected away from administration tabs even if role state changes.
   const activeTab: typeof currentTab = isAdmin || currentTab === 'appointments' || currentTab === 'patients' ? currentTab : 'appointments';
 
-  // Filtered appointments: status filter plus the patient search (name /
-  // phone / email) plus partial booking reference (#26). Phone comparison
-  // uses the shared normalizer so that a receptionist can search with either
-  // the local 0... or the +20... form and still find the matching appointment
-  // regardless of how it was stored; reference fragments match by containment.
-  const filteredAppointments = useMemo(() => {
-    return appointments.filter(
-      (a) => appointmentMatchesContactQuery(a, patientQuery) && (statusFilter === 'all' || a.status === statusFilter),
-    );
-  }, [appointments, statusFilter, patientQuery]);
+  const rosterTotalPagesLabel = rosterTotalPages(roster.total, STAFF_ROSTER_PAGE_SIZE);
 
   // Filtered doctor hours and exceptions
   const currentDoctorWeekly = useMemo(() => {
@@ -1087,12 +1170,14 @@ export default function Staff() {
                       {bilingual(language, 'حجز موعد جديد', 'New Appointment')}
                     </button>
                     <div className="flex items-center gap-1.5 bg-neutral-100 p-1 rounded-xl text-xs">
-                    {(['all', 'confirmed', 'cancelled', 'completed'] as const).map((s) => (
+                    {(['all', 'pending', 'confirmed', 'cancelled', 'completed'] as const).map((s) => (
                       <button
                         key={s}
-                        onClick={() => setStatusFilter(s)}
+                        type="button"
+                        data-testid={`roster-status-${s}`}
+                        onClick={() => patchRosterFilters({ status: s })}
                         className={`px-3 py-1.5 rounded-lg capitalize font-medium transition-all ${
-                          statusFilter === s
+                          rosterFilters.status === s
                             ? 'bg-white shadow text-neutral-900 font-semibold'
                             : 'text-neutral-500 hover:text-neutral-800'
                         }`}
@@ -1101,160 +1186,387 @@ export default function Staff() {
                           language,
                           s === 'all'
                             ? 'الكل'
-                            : s === 'confirmed'
-                              ? 'المؤكدة'
-                              : s === 'cancelled'
-                                ? 'الملغاة'
-                                : 'المكتملة',
+                            : s === 'pending'
+                              ? 'قيد الانتظار'
+                              : s === 'confirmed'
+                                ? 'المؤكدة'
+                                : s === 'cancelled'
+                                  ? 'الملغاة'
+                                  : 'المكتملة',
                           s,
                         )}
                       </button>
                     ))}
                     </div>
+                    <button
+                      type="button"
+                      data-testid="roster-sort"
+                      onClick={() => patchRosterFilters({ sort: rosterFilters.sort === 'newest' ? 'oldest' : 'newest' })}
+                      className="btn-outline text-xs py-2 px-3"
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      {bilingual(
+                        language,
+                        rosterFilters.sort === 'newest' ? 'الترتيب: الأحدث أولاً' : 'الترتيب: الأقدم أولاً',
+                        rosterFilters.sort === 'newest' ? 'Sort: Newest first' : 'Sort: Oldest first',
+                      )}
+                    </button>
                   </div>
                 </div>
 
-                {/* Patient search (receptionist + administrator) over the
-                    staff-visible appointment roster, including partial booking
-                    reference lookup (issue #26; #28's roster filters stay out
-                    of scope). */}
+                {/* Roster filters (issue #28): the Cairo-default date window,
+                    an optional date range, doctor, and status all combine
+                    server-side with one partial live search. Sizes are
+                    bounded by the RPC and pagination — the browser never
+                    filters the full appointment history. */}
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
+                      {bilingual(language, 'من تاريخ (افتراضيًا اليوم بتوقيت القاهرة)', 'From date (defaults to today, Cairo)')}
+                    </label>
+                    <input
+                      type="date"
+                      data-testid="roster-date-from"
+                      value={rosterFilters.dateFrom ?? ''}
+                      disabled={rosterFilters.allDates}
+                      onChange={(e) => patchRosterFilters({ dateFrom: e.target.value || null })}
+                      className="input-field text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
+                      {bilingual(language, 'إلى تاريخ', 'To date')}
+                    </label>
+                    <input
+                      type="date"
+                      data-testid="roster-date-to"
+                      value={rosterFilters.dateTo ?? ''}
+                      disabled={rosterFilters.allDates}
+                      min={rosterFilters.dateFrom ?? undefined}
+                      onChange={(e) => patchRosterFilters({ dateTo: e.target.value || null })}
+                      className="input-field text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
+                      {bilingual(language, 'الطبيب', 'Doctor')}
+                    </label>
+                    <select
+                      data-testid="roster-doctor-filter"
+                      value={rosterFilters.doctor}
+                      onChange={(e) => patchRosterFilters({ doctor: e.target.value })}
+                      className="input-field text-sm"
+                    >
+                      <option value="">{bilingual(language, 'كل الأطباء', 'All doctors')}</option>
+                      {doctors.map((d) => (
+                        <option key={d.slug} value={d.slug}>
+                          {english ? d.name_en : d.name_ar}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex items-end gap-2">
+                    <button
+                      type="button"
+                      data-testid="roster-all-dates"
+                      onClick={() => patchRosterFilters({ allDates: !rosterFilters.allDates })}
+                      aria-pressed={rosterFilters.allDates}
+                      className={`btn-outline text-xs py-2 px-3 ${rosterFilters.allDates ? 'font-semibold border-primary-400 text-primary-700' : ''}`}
+                    >
+                      <Calendar className="w-3.5 h-3.5" />
+                      {bilingual(language, 'كل التواريخ', 'All dates')}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live partial search (issue #28): Booking ID, Patient ID,
+                    patient name, phone, e-mail — no submit button; the
+                    debounced effect reaches the database seam directly. */}
                 <div>
                   <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
-                    {bilingual(language, 'بحث المريض', 'Patient Search')}
+                    {bilingual(language, 'بحث فوري (بدون زر)', 'Live search (no submit button)')}
                   </label>
                   <input
                     type="search"
-                    value={patientQuery}
-                    onChange={(e) => setPatientQuery(e.target.value)}
+                    data-testid="roster-search"
+                    value={rosterFilters.query}
+                    onChange={(e) => patchRosterFilters({ query: e.target.value })}
                     placeholder={bilingual(
                       language,
-                      'ابحث باسم المريض أو رقم الهاتف أو البريد الإلكتروني أو جزء من رقم الحجز…',
-                      'Search by patient name, phone, e-mail, or partial booking ID…',
+                      'جزء من رقم الحجز أو رقم المريض (P…) أو اسم المريض أو الهاتف أو البريد الإلكتروني…',
+                      'Partial booking ID, patient ID (P…), patient name, phone, or e-mail…',
                     )}
                     className="input-field text-sm"
                   />
-                  {patientQuery.trim() !== '' && (
-                    <p className="text-xs text-neutral-500 mt-1.5">
-                      {filteredAppointments.length === 0
-                        ? bilingual(language, 'لا يوجد مريض مطابق.', 'No matching patients.')
-                        : bilingual(
-                            language,
-                            `${filteredAppointments.length} موعد مطابق.`,
-                            `${filteredAppointments.length} matching appointment(s).`,
-                          )}
-                    </p>
-                  )}
+                  <p className="text-xs text-neutral-500 mt-1.5">
+                    {bilingual(
+                      language,
+                      'يتم البحث تلقائيًا أثناء الكتابة: رقم حجز جزئي، رقم مريض جزئي، اسم، هاتف (بأي تنسيق مع +20 أو 0)، أو بريد إلكتروني.',
+                      'Searching runs automatically while you type: partial booking ID, patient ID, name, phone (in +20 or 0 formats), or e-mail.',
+                    )}
+                  </p>
                 </div>
 
-                {filteredAppointments.length === 0 ? (
-                  <p className="text-center py-8 text-neutral-400 text-sm">
-                    {bilingual(language, 'لا توجد مواعيد مسجلة ضمن هذا التصنيف.', 'No appointments in this category.')}
-                  </p>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left rtl:text-right text-xs">
-                      <thead className="bg-neutral-50 text-neutral-500 uppercase font-semibold">
-                        <tr>
-                          <th className="p-3">{bilingual(language, 'المريض', 'Patient')}</th>
-                          <th className="p-3">{bilingual(language, 'التاريخ والوقت (القاهرة)', 'Date & Time')}</th>
-                          <th className="p-3">{bilingual(language, 'الطبيب والخدمة', 'Doctor & Service')}</th>
-                          <th className="p-3">{bilingual(language, 'الحالة', 'Status')}</th>
-                          <th className="p-3 text-center">{bilingual(language, 'إجراءات الموظف', 'Staff Actions')}</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-neutral-100">
-                        {filteredAppointments.map((a) => (
-                          <tr key={a.id} data-testid="appointment-row" data-appointment-id={a.id} className="hover:bg-neutral-50/80">
-                            <td className="p-3 font-medium text-neutral-900">
-                              <div>{a.full_name}</div>
-                              <div className="text-neutral-400 font-normal">{a.phone}</div>
-                              {a.email && <div className="text-neutral-400 font-normal">{a.email}</div>}
-                              {a.booking_reference && <div className="text-neutral-400 font-normal">{bilingual(language, 'رقم الحجز', 'Booking ID')}: <code className="select-all">{a.booking_reference}</code></div>}
-                              {a.needs_reconciliation && (
-                                <div
-                                  className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-semibold max-w-full"
-                                  title={bilingual(
-                                    language,
-                                    'موعد قديم لم يمكن ربطه إلكترونياً؛ راجعه مع إدارة العيادة قبل اعتماده.',
-                                    'Legacy appointment that could not be mapped automatically; review manually before trusting it.',
-                                  )}
-                                >
-                                  <AlertCircle className="w-3 h-3 flex-shrink-0" />
-                                  <span className="truncate">
-                                    {bilingual(
-                                      language,
-                                      'يحتاج مراجعة يدوية',
-                                      'Needs manual review',
-                                    )}
-                                  </span>
-                                </div>
-                              )}
-                            </td>
-                            <td className="p-3 text-neutral-700">
-                              <div className="font-semibold">{a.appointment_date}</div>
-                              <div>{a.appointment_time}</div>
-                            </td>
-                            <td className="p-3 text-neutral-700">
-                              <div className="font-medium text-neutral-900">{a.doctor}</div>
-                              <div className="text-neutral-500">{a.service}</div>
-                            </td>
-                            <td className="p-3">
-                              <span
-                                className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                                  a.status === 'confirmed'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : a.status === 'cancelled'
-                                      ? 'bg-red-100 text-red-800'
-                                      : a.status === 'completed'
-                                        ? 'bg-primary-100 text-primary-800'
-                                        : 'bg-amber-100 text-amber-800'
-                                }`}
-                              >
-                                {a.status}
-                              </span>
-                            </td>
-                            <td className="p-3">
-                              <div className="flex items-center justify-center gap-1.5">
-                                {a.status === 'confirmed' && (
-                                  <>
-                                    <button
-                                      onClick={() => setAppointmentWorkflow(a)}
-                                      title={bilingual(language, 'تعديل الموعد وبيانات المريض', 'Edit appointment and patient details')}
-                                      className="p-1.5 rounded-lg bg-primary-50 text-primary-700 hover:bg-primary-100"
-                                    >
-                                      <Pencil className="w-4 h-4" />
-                                    </button>
-                                    <button
-                                      onClick={() => updateAppointmentStatus(a.id, 'completed')}
-                                      title={bilingual(language, 'اكتمال الزيارة', 'Mark Completed')}
-                                      className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                                    >
-                                      <CheckCircle2 className="w-4 h-4" />
-                                    </button>
-                                    <button
-                                      onClick={() => updateAppointmentStatus(a.id, 'cancelled')}
-                                      title={bilingual(language, 'إلغاء الموعد', 'Cancel Appointment')}
-                                      className="p-1.5 rounded-lg bg-red-50 text-red-700 hover:bg-red-100"
-                                    >
-                                      <XCircle className="w-4 h-4" />
-                                    </button>
-                                  </>
-                                )}
-                                <a
-                                  href={`tel:${a.phone.replace(/[^+\d]/g, '')}`}
-                                  title={bilingual(language, 'اتصال بالمريض', 'Call Patient')}
-                                  className="p-1.5 rounded-lg bg-neutral-100 text-neutral-700 hover:bg-neutral-200"
-                                >
-                                  <Phone className="w-4 h-4" />
-                                </a>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                <p className="text-xs text-neutral-500 flex items-center gap-2">
+                  {rosterLoading && <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />}
+                  <span data-testid="roster-result-info">
+                    {rosterLoading && roster.rows.length === 0
+                      ? bilingual(language, 'جارٍ تحميل قائمة المواعيد...', 'Loading the appointment roster...')
+                      : rosterLoading
+                        ? bilingual(language, 'جارٍ تحديث القائمة...', 'Updating the roster...')
+                        : bilingual(
+                            language,
+                            `${roster.total} موعد مطابق للفلاتر الحالية.`,
+                            `${roster.total} appointment(s) match the current filters.`,
+                          )}
+                  </span>
+                </p>
+
+                {rosterError && (
+                  <div
+                    data-testid="roster-error"
+                    className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2"
+                    role="alert"
+                  >
+                    <span className="flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                      {rosterError}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="roster-retry"
+                      onClick={() => void loadRoster(rosterFilters)}
+                      className="btn-outline text-xs py-1.5 px-3 text-red-700 hover:border-red-200"
+                    >
+                      {bilingual(language, 'إعادة المحاولة', 'Retry')}
+                    </button>
                   </div>
                 )}
+
+                {rosterLoading && roster.rows.length === 0
+                  ? (
+                    <div className="text-center py-8 flex flex-col items-center justify-center gap-2" data-testid="roster-loading">
+                      <Loader2 className="w-6 h-6 text-primary-600 animate-spin" />
+                      <p className="text-neutral-500 text-sm">
+                        {bilingual(language, 'جارٍ تحميل مواعيد هذا التاريخ...', 'Loading this date\'s appointments...')}
+                      </p>
+                    </div>
+                  )
+                  : roster.rows.length === 0
+                    ? (
+                      <div className="text-center py-8 space-y-1" data-testid="roster-empty">
+                        <p className="text-neutral-400 text-sm">
+                          {bilingual(
+                            language,
+                            'لا توجد مواعيد مطابقة للفلاتر والبحث الحالي.',
+                            'No appointments match the current filters and search.',
+                          )}
+                        </p>
+                      </div>
+                    )
+                    : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left rtl:text-right text-xs">
+                          <thead className="bg-neutral-50 text-neutral-500 uppercase font-semibold">
+                            <tr>
+                              <th className="p-3">{bilingual(language, 'رقم الحجز', 'Booking ID')}</th>
+                              <th className="p-3">{bilingual(language, 'المريض', 'Patient')}</th>
+                              <th className="p-3">{bilingual(language, 'التاريخ والوقت (القاهرة)', 'Date & Time')}</th>
+                              <th className="p-3 hidden md:table-cell">{bilingual(language, 'الطبيب والخدمة', 'Doctor & Service')}</th>
+                              <th className="p-3">{bilingual(language, 'الحالة', 'Status')}</th>
+                              <th className="p-3 text-center">{bilingual(language, 'إجراءات الموظف', 'Staff Actions')}</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-neutral-100">
+                            {roster.rows.map((a) => (
+                              <tr
+                                key={a.id}
+                                data-testid="appointment-row"
+                                data-appointment-id={a.id}
+                                className="hover:bg-neutral-50/80 cursor-pointer"
+                                onClick={() => setRosterDetail(a)}
+                                title={bilingual(language, 'افتح تفاصيل الموعد', 'Open appointment details')}
+                              >
+                                <td className="p-3">
+                                  <code
+                                    className="select-all font-bold text-neutral-900 tracking-wider"
+                                    data-testid="row-booking-reference"
+                                  >
+                                    {a.booking_reference}
+                                  </code>
+                                  <div className="mt-0.5 text-neutral-400 font-normal">
+                                    <Eye className="w-3 h-3 inline -mt-0.5" />
+                                    {' '}
+                                    <span className="underline decoration-dotted">{bilingual(language, 'التفاصيل', 'Details')}</span>
+                                  </div>
+                                </td>
+                                <td className="p-3 font-medium text-neutral-900">
+                                  <div>{a.full_name}</div>
+                                  <div className="text-neutral-400 font-normal">{a.phone}</div>
+                                  {a.email && <div className="text-neutral-400 font-normal">{a.email}</div>}
+                                  {a.patient_code && (
+                                    <div className="text-neutral-500 font-normal">
+                                      {bilingual(language, 'رقم المريض', 'Patient ID')}: <code className="select-all">{a.patient_code}</code>
+                                    </div>
+                                  )}
+                                  {a.needs_reconciliation && (
+                                    <div
+                                      className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-semibold max-w-full"
+                                      title={bilingual(
+                                        language,
+                                        'موعد قديم لم يمكن ربطه إلكترونياً؛ راجعه مع إدارة العيادة قبل اعتماده.',
+                                        'Legacy appointment that could not be mapped automatically; review manually before trusting it.',
+                                      )}
+                                    >
+                                      <AlertCircle className="w-3 h-3 flex-shrink-0" />
+                                      <span className="truncate">
+                                        {bilingual(
+                                          language,
+                                          'يحتاج مراجعة يدوية',
+                                          'Needs manual review',
+                                        )}
+                                      </span>
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="p-3 text-neutral-700">
+                                  <div className="font-semibold">{a.appointment_date}</div>
+                                  <div>{a.appointment_time}</div>
+                                </td>
+                                <td className="p-3 text-neutral-700 hidden md:table-cell">
+                                  <div className="font-medium text-neutral-900">
+                                    {english ? a.doctor_l10n.en ?? a.doctor : a.doctor_l10n.ar ?? a.doctor}
+                                  </div>
+                                  <div className="text-neutral-500">
+                                    {english ? a.service_l10n.en ?? a.service : a.service_l10n.ar ?? a.service}
+                                  </div>
+                                </td>
+                                <td className="p-3">
+                                  <span
+                                    className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                                      a.status === 'confirmed'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : a.status === 'cancelled'
+                                          ? 'bg-red-100 text-red-800'
+                                          : a.status === 'completed'
+                                            ? 'bg-primary-100 text-primary-800'
+                                            : 'bg-amber-100 text-amber-800'
+                                    }`}
+                                  >
+                                    {bilingual(
+                                      language,
+                                      a.status === 'pending'
+                                        ? 'قيد الانتظار'
+                                        : a.status === 'confirmed'
+                                          ? 'مؤكدة'
+                                          : a.status === 'cancelled'
+                                            ? 'ملغاة'
+                                            : 'مكتملة',
+                                      a.status === 'pending'
+                                        ? 'Pending'
+                                        : a.status === 'confirmed'
+                                          ? 'Confirmed'
+                                          : a.status === 'cancelled'
+                                            ? 'Cancelled'
+                                            : 'Completed',
+                                    )}
+                                  </span>
+                                </td>
+                                <td className="p-3" onClick={(event) => event.stopPropagation()}>
+                                  <div className="flex items-center justify-center gap-1.5">
+                                    {a.status === 'confirmed' && (
+                                      <>
+                                        <button
+                                          onClick={() => setAppointmentWorkflow(a)}
+                                          title={bilingual(language, 'تعديل الموعد وبيانات المريض', 'Edit appointment and patient details')}
+                                          className="p-1.5 rounded-lg bg-primary-50 text-primary-700 hover:bg-primary-100"
+                                        >
+                                          <Pencil className="w-4 h-4" />
+                                        </button>
+                                        <button
+                                          onClick={() => updateAppointmentStatus(a.id, 'completed')}
+                                          title={bilingual(language, 'اكتمال الزيارة', 'Mark Completed')}
+                                          disabled={rosterBusy}
+                                          className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                                        >
+                                          <CheckCircle2 className="w-4 h-4" />
+                                        </button>
+                                        <button
+                                          onClick={() => updateAppointmentStatus(a.id, 'cancelled')}
+                                          title={bilingual(language, 'إلغاء الموعد', 'Cancel Appointment')}
+                                          disabled={rosterBusy}
+                                          className="p-1.5 rounded-lg bg-red-50 text-red-700 hover:bg-red-100 disabled:opacity-50"
+                                        >
+                                          <XCircle className="w-4 h-4" />
+                                        </button>
+                                      </>
+                                    )}
+                                    <button
+                                      onClick={() => setRosterDetail(a)}
+                                      title={bilingual(language, 'تفاصيل الموعد', 'Appointment details')}
+                                      className="p-1.5 rounded-lg bg-neutral-100 text-neutral-700 hover:bg-neutral-200"
+                                    >
+                                      <Eye className="w-4 h-4" />
+                                    </button>
+                                    <a
+                                      href={`tel:${a.phone.replace(/[^+\d]/g, '')}`}
+                                      title={bilingual(language, 'اتصال بالمريض', 'Call Patient')}
+                                      className="p-1.5 rounded-lg bg-neutral-100 text-neutral-700 hover:bg-neutral-200"
+                                    >
+                                      <Phone className="w-4 h-4" />
+                                    </a>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                {roster.total > STAFF_ROSTER_PAGE_SIZE && !rosterLoading && (
+                  <div className="flex flex-col sm:flex-row items-center justify-between gap-2 border-t border-neutral-100 pt-4">
+                    <button
+                      type="button"
+                      data-testid="roster-page-prev"
+                      onClick={() => shiftRosterPage(-1)}
+                      disabled={rosterFilters.page === 0}
+                      className="btn-outline text-xs py-2 px-3 disabled:opacity-40"
+                    >
+                      {bilingual(language, 'الصفحة السابقة', 'Previous page')}
+                    </button>
+                    <span data-testid="roster-pagination-info" className="text-xs text-neutral-500">
+                      {bilingual(
+                        language,
+                        `صفحة ${rosterFilters.page + 1} من ${rosterTotalPagesLabel} · ${roster.total} موعد`,
+                        `Page ${rosterFilters.page + 1} of ${rosterTotalPagesLabel} · ${roster.total} appointments`,
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="roster-page-next"
+                      onClick={() => shiftRosterPage(1)}
+                      disabled={rosterFilters.page + 1 >= rosterTotalPagesLabel}
+                      className="btn-outline text-xs py-2 px-3 disabled:opacity-40"
+                    >
+                      {bilingual(language, 'الصفحة التالية', 'Next page')}
+                    </button>
+                  </div>
+                )}
+
+                {rosterDetail && (
+                  <StaffAppointmentDetail
+                    appointment={rosterDetail}
+                    busy={rosterBusy}
+                    onClose={() => setRosterDetail(null)}
+                    onEdit={(appointment) => {
+                      setRosterDetail(null);
+                      setAppointmentWorkflow(appointment);
+                    }}
+                    onStatusChange={(id, status) => void updateAppointmentStatus(id, status)}
+                  />
+                )}
+
                 {appointmentWorkflow !== false && (
                   <StaffAppointmentWorkflow
                     key={appointmentWorkflow?.id ?? 'new-appointment'}

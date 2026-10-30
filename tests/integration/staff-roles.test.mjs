@@ -376,6 +376,23 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     return null;
   };
 
+  /**
+   * The shared roster is server-paged with a Cairo-today default window:
+   * fixtures booked on future days only render after the visible All dates
+   * toggle widens the grid (issue #28 control).
+   */
+  const ensureAllDates = async (browser, why) => {
+    const allDates = await waitForButton(
+      browser,
+      (button) => button.getAttribute('data-testid') === 'roster-all-dates',
+      why,
+    );
+    if (allDates.getAttribute('aria-pressed') !== 'true') {
+      allDates.dispatchEvent(new browser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    }
+    return allDates;
+  };
+
   /** The rendered panel tabs the current role actually offers. */
   const visibleTabs = (browser) =>
     [...browser.window.document.querySelectorAll('button')]
@@ -696,11 +713,20 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const deactivate = [...card.querySelectorAll('button')].find((button) => button.textContent.includes('Deactivate'));
     assert.ok(deactivate, 'the rendered profile offers a deactivate action');
     deactivate.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    let inactive = null;
+    const deactivateDeadline = Date.now() + 5_000;
+    while (Date.now() < deactivateDeadline) {
+      const result = await service.from('doctors').select('is_active')
+        .eq('slug', RENDERED_DOCTOR).single();
+      assert.ifError(result.error);
+      if (result.data.is_active === false) {
+        inactive = result.data;
+        break;
+      }
+      await tick(25);
+    }
+    assert.equal(inactive?.is_active, false, 'the rendered deactivate action persisted for this doctor');
     await waitForText(adminBrowser, 'Inactive (Not Bookable)');
-    const inactive = await service.from('doctors').select('is_active')
-      .eq('slug', RENDERED_DOCTOR).single();
-    assert.ifError(inactive.error);
-    assert.equal(inactive.data.is_active, false, 'the rendered deactivate action persisted');
 
     const anon = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
     const hiddenFromPublicCatalog = await anon.from('doctors').select('slug').eq('slug', RENDERED_DOCTOR);
@@ -817,33 +843,44 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     );
     assert.deepEqual(doctorManagementActions, [], 'doctor create/edit/deactivate controls are unavailable to the receptionist');
     assert.equal(recepBrowser.window.document.querySelector('[data-doctor-slug]'), null, 'doctor profile cards do not render for the receptionist');
-    // The patient search (receptionist workflow) is rendered.
-    await waitForText(recepBrowser, 'Patient Search');
+    // The shared server-paged appointment roster (issue #28) is rendered.
+    await waitForText(recepBrowser, 'Live search (no submit button)');
   });
 
   test('rendered receptionist searches the patient roster', async () => {
-    // The appointment book through the public RPC is on the roster.
-    await waitForText(recepBrowser, PATIENT_NAME);
+    // The appointment booked through the public RPC sits on targetDay
+    // (Cairo today + 3), outside the roster's server-side Cairo-today
+    // default window: the All dates toggle is the visible control
+    // that widens the grid to every date.
+    const allDatesButton = await waitForButton(
+      recepBrowser,
+      (button) => button.getAttribute('data-testid') === 'roster-all-dates',
+      'roster all-dates toggle',
+    );
+    if (allDatesButton.getAttribute('aria-pressed') !== 'true') {
+      allDatesButton.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    }
 
     // Search by the full unique name: the fixture row stays visible.
     setValue(recepBrowser, inputByType(recepBrowser, 'search'), PATIENT_NAME);
     await waitForText(recepBrowser, `${PATIENT_NAME.replace(/\s+/g, ' ').split(' ').at(-1)}`, { timeout: 5_000 });
-    await waitForText(recepBrowser, 'matching appointment(s)');
+    await waitForText(recepBrowser, 'appointment(s) match the current filters');
 
     // Searching with the local Egyptian form finds the same appointment even
     // though online booking stored its phone in +20 format.
     const localPhone = `0${FIXTURE_PHONE(1).replace(/\D/g, '').slice(2)}`;
     setValue(recepBrowser, inputByType(recepBrowser, 'search'), localPhone);
     await waitForText(recepBrowser, PATIENT_NAME);
-    assert.ok(!textOf(recepBrowser).includes('No matching patients.'), 'normalized phone search finds the international-format appointment');
+    assert.ok(!textOf(recepBrowser).includes('No appointments match the current filters and search.'), 'normalized phone search finds the international-format appointment');
 
     // A nonsense query matches nothing: the roster honestly reports it.
     setValue(recepBrowser, inputByType(recepBrowser, 'search'), `nobody-at-all-${RUN_TAG}`);
-    await waitForText(recepBrowser, 'No matching patients.');
+    await waitForText(recepBrowser, 'No appointments match the current filters and search.');
 
-    // Clearing the query restores the roster.
+    // Clearing the query restores the grid: the live result line reports
+    // the unfiltered (all-dates) count again.
     setValue(recepBrowser, inputByType(recepBrowser, 'search'), '');
-    await waitForText(recepBrowser, PATIENT_NAME);
+    await waitForText(recepBrowser, 'match the current filters');
   });
 
   test('rendered patient-record search, history, legacy link review, and ambiguous public booking', async () => {
@@ -1045,9 +1082,20 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
 
   test('rendered receptionist completes an appointment (shared staff workflow)', async () => {
     press(recepBrowser, 'Appointments', 'return to the receptionist appointment workflow');
-    await waitForText(recepBrowser, 'Patient Search');
-    setValue(recepBrowser, inputByType(recepBrowser, 'search'), '');
-    await waitForText(recepBrowser, PATIENT_NAME);
+    await waitForText(recepBrowser, 'Live search (no submit button)');
+    // Keep the widened window active (the booking sits on Cairo today + 3)
+    // and make the fixture row the only visible result: search-scoped rows
+    // cannot be displaced by other runs' rows on the shared stack.
+    const allDatesButton = await waitForButton(
+      recepBrowser,
+      (button) => button.getAttribute('data-testid') === 'roster-all-dates',
+      'roster all-dates toggle (before completing the fixture)',
+    );
+    if (allDatesButton.getAttribute('aria-pressed') !== 'true') {
+      allDatesButton.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    }
+    setValue(recepBrowser, inputByType(recepBrowser, 'search'), PATIENT_NAME);
+    await waitForText(recepBrowser, PATIENT_NAME, { timeout: 10_000 });
     const completedButton = fixtureRowButton(recepBrowser, 'Mark Completed', PATIENT_NAME);
     assert.ok(completedButton, 'the fixture row offers the Mark Completed action');
     assert.ok(completedButton.getAttribute('title') !== 'Call Patient');
@@ -1129,6 +1177,9 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     // administrator role as well as the receptionist.
     assert.ok(visibleTabs(adminBrowser).includes('Appointments'), 'the administrator retains the shared appointment workflow');
     press(adminBrowser, 'Appointments', 'switch administrator to the appointment roster');
+    // The administrator books on targetDay + 7: widen the roster window the
+    // same way a human would, so the fresh row can render at all.
+    await ensureAllDates(adminBrowser, 'administrator all-dates toggle before the booking');
     const newAppointmentButton = await waitForButton(adminBrowser, 'New Appointment', 'open the shared administrator booking form');
     newAppointmentButton.dispatchEvent(new adminBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
     const adminDialog = await waitForWorkflow(adminBrowser);
@@ -1298,6 +1349,9 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     press(recepBrowser, 'Confirm appointment', 'create a new patient and confirmed appointment');
     await waitForWorkflowClosed(recepBrowser);
     await waitForText(recepBrowser, 'Appointment confirmed. Share the booking ID with the patient.');
+    // The booking lands on targetDay (Cairo today + 3); widen the roster the
+    // same way a human would before asserting the row renders.
+    await ensureAllDates(recepBrowser, 'receptionist all-dates toggle before the roster check');
 
     const patient = await service.from('patient_records').select('id,full_name,phone').eq('phone', patientPhone).single();
     assert.ifError(patient.error);
@@ -1310,7 +1364,15 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.equal(recepBrowser.window.document.querySelector('[data-testid="staff-booking-reference"]')?.textContent, sharedRef13, 'the receptionist sees the readable booking reference to share');
     assert.ok(recepBrowser.window.document.querySelector(`a[href="/appointment/${sharedRef13}"]`), 'the receptionist can open the patient tracking page');
 
-    let row = recepBrowser.window.document.querySelector(`[data-appointment-id="${created.data.id}"]`);
+    // The fresh row renders on the server-paged roster once the live reload
+    // lands (debounced 250 ms + the fetch itself); poll with the same
+    // patience a human scan grants.
+    let row = null;
+    const rowDeadline = Date.now() + 5_000;
+    while (!row && Date.now() < rowDeadline) {
+      row = recepBrowser.window.document.querySelector(`[data-appointment-id="${created.data.id}"]`);
+      if (!row) await tick(25);
+    }
     assert.ok(row, 'the confirmed staff appointment appears in the receptionist roster');
     const editDeadline = Date.now() + 5_000;
     let edit = row.querySelector('button[title="Edit appointment and patient details"]');
@@ -1357,6 +1419,13 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const updatedPatient = await service.from('patient_records').select('phone').eq('id', patient.data.id).single();
     assert.ifError(updatedPatient.error);
     assert.equal(updatedPatient.data.phone, FIXTURE_PHONE(17), 'linked patient contact details are updated as well');
+
+    // The server-paged roster re-renders ~250 ms after a save. The edit
+    // dialog inherits doctor/service/time from the ROSTER ROW, so wait until
+    // the visible row actually carries the moved state; a stale row would
+    // hand the race scenario the old doctor and break its conflict outcome.
+    await waitForText(recepBrowser, FIXTURE_PHONE(17), { timeout: 5_000 });
+    await waitForText(recepBrowser, addDays(targetDay, 7), { timeout: 5_000 });
 
     const reception = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
     const { error: signInError } = await reception.auth.signInWithPassword({ email: RECEPTION_EMAIL, password: STAFF_PASSWORD });
