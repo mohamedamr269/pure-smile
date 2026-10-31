@@ -187,6 +187,11 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
   const STAFF_EMAIL = `issue5-staff-${RUN_TAG}@clinic-test.local`;
   const PLAIN_EMAIL = `issue5-plain-${RUN_TAG}@clinic-test.local`;
 
+  // Secure self-service tokens (issue #32): the raw value travels only inside
+  // the e-mailed link; the server stores its SHA-256 hash.
+  const tokenFor = () => crypto.randomBytes(32).toString('base64url');
+  const hashOf = (token) => crypto.createHash('sha256').update(token).digest('hex');
+
   const createdUserIds = [];
   const suiteErrors = [];
   /** The employee-published target day, chosen dynamically in Cairo. */
@@ -241,7 +246,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
       async reloadedModule(path) {
         return server.ssrLoadModule(path);
       },
-      async render(pagePath) {
+      async render(pagePath, routePath = null) {
         // Fresh mount each time: the pages fetch their catalog on mount,
         // so a re-mount is the rendered equivalent of loading the page.
         activateGlobals(browser);
@@ -256,10 +261,23 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
           server.ssrLoadModule('/src/lib/language.tsx'),
           server.ssrLoadModule('react-router-dom'),
         ]);
+        const page = React.createElement(pageMod.default);
         const el = React.createElement(
           langMod.LanguageProvider,
           null,
-          React.createElement(routerMod.MemoryRouter, null, React.createElement(pageMod.default)),
+          // A routePath mounts the page under its real URL, so `useParams`
+          // sees the same path segments the production router provides.
+          routePath
+            ? React.createElement(
+              routerMod.MemoryRouter,
+              { initialEntries: [routePath] },
+              React.createElement(
+                routerMod.Routes,
+                null,
+                React.createElement(routerMod.Route, { path: '/appointment/:token', element: page }),
+              ),
+            )
+            : React.createElement(routerMod.MemoryRouter, null, page),
         );
         browser.root = createRoot(browser.container);
         browser.root.render(el);
@@ -787,20 +805,46 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     }
   });
 
-  test('rendered patient uses booking ID to track, reschedule, and cancel via self-service', async () => {
-    assert.ok(bookedId, 'confirmed booking ID from previous step is present');
+  test('rendered patient manages an appointment only through the secure link (issue #32)', async () => {
+    assert.ok(bookedId, 'confirmed booking reference from previous step is present');
 
-    // 1. Open/render the actual AppointmentSelfService page
+    // 1. Open the self-service page WITHOUT a link: there is nothing to type.
+    //    The booking-ID lookup form is gone — the Booking ID alone commands
+    //    nothing for unauthenticated visitors.
     await patientBrowser.render('/src/pages/AppointmentSelfService.tsx');
-    await waitForText(patientBrowser, 'Enter your booking ID to track it');
+    await waitForText(patientBrowser, 'There is nothing to type here');
+    assert.equal(
+      patientBrowser.window.document.getElementById('appointment-reference'),
+      null,
+      'no booking-ID entry form is rendered',
+    );
 
-    // 2. Enter the ID through the page's form and submit
-    const refInput = patientBrowser.window.document.getElementById('appointment-reference');
-    assert.ok(refInput, 'appointment reference input is found');
-    setValue(patientBrowser, refInput, bookedId);
-    press(patientBrowser, 'Find appointment', 'submit booking ID lookup');
+    // 2. A Booking ID deep link fails closed and discloses nothing.
+    await patientBrowser.render('/src/pages/AppointmentSelfService.tsx', `/appointment/${bookedId}`);
+    await waitForText(
+      patientBrowser,
+      'This record no longer exists or the link was already used',
+      { timeout: 15_000 },
+    );
+    const deniedPage = textOf(patientBrowser);
+    assert.ok(!deniedPage.includes(PATIENT_NAME), 'the patient name is not revealed through a Booking-ID link');
+    assert.ok(!deniedPage.includes(DOCTOR_NAME), 'the doctor is not revealed through a Booking-ID link');
 
-    // 3. Verify the confirmed appointment appears
+    // 3. The secure e-mailed token link keeps the whole original workflow.
+    const linkedAppointment = await service
+      .from('appointments')
+      .select('id')
+      .eq('booking_reference', bookedId)
+      .single();
+    assert.ifError(linkedAppointment.error);
+    const token = tokenFor();
+    const tokenInsert = await service.from('appointment_access_tokens').insert({
+      token_hash: hashOf(token),
+      appointment_id: linkedAppointment.data.id,
+    });
+    assert.ifError(tokenInsert.error);
+
+    await patientBrowser.render('/src/pages/AppointmentSelfService.tsx', `/appointment/${token}`);
     await waitForText(patientBrowser, 'Appointment is confirmed', { timeout: 15_000 });
     const pageBefore = textOf(patientBrowser);
     assert.ok(pageBefore.includes(PATIENT_NAME), 'patient name is shown');
@@ -851,12 +895,15 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     globalThis.confirm = () => true;
     press(patientBrowser, 'Cancel', 'click cancel appointment');
 
-    await waitForText(patientBrowser, 'Appointment cancelled', { timeout: 15_000 });
-    await waitForText(patientBrowser, 'This appointment was cancelled and cannot be changed.', { timeout: 15_000 });
+    // 7. Cancellation is terminal and the link is single-use: the consumed
+    //    token discloses nothing afterwards (issue #32 keeps that contract).
+    await waitForText(
+      patientBrowser,
+      'This record no longer exists or the link was already used',
+      { timeout: 15_000 },
+    );
     const pageAfterCancel = textOf(patientBrowser);
-    assert.ok(pageAfterCancel.includes(bookedId), 'booking ID remains visible on cancelled appointment');
-    assert.ok(pageAfterCancel.includes(PATIENT_NAME), 'patient name remains visible on cancelled appointment');
-    assert.equal(findButton(patientBrowser, (b) => b.textContent.includes('Reschedule')).length, 0, 'reschedule button is absent once cancelled');
+    assert.ok(!pageAfterCancel.includes(PATIENT_NAME), 'the consumed link no longer shows the appointment card');
 
     const persistedCancelled = await service.from('appointments').select('status').eq('booking_reference', bookedId).single();
     assert.ifError(persistedCancelled.error);

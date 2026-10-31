@@ -19,15 +19,15 @@ and settled decisions below; the glossary holds the complete term list.
   configured per service; neither is ever assumed, defaulted, or coalesced.
   A service missing either cannot be booked online, and schedule rows that
   cannot be safely anchored stay flagged (`needs_reconciliation`) for staff.
-- **Appointment ID / booking ID** — the appointment's random UUID, shown after
-  online or receptionist booking. It is a bearer reference patients can use to
-  view status and manage that appointment without email or phone verification;
-  anonymous RPCs reveal only the existing minimal self-service fields.
-- **Self-service link** — an optional email link with a SHA-256-hashed token;
-  the token remains usable for viewing and eligible changes before the 24-hour
-  cutoff. Booking ID lookup works independently of email delivery. Cancellation
-  keeps the appointment row viewable by booking ID while invalidating the
-  optional email token.
+- **Appointment ID / booking ID** — the appointment's random UUID plus its
+  readable reference (issue #26), both collected by authenticated staff search
+  (roster: Booking ID, Patient ID, name, phone, e-mail). A booking ID is
+  **not** a public self-service key (issue #32): it commands no read and no
+  manage for anonymous callers.
+- **Self-service link** — an email-only link carrying the SHA-256-hashed
+  self-service token; the token remains usable for viewing and eligible
+  changes before the 24-hour cutoff. Cancellation (public or staff) deletes
+  the token rows, making the link single-use.
 - **Patient record** — a staff-only record containing a patient's booking
   contact details (name, phone, email); contains no clinical data.
 
@@ -36,10 +36,11 @@ and settled decisions below; the glossary holds the complete term list.
 - [ADR-0001 — Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
-  booking displays its random UUID as the booking ID for self-service without
-  email/phone verification; optional bilingual confirmation e-mail remains
-  independent of booking success; staff appointment changes are
-  manual-notification-only.
+  booking displays its booking ID (random UUID, readable reference since
+  issue #26) for staff-assisted tracking, while public self-service runs
+  solely through the secure e-mailed token link (issue #32); optional
+  bilingual confirmation e-mail remains independent of booking success;
+  staff appointment changes are manual-notification-only.
 - **Issue #2 (schedules & atomic availability)** — staff-only management via
   RLS; deterministic legacy-migration contract (recognized names mapped,
   unresolvable days closed via exceptions, unrecognized rows retained and

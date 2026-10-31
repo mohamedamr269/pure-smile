@@ -237,14 +237,20 @@ export async function sendConfirmationEmail(appointmentId: string): Promise<bool
   }
 }
 
-// --- Self-service (token delivered by e-mail only) -------------------------
+// --- Self-service (secure e-mailed token only, issue #32) -------------------
+//
+// A booking ID alone — readable reference or appointment UUID — is never a
+// public self-service key; the server resolves callers exclusively through the
+// SHA-256-hashed token stored in `appointment_access_tokens` and delivered
+// only inside the confirmation e-mail. Booking-ID tracking lives in the
+// authenticated staff roster (`fetchStaffRoster`).
 
 export type SelfServiceInfo = {
   ok: boolean;
   code: string | null;
   appointment: {
     id: string;
-    /** Readable booking reference (issue #26); equals a stable second bearer reference. */
+    /** Readable booking reference (issue #26); staff use it for roster search, not public lookup. */
     booking_reference?: string;
     status: string;
     patient_name: string;

@@ -612,11 +612,12 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     assert.equal(booked.code, null);
     assert.ok(booked.id, 'the app receives the persisted appointment id');
 
-    const byReference = await appBooking.selfServiceGet(booked.id);
-    assert.equal(byReference.ok, true, 'the random booking UUID works as a self-service reference without email');
-    assert.equal(byReference.appointment.id, booked.id);
-    assert.equal(byReference.appointment.status, 'confirmed');
-    assert.ok(!('phone' in byReference.appointment) && !('notes' in byReference.appointment));
+    // Booking-ID lookup is retired from the public surface (issue #32): only
+    // the secure e-mailed token resolves an appointment, so the UUID alone
+    // fails closed.
+    const byUuid = await appBooking.selfServiceGet(booked.id);
+    assert.equal(byUuid.ok, false, 'the random booking UUID is not a public self-service key');
+    assert.equal(byUuid.code, 'not_found');
     const unknownReference = await appBooking.selfServiceGet('00000000-0000-4000-8000-000000000000');
     assert.equal(unknownReference.ok, false, 'unknown IDs do not disclose appointment details');
     assert.equal(unknownReference.code, 'not_found');
@@ -652,6 +653,11 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     });
     assert.ifError(tokenInsert.error);
 
+    // The readable Booking ID alone is likewise no longer a self-service key.
+    const byReadableReference = await appBooking.selfServiceGet(booked.booking_reference ?? '');
+    assert.equal(byReadableReference.ok, false, 'the readable Booking ID alone cannot open self-service');
+    assert.equal(byReadableReference.code, 'not_found');
+
     const selfService = await appBooking.selfServiceGet(token);
     assert.equal(selfService.ok, true);
     assert.equal(selfService.appointment.status, 'confirmed');
@@ -661,11 +667,11 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     const distinctSlot = listing.slots.find((cand) => timeOf(cand.label) >= timeOf(slot.label) + SPAN) ??
       listing.slots.find((cand) => cand.start !== slot.start);
     assert.ok(distinctSlot, 'a distinct open slot is available to reschedule into');
-    const rescheduled = await appBooking.selfServiceReschedule(booked.id, distinctSlot.start);
+    const rescheduled = await appBooking.selfServiceReschedule(token, distinctSlot.start);
     assert.deepEqual(rescheduled, { ok: true, code: null });
 
-    const afterReschedule = await appBooking.selfServiceGet(booked.id);
-    assert.equal(afterReschedule.ok, true, 'the booking UUID still reads the appointment after reschedule');
+    const afterReschedule = await appBooking.selfServiceGet(token);
+    assert.equal(afterReschedule.ok, true, 'the secure token still reads the appointment after reschedule');
     assert.equal(afterReschedule.appointment.id, booked.id);
     assert.equal(afterReschedule.appointment.status, 'confirmed');
     assert.equal(
@@ -689,15 +695,13 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
       new Date(distinctSlot.start).toISOString(),
     );
 
-    const cancelled = await appBooking.selfServiceCancel(booked.id);
+    const cancelled = await appBooking.selfServiceCancel(token);
     assert.deepEqual(cancelled, { ok: true, code: null });
-    const afterCancel = await appBooking.selfServiceGet(booked.id);
-    assert.equal(afterCancel.ok, true, 'the booking ID remains usable to view a cancelled appointment');
-    assert.equal(afterCancel.appointment.status, 'cancelled');
-    assert.equal(afterCancel.appointment.editable, false, 'a cancelled appointment cannot be changed again');
-    const invalidatedEmailToken = await appBooking.selfServiceGet(token);
-    assert.equal(invalidatedEmailToken.ok, false, 'cancellation invalidates the optional email token');
-
+    // Cancellation deletes the token rows: the link is single-use and a
+    // booking ID alone still discloses nothing.
+    const afterCancel = await appBooking.selfServiceGet(token);
+    assert.equal(afterCancel.ok, false, 'cancellation invalidates the secure token');
+    assert.equal(afterCancel.code, 'not_found');
     const cancelledRow = await service.from('appointments').select('status').eq('id', booked.id).single();
     assert.ifError(cancelledRow.error);
     assert.equal(cancelledRow.data.status, 'cancelled');

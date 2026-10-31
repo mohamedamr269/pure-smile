@@ -4,10 +4,11 @@
 //     every insert path, DB uniqueness, partial-ID live search, staff-only
 //     visibility, and anonymity/RLS preservation.
 //   * #26 readable booking references (booking_reference): server-side
-//     allocation on online + staff bookings, DB uniqueness, backward
-//     compatible public self-service lookup (UUID stays valid), stability
-//     across reschedule/cancel, minimal response preserved, and the partial
-//     staff appointment-search behavior as a pure helper (unit-tested).
+//     allocation on online + staff bookings, DB uniqueness, stability across
+//     reschedule/cancel, and the partial staff appointment-search behavior as
+//     a pure helper (unit-tested). Since issue #32 public self-service is
+//     restricted to the secure e-mailed token: the readable reference and the
+//     UUID are staff-facing identifiers only.
 //   * #27 same-patient overlap prevention: DB exclusion constraint across
 //     doctors, [start,end) + buffer semantics, cancelled rows never block,
 //     concurrency (one confirmed), phone+e-mail repeat identification for
@@ -177,6 +178,11 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
     `+2011${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
   const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
   const STAFF_EMAIL = `readable-staff-${RUN_TAG}@clinic-test.local`;
+
+  // Secure self-service tokens: the raw value travels only inside the e-mailed
+  // link; the server stores its SHA-256 hash.
+  const tokenFor = () => crypto.randomBytes(32).toString('base64url');
+  const hashOf = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
   const createdUserIds = [];
   let suiteErrors = [];
@@ -512,7 +518,13 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
         p_full_name: 'Privacy Probe', p_phone: FIXTURE_PHONE(25), p_email: null, p_notes: null,
       });
       assert.equal(booked.data.ok, true, 'precondition: a publicly viewable booking exists');
-      const view = await anon.rpc('self_service_get', { p_token: booked.data.id });
+      const token = tokenFor();
+      const tokenInsert = await service.from('appointment_access_tokens').insert({
+        token_hash: hashOf(token),
+        appointment_id: booked.data.id,
+      });
+      assert.ifError(tokenInsert.error);
+      const view = await anon.rpc('self_service_get', { p_token: token });
       assert.equal(view.data.ok, true);
       assert.ok(!('patient_code' in view.data.appointment), 'self-service responses expose no Patient ID');
     }
@@ -567,7 +579,7 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
     assert.match(appStaff.booking_reference, BOOKING_REFERENCE);
   });
 
-  test('self-service lookup: readable reference and legacy UUID both work; minimal response preserved', async () => {
+  test('self-service is token-only: readable reference and UUID are not public keys', async () => {
     const day = addDays(cairoToday(), 23);
     const { data: listing } = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE, p_day: day });
     assert.equal(listing.ok, true);
@@ -580,30 +592,48 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
     assert.equal(booked.data.ok, true);
     const ref = booked.data.booking_reference;
 
+    // Issue #32: a readable Booking ID, in any casing, does not look anything
+    // up for the anonymous public — staff search owns that reference.
     const byReference = await anon.rpc('self_service_get', { p_token: ref });
     assert.ifError(byReference.error);
-    assert.equal(byReference.data.ok, true, 'the readable reference works for public self-service');
-    assert.equal(byReference.data.appointment.id, booked.data.id);
-    assert.equal(byReference.data.appointment.booking_reference, ref);
-    assert.ok(!('phone' in byReference.data.appointment) && !('notes' in byReference.data.appointment),
-      'the minimal self-service response gains nothing private');
-    assert.ok(!('patient_code' in byReference.data.appointment) && !('patient_record_id' in byReference.data.appointment),
-      'no patient record data is exposed publicly');
+    assert.equal(byReference.data.ok, false, 'the readable reference is not a public self-service key');
+    assert.equal(byReference.data.code, 'not_found');
 
     const byLowercase = await anon.rpc('self_service_get', { p_token: ref.toLowerCase() });
-    assert.equal(byLowercase.data.ok, true, 'case-insensitive reference lookup');
+    assert.equal(byLowercase.data.ok, false, 'casing does not resurrect a Booking-ID lookup');
+    assert.equal(byLowercase.data.code, 'not_found');
 
     const byUuid = await anon.rpc('self_service_get', { p_token: booked.data.id });
-    assert.equal(byUuid.data.ok, true, 'legacy UUID booking IDs remain valid');
-    assert.equal(byUuid.data.appointment.booking_reference, ref, 'UUID lookup reveals the same readable reference');
+    assert.equal(byUuid.data.ok, false, 'legacy UUID booking IDs are no longer public keys');
+    assert.equal(byUuid.data.code, 'not_found');
 
     const unknown = await anon.rpc('self_service_get', { p_token: 'ZZZZZZZZ' });
-    assert.equal(unknown.data.ok, false, 'unknown readable references disclose nothing');
-    assert.equal(unknown.data.code, 'not_found');
+    assert.equal(unknown.data.ok, false, 'unknown references disclose nothing');
 
-    const appView = await appBooking.selfServiceGet(ref);
-    assert.equal(appView.ok, true, 'application bindings carry the readable reference');
-    assert.equal(appView.appointment.booking_reference, ref);
+    // The secure e-mailed token keeps the full contract: minimal response,
+    // no private fields.
+    const token = tokenFor();
+    const tokenInsert = await service.from('appointment_access_tokens').insert({
+      token_hash: hashOf(token),
+      appointment_id: booked.data.id,
+    });
+    assert.ifError(tokenInsert.error);
+
+    const appView = await appBooking.selfServiceGet(token);
+    assert.equal(appView.ok, true, 'the secure token link keeps working');
+    assert.equal(appView.appointment.id, booked.data.id);
+    assert.equal(appView.appointment.booking_reference, ref, 'the minimal response still carries the readable reference');
+    assert.ok(!('phone' in appView.appointment) && !('notes' in appView.appointment),
+      'the minimal self-service response gains nothing private');
+    assert.ok(!('patient_code' in appView.appointment) && !('patient_record_id' in appView.appointment),
+      'no patient record data is exposed publicly');
+
+    // Reschedule and cancel by booking ID alone stay closed to the public too.
+    const target = listing.slots.find((s) => s.start !== listing.slots[0].start);
+    const rescheduleByRef = await anon.rpc('self_service_reschedule', { p_token: ref, p_start: target.start });
+    assert.equal(rescheduleByRef.data.code, 'not_found', 'a Booking ID alone cannot reschedule');
+    const cancelByUuid = await anon.rpc('self_service_cancel', { p_token: booked.data.id });
+    assert.equal(cancelByUuid.data.code, 'not_found', 'an appointment UUID alone cannot cancel');
   });
 
   test('the readable reference is stable across reschedule and cancel', async () => {
@@ -640,9 +670,22 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
     assert.equal(afterCancel.data.booking_reference, booked.data.booking_reference, 'cancel keeps the reference');
     assert.equal(afterCancel.data.status, 'cancelled');
 
+    // Issue #32: the readable reference is never a public self-service key,
+    // while a secure token keeps viewing the (now cancelled) row — cancelled
+    // bookings stay visible through the unguessable link only.
+    const stableViewToken = tokenFor();
+    const stableViewInsert = await service.from('appointment_access_tokens').insert({
+      token_hash: hashOf(stableViewToken),
+      appointment_id: booked.data.id,
+    });
+    assert.ifError(stableViewInsert.error);
+
     const byReference = await anon.rpc('self_service_get', { p_token: booked.data.booking_reference });
-    assert.equal(byReference.data.ok, true, 'cancelled bookings stay visible by readable reference');
-    assert.equal(byReference.data.appointment.status, 'cancelled');
+    assert.equal(byReference.data.ok, false, 'a readable reference is not a public self-service key');
+    const stableView = await anon.rpc('self_service_get', { p_token: stableViewToken });
+    assert.equal(stableView.data.ok, true, 'the secure token still views a cancelled booking');
+    assert.equal(stableView.data.appointment.status, 'cancelled');
+    assert.equal(stableView.data.appointment.editable, false, 'a cancelled appointment cannot be changed again');
   });
 
   test('DB boundary: readable identifiers are server-owned, immutable, and unique', async () => {
