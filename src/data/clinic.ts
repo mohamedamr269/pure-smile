@@ -1,10 +1,10 @@
 export const clinicInfo = {
-  name: 'عيادات ابتسامة القاهرة لطب الأسنان',
-  nameEn: 'Cairo Smile Dental Clinics',
+  name: 'عيادات بيور سمايل لطب الأسنان',
+  nameEn: 'Pure Smile Dental Clinics',
   tagline: 'ابتسامتك تبدأ من هنا',
   taglineEn: 'Your smile starts here',
-  phone: '+20 2 2516 8400',
-  whatsapp: '201000000000',
+  phone: '01558629998',
+  whatsapp: '201558629998',
   email: 'hello@clinicconnect.eg',
   address: 'شارع التسعين، التجمع الخامس، القاهرة الجديدة، مصر',
   addressEn: '90th Street, Fifth Settlement, New Cairo, Egypt',
@@ -13,8 +13,8 @@ export const clinicInfo = {
     { day: 'الجمعة', dayEn: 'Friday', time: 'مواعيد بالحجز', timeEn: 'By appointment' },
   ],
   social: {
-    facebook: 'https://facebook.com',
-    instagram: 'https://instagram.com',
+    facebook: 'https://www.facebook.com/PureSmileTestv01',
+    instagram: 'https://www.instagram.com/',
     twitter: 'https://twitter.com',
     youtube: 'https://youtube.com',
   },
@@ -31,7 +31,13 @@ export const clinicInfo = {
 export const whatsappLink = (message: string) =>
   `https://wa.me/${clinicInfo.whatsapp}?text=${encodeURIComponent(message)}`;
 
-export const phoneLink = `tel:${clinicInfo.phone.replace(/[^+\d]/g, '')}`;
+// The public phone is stored in local format (e.g. 0155…); the tel link is
+// upgraded to its international E.164 form so it dials reliably everywhere.
+const publicPhoneDigits = clinicInfo.phone.replace(/[^\d]/g, '');
+const internationalPhone = clinicInfo.phone.trim().startsWith('+')
+  ? `+${publicPhoneDigits}`
+  : `+20${publicPhoneDigits.replace(/^0/, '')}`;
+export const phoneLink = `tel:${internationalPhone}`;
 
 export type Service = {
   id: string;
@@ -237,7 +243,7 @@ export const testimonials: Testimonial[] = [
     treatment: 'Invisalign Treatment',
     rating: 5,
     review:
-      'My orthodontic treatment was carefully explained and the team was welcoming and professional throughout my visits. I recommend Cairo Smile Dental Clinics.',
+      'My orthodontic treatment was carefully explained and the team was welcoming and professional throughout my visits. I recommend Pure Smile Dental Clinics.',
     image:
       'https://images.pexels.com/photos/3042160/pexels-photo-3042160.jpeg?auto=compress&cs=tinysrgb&h=300&w=300',
   },

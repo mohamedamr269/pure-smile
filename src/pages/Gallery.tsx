@@ -93,7 +93,7 @@ export default function Gallery() {
 
       <CTASection
         title="Come See Our Clinic in Person"
-        subtitle={bilingual(language, 'تعرف على أجواء عيادات ابتسامة القاهرة واحجز موعدك لزيارتنا.', 'Get to know Cairo Smile Dental Clinics and book your visit.')}
+        subtitle={bilingual(language, 'تعرف على أجواء عيادات بيور سمايل واحجز موعدك لزيارتنا.', 'Get to know Pure Smile Dental Clinics and book your visit.')}
       />
     </div>
   );
