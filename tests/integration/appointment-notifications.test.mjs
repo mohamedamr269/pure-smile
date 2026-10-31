@@ -454,10 +454,11 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
     const feedbackScheduled = addMinutes(visit.end, 120);
     const due = addMinutes(feedbackScheduled, 10);
 
-    // The visit is still confirmed (active), even far past its feedback due
-    // instant: the pre-visit reminder is claimable, the feedback request is
-    // not — completion is the gate.
-    let items = await claim([visit.id], due);
+    // The visit is active, and the simulated worker time is just after the
+    // reminder due time but still before the visit starts.
+    // Claim the reminder just after its two-hour-before due time, but before
+    // the appointment starts. It must not be deliverable after the start.
+    let items = await claim([visit.id], addMinutes(visit.start, -110));
     assert.deepEqual(items.map((i) => i.type), ['reminder'],
       'an unfinished active visit owes only its reminder');
     assert.equal(items[0].type, 'reminder');
@@ -535,6 +536,22 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
     ({ byType } = await notificationsOf(visit.id));
     assert.equal(byType.get('feedback_request').status, 'cancelled');
     assert.equal(byType.get('feedback_request').last_reason, 'appointment_cancelled');
+  });
+
+  test('an unclaimed reminder expires when the appointment start passes', async () => {
+    const visit = await bookPublicly(8, 12, 9, 0);
+    const pastStart = new Date(Date.now() - 60 * 60_000).toISOString();
+    const pastEnd = addMinutes(pastStart, SPAN);
+    const movedIntoPast = await service.from('appointments')
+      .update({ starts_at: pastStart, ends_at: pastEnd })
+      .eq('id', visit.id);
+    assert.ifError(movedIntoPast.error);
+
+    const items = await claim([visit.id], new Date().toISOString());
+    assert.deepEqual(items, [], 'a reminder is not sent after its appointment has started');
+    const { byType } = await notificationsOf(visit.id);
+    assert.equal(byType.get('reminder').status, 'cancelled');
+    assert.equal(byType.get('reminder').last_reason, 'appointment_already_started');
   });
 
   test('concurrent claims are exclusive; a crashed worker is recovered after its lease', async () => {

@@ -242,6 +242,21 @@ begin
 end;
 $$;
 
+-- Backfilled appointments that have already started must not generate a
+-- catch-up reminder. Keep their feedback request (still gated on completion),
+-- but mark the obsolete reminder as non-deliverable before a worker can claim
+-- it.
+update public.appointment_notifications n
+   set status = 'cancelled',
+       last_reason = 'appointment_already_started',
+       updated_at = now()
+  from public.appointments a
+ where a.id = n.appointment_id
+   and a.status in ('pending', 'confirmed')
+   and a.starts_at <= now()
+   and n.type = 'reminder'
+   and n.status = 'pending';
+
 -- ---------------------------------------------------------------------------
 -- Worker seam: atomic claim + delivery report
 -- ---------------------------------------------------------------------------
@@ -267,6 +282,19 @@ declare
 begin
   if v_limit < 1 then v_limit := 1; end if;
   if v_limit > 100 then v_limit := 100; end if;
+
+  -- If a worker missed the pre-visit window, expire the reminder instead
+  -- of sending a stale message after the appointment has started.
+  update public.appointment_notifications n
+     set status = 'cancelled',
+         last_reason = 'appointment_already_started',
+         updated_at = v_now
+    from public.appointments a
+   where a.id = n.appointment_id
+     and a.status in ('pending', 'confirmed')
+     and a.starts_at <= v_now
+     and n.type = 'reminder'
+     and n.status = 'pending';
 
   for r in
     select n.*, a.status as appointment_status, a.email as appointment_email,
