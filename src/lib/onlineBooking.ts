@@ -263,7 +263,10 @@ export type SelfServiceInfo = {
     starts_at: string;
     local_date: string;
     local_time: string;
+    /** Rescheduling is still possible through the link (confirmed, not started). */
     editable: boolean;
+    /** Cancellation is still possible: strictly more than 3 hours remain (issue #33). */
+    cancellable: boolean;
   } | null;
 };
 
@@ -496,8 +499,8 @@ export function bookingCodeMessage(
       return m('خدمة الحجز غير متاحة الآن. حاول لاحقاً أو راسلنا عبر واتساب.', 'Online booking is unavailable right now. Try later or contact us via WhatsApp.');
     case 'cutoff':
       return m(
-        'لا يمكن التعديل قبل أقل من ٢٤ ساعة من الموعد؛ تواصل مع العيادة.',
-        'Changes are not possible within 24 hours of the appointment; please contact the clinic.',
+        'الإلغاء الذاتي غير متاح في الساعات الثلاث الأخيرة قبل الموعد، والتعديل الإلكتروني متاح حتى بدء الموعد؛ للإلغاء تواصل مع العيادة.',
+        'Online cancellation is closed in the last 3 hours before the appointment, while online rescheduling stays open until the visit starts. To cancel, please contact the clinic.',
       );
     case 'not_found':
       return m('هذه البيانات غير موجودة أو تم استخدام الرابط مسبقاً.', 'This record no longer exists or the link was already used.');

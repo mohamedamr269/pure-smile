@@ -39,14 +39,135 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
+import { execFileSync, spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 
 const URL = process.env.SUPABASE_TEST_URL;
 const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
 const ANON_KEY = process.env.SUPABASE_TEST_ANON_KEY;
+const DB_URL = process.env.SUPABASE_TEST_DB_URL;
 const STAFF_PASSWORD = process.env.SUPABASE_TEST_STAFF_PASSWORD ?? 'test-staff-password-1';
 
 const tested = Boolean(URL && SERVICE_KEY && ANON_KEY);
+
+// --- Isolated-local-Sql seam (same pattern as the readable-identifiers suite) --
+//
+// A handful of behaviors cannot be exercised through the RPC/REST surface:
+// the *exact* instant boundary of the 3-hour cancellation window (issue #33).
+// They run against the project's own local Postgres container via psql, and
+// only when the test stack targets loopback; never a remote/hosted project.
+const stackHost = (() => {
+  try {
+    return new globalThis.URL(URL ?? 'about:blank').hostname;
+  } catch {
+    return 'invalid';
+  }
+})();
+const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(stackHost);
+const dbHost = (() => {
+  try {
+    return new globalThis.URL(DB_URL ?? 'about:blank').hostname;
+  } catch {
+    return 'invalid';
+  }
+})();
+const dbLoopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(dbHost);
+
+/** Pure gate for the isolated-local-SQL seam: both the Supabase API URL and
+ * the psql DB URL must target loopback, the API URL must address the
+ * configured local project's API port (never a hosted project), and the
+ * project id plus both ports must be configured. Pure on purpose so a
+ * focused test exercises it without any stack or network. */
+const localSqlGate = ({ apiUrl, dbUrl, projectId, apiPort, dbPort }) => {
+  const onLoopback = (host) => ['localhost', '127.0.0.1', '[::1]', '::1'].includes(host);
+  const parse = (value, pick) => {
+    try {
+      return pick(new globalThis.URL(value ?? 'about:blank'));
+    } catch {
+      return null;
+    }
+  };
+  const apiHost = parse(apiUrl, (u) => u.hostname);
+  const apiPortSeen = parse(apiUrl, (u) => String(u.port || ''));
+  const dbUrlHost = parse(dbUrl, (u) => u.hostname);
+  const dbUrlPortSeen = parse(dbUrl, (u) => String(u.port || ''));
+  return Boolean(
+    apiUrl && dbUrl
+    && onLoopback(apiHost) && onLoopback(dbUrlHost)
+    && apiPort && dbPort && projectId
+    && apiPortSeen === String(apiPort)
+    && dbUrlPortSeen === String(dbPort)
+  );
+};
+
+// Focused guard test: pure, runs without any configured stack, and documents
+// exactly when the local-SQL seam is allowed to exist (loopback-only, on the
+// configured local project's API port). The race/boundary tests below are
+// additionally gated by `localSqlReady`, so a mixed/misconfigured env (e.g. a
+// hosted SUPABASE_TEST_URL with local psql vars) can never reach them.
+test('isolated-local-SQL gate refuses non-loopback or non-project targets (issue #33 harness guard)', () => {
+  const good = {
+    apiUrl: 'http://127.0.0.1:54321',
+    dbUrl: 'postgresql://postgres:postgres@127.0.0.1:54322/postgres',
+    projectId: 'demo_project-1',
+    apiPort: 54321,
+    dbPort: 54322,
+  };
+  assert.equal(localSqlGate(good), true);
+  // A hosted/remote API URL is never local-SQL eligible…
+  assert.equal(localSqlGate({ ...good, apiUrl: 'https://clinic-hosted.supabase.co' }), false);
+  // …even with a loopback-shaped DB URL alongside it.
+  assert.equal(localSqlGate({ ...good, apiUrl: 'http://10.0.0.5:54321' }), false);
+  // The API URL must address the configured local project's API port.
+  assert.equal(localSqlGate({ ...good, apiUrl: 'http://127.0.0.1:54399' }), false);
+  // The psql DB URL must target loopback too.
+  assert.equal(localSqlGate({ ...good, dbUrl: 'postgresql://postgres:postgres@10.0.0.5:54322/postgres' }), false);
+  // Both endpoints must be configured at all.
+  assert.equal(localSqlGate({ ...good, dbUrl: null }), false);
+  assert.equal(localSqlGate({ ...good, apiUrl: null }), false);
+});
+
+const supabaseConfigPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../supabase/config.toml');
+const supabaseConfig = readFileSync(supabaseConfigPath, 'utf8');
+const supabaseProjectId = supabaseConfig.match(/^project_id\s*=\s*"([^"]+)"/m)?.[1];
+const configSectionPort = (section) => {
+  const sectionStart = supabaseConfig.indexOf(`[${section}]`);
+  if (sectionStart < 0) return null;
+  const nextSectionStart = supabaseConfig.indexOf('\n[', sectionStart + section.length + 2);
+  const sectionText = supabaseConfig.slice(sectionStart, nextSectionStart < 0 ? undefined : nextSectionStart);
+  const port = sectionText?.match(/^port\s*=\s*(\d+)/m)?.[1];
+  return port ? Number(port) : null;
+};
+const supabaseApiPort = configSectionPort('api');
+const supabaseDbPort = configSectionPort('db');
+
+const localSqlReady = localSqlGate({
+  apiUrl: URL,
+  dbUrl: DB_URL,
+  projectId: supabaseProjectId,
+  apiPort: supabaseApiPort,
+  dbPort: supabaseDbPort,
+});
+
+/** Runs one psql transaction inside the project's own local Postgres container. */
+const runLocalSql = (sql) => {
+  assert.ok(loopback, 'SUPABASE_TEST_URL must point to a loopback Supabase API');
+  assert.equal(new globalThis.URL(URL).port, String(supabaseApiPort), 'SUPABASE_TEST_URL must target this local Supabase project');
+  assert.ok(DB_URL && dbLoopback, 'SUPABASE_TEST_DB_URL must point to an isolated loopback Supabase database');
+  assert.equal(new globalThis.URL(DB_URL).port, String(supabaseDbPort), 'SUPABASE_TEST_DB_URL must target this local Supabase project');
+  assert.ok(supabaseProjectId && /^[A-Za-z0-9_-]+$/.test(supabaseProjectId), 'Supabase local project_id must be configured');
+  assert.ok(supabaseApiPort && supabaseDbPort, 'Supabase local API and database ports must be configured');
+  try {
+    return execFileSync('docker', [
+      'exec', '-i', `supabase_db_${supabaseProjectId}`, 'psql', '-U', 'supabase_admin', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1',
+    ], { encoding: 'utf8', input: sql, stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (error) {
+    throw new Error(`Supabase local SQL test command failed: ${String(error.stderr || error.message || '').trim()}`);
+  }
+};
 
 const CAIRO_TZ = 'Africa/Cairo';
 const cairoToday = () =>
@@ -1032,14 +1153,14 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     assert.equal(forbiddenRpc.data.code, 'forbidden');
   });
 
-  test('self-service link: get, reschedule, cancel, 24h cutoff, single use', async () => {
+  test('self-service link: get, reschedule, cancel, single use', async () => {
     const day0 = cairoToday();
     const { data: listing } = await anon.rpc('available_slots', {
       p_doctor: DOCTOR, p_service: SERVICE, p_day: addDays(day0, 6),
     });
     assert.ok(listing.ok && listing.slots.length >= 2);
 
-    // Appointment beyond the cutoff window.
+    // Appointment beyond every cutoff window.
     const booked = await anon.rpc('book_appointment', {
       p_doctor: DOCTOR, p_service: SERVICE, p_start: listing.slots[0].start,
       p_full_name: 'Self Service A', p_phone: FIXTURE_PHONE(9), p_email: 'selfservice@example.com', p_notes: null,
@@ -1058,6 +1179,7 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     assert.equal(info.ok, true);
     assert.equal(info.appointment.status, 'confirmed');
     assert.equal(info.appointment.editable, true);
+    assert.equal(info.appointment.cancellable, true, 'well over 3 hours remain');
     assert.ok(!('phone' in info.appointment) && !('notes' in info.appointment), 'only safe fields are exposed');
 
     // Reschedule to another available start.
@@ -1087,37 +1209,9 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     const stillAlive = await anon.rpc('self_service_get', { p_token: token });
     assert.equal(stillAlive.data.ok, true, 'token survives a viewed-but-not-consumed get');
 
-    // Cutoff: a start within 2h..24h is bookable but not self-serviceable.
-    const nearListing = await anon2.rpc('available_slots', {
-      p_doctor: DOCTOR, p_service: SERVICE, p_day: addDays(day0, 6),
-    });
-    const nearSlot = nearListing.data.slots.find((s) => {
-      const t = new Date(s.start).getTime();
-      return t > Date.now() + 2 * 3600_000 && t < Date.now() + 24 * 3600_000;
-    });
-    if (nearSlot) {
-      const nearBooking = await anon2.rpc('book_appointment', {
-        p_doctor: DOCTOR, p_service: SERVICE, p_start: nearSlot.start,
-        p_full_name: 'Self Service C', p_phone: FIXTURE_PHONE(11), p_email: 'c@example.com', p_notes: null,
-      });
-      assert.equal(nearBooking.data.ok, true);
-      const nearToken = tokenFor();
-      await service.from('appointment_access_tokens').insert({
-        token_hash: hashOf(nearToken), appointment_id: nearBooking.data.id,
-      });
-      const nearInfo = await anon2.rpc('self_service_get', { p_token: nearToken });
-      assert.equal(nearInfo.data.appointment.editable, false);
-      const lateCancel = await anon2.rpc('self_service_cancel', { p_token: nearToken });
-      assert.equal(lateCancel.data.code, 'cutoff');
-      const lateMove = await anon2.rpc('self_service_reschedule', {
-        p_token: nearToken, p_start: listing.slots[1].start,
-      });
-      assert.equal(lateMove.data.code, 'cutoff');
-    } else {
-      // Very early-morning runs can lack a 2h-24h corridor slot on that day;
-      // the cutoff path is still exercised whenever a near slot exists.
-      assert.ok(true);
-    }
+    // The three-hour cancellation windows (before / at / after the boundary)
+    // and reschedule-in-the-final-hours are covered deterministically by the
+    // anchored-fixture test below.
 
     // Cancel via the link, then the token dies (single use).
     const cancelled = await anon.rpc('self_service_cancel', { p_token: token });
@@ -1131,6 +1225,264 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     assert.equal(forged.data.ok, false);
     const badShape = await anon.rpc('self_service_get', { p_token: 'short' });
     assert.equal(badShape.data.ok, false);
+  });
+
+  test('3-hour cancellation cutoff (issue #33): before/after boundary; reschedule open in the final window', async () => {
+    // book_appointment cannot mint starts inside/around the exact 3-hour
+    // boundary (grid plus 2-hour lead), so these anchors are written with the
+    // service role. They are anchored on the DATABASE clock — a probe row's
+    // committed created_at is T0 — because a guest clock may drift against
+    // the test host and must never decide the boundary. The EXACT equality
+    // case runs in the transactional-SQL test right after this one.
+    const HOUR_MS = 3_600_000;
+    const cairoParts = (instant) => {
+      const d = new Date(instant);
+      const date = new Intl.DateTimeFormat('en-CA', {
+        timeZone: CAIRO_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+      }).format(d);
+      const time = new Intl.DateTimeFormat('en-US', {
+        timeZone: CAIRO_TZ, hour: '2-digit', minute: '2-digit', hour12: true,
+      }).format(d).toUpperCase().replace(/\u202f/g, ' ');
+      return { date, time };
+    };
+    /** Confirmed anchor + token pair exactly like the e-mail flow mints one. */
+    const anchoredFixture = async (startsAt, suffix) => {
+      const { date, time } = cairoParts(startsAt);
+      const ins = await service.from('appointments').insert({
+        full_name: `Cutoff Fixture ${suffix}`, phone: FIXTURE_PHONE(suffix),
+        service: SERVICE, doctor: DOCTOR,
+        appointment_date: date, appointment_time: time,
+        status: 'confirmed', starts_at: startsAt, duration_minutes: 30, buffer_minutes: 10,
+      }).select('id, created_at').single();
+      assert.ifError(ins.error);
+      const token = tokenFor();
+      const tok = await service.from('appointment_access_tokens').insert({
+        token_hash: hashOf(token), appointment_id: ins.data.id,
+      });
+      assert.ifError(tok.error);
+      return { id: ins.data.id, token, created_at: ins.data.created_at };
+    };
+
+    const probe = await anchoredFixture(new Date(Date.now() + 5 * HOUR_MS).toISOString(), 90);
+    const t0 = Date.parse(probe.created_at);
+
+    // BEFORE the boundary: strictly more than 3 hours remain.
+    const early = await anchoredFixture(new Date(t0 + 3 * HOUR_MS + 10 * 60_000).toISOString(), 91);
+    const earlyInfo = await anon.rpc('self_service_get', { p_token: early.token });
+    assert.equal(earlyInfo.data.appointment.editable, true);
+    assert.equal(earlyInfo.data.appointment.cancellable, true);
+    const earlyCancel = await anon.rpc('self_service_cancel', { p_token: early.token });
+    assert.ifError(earlyCancel.error);
+    assert.equal(earlyCancel.data.ok, true, 'cancellation works while >3 hours remain');
+
+    // AFTER the boundary (inside the final window): cancel closed, reschedule open.
+    const late = await anchoredFixture(new Date(t0 + 3 * HOUR_MS - 10 * 60_000).toISOString(), 93);
+    const lateInfo = await anon.rpc('self_service_get', { p_token: late.token });
+    assert.equal(lateInfo.data.appointment.cancellable, false);
+    const lateCancel = await anon.rpc('self_service_cancel', { p_token: late.token });
+    assert.equal(lateCancel.data.code, 'cutoff');
+
+    // Rescheduling during the final three hours must still succeed: the new
+    // slot is reserved before the old one is released (same doctor, free slot).
+    const { data: freeListing } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: addDays(cairoToday(), 6),
+    });
+    assert.equal(freeListing.ok, true);
+    assert.ok(freeListing.slots.length > 0);
+    const target = freeListing.slots[freeListing.slots.length - 1];
+    const lateMove = await anon.rpc('self_service_reschedule', {
+      p_token: late.token, p_start: target.start,
+    });
+    assert.ifError(lateMove.error);
+    assert.equal(lateMove.data.ok, true, 'rescheduling stays available in the last three hours (issue #33)');
+    const moved = await service.from('appointments').select('starts_at, ends_at').eq('id', late.id).maybeSingle();
+    assert.ifError(moved.error);
+    assert.equal(new Date(moved.data.starts_at).getTime(), new Date(target.start).getTime());
+    assert.equal(
+      new Date(moved.data.ends_at).getTime(),
+      new Date(expectedEndsAt(target.start)).getTime(),
+      'ends_at is recomputed by the trigger for the reserved new slot',
+    );
+
+    // A started/past visit closes both moves for the patient link (staff
+    // permissions are unchanged and still operate freely).
+    const past = await anchoredFixture(new Date(t0 - 30 * 60_000).toISOString(), 94);
+    const pastCancel = await anon.rpc('self_service_cancel', { p_token: past.token });
+    assert.equal(pastCancel.data.code, 'cutoff');
+    const pastMove = await anon.rpc('self_service_reschedule', {
+      p_token: past.token, p_start: target.start,
+    });
+    assert.equal(pastMove.data.code, 'cutoff');
+  });
+
+  test('cancellation is rejected exactly at the 3-hour boundary (issue #33, transactional SQL)', { skip: localSqlReady ? false : 'requires SUPABASE_TEST_DB_URL pointing at the loopback Supabase database' }, () => {
+    // Inside one SQL transaction every statement — the fixture insert and
+    // both RPC checks — evaluates now() at the very same committed instant
+    // (transaction_timestamp()). Anchoring starts_at at exactly
+    // `transaction_timestamp() + interval '3 hours'` therefore exercises the
+    // equality case EXACTLY: remaining == 3h, with host clocks and network
+    // time excluded entirely. Nothing is persisted (rollback), and the calls
+    // run under the anon role exactly like the public API surface.
+    const token = tokenFor();
+    const sql = String.raw`
+\set token '${token}'
+\set token_hash '${hashOf(token)}'
+\set phone '${FIXTURE_PHONE(92)}'
+\set full_name 'Cutoff Equal Fixture'
+begin;
+insert into public.appointments
+  (full_name, phone, service, doctor, appointment_date, appointment_time,
+   status, starts_at, duration_minutes, buffer_minutes)
+values (
+  :'full_name', :'phone', 'teeth-cleaning', 'dr-mariam-ahmed',
+  ((transaction_timestamp() + interval '3 hours') at time zone 'Africa/Cairo')::date,
+  to_char((transaction_timestamp() + interval '3 hours') at time zone 'Africa/Cairo', 'HH12:MI AM'),
+  'confirmed', transaction_timestamp() + interval '3 hours', 30, 10)
+returning id as appt_id \gset
+insert into public.appointment_access_tokens (token_hash, appointment_id)
+values (:'token_hash', :'appt_id');
+set local role anon;
+select
+  (self_service_get(:'token') -> 'appointment' ->> 'editable') as editable,
+  (self_service_get(:'token') -> 'appointment' ->> 'cancellable') as cancellable
+\gset
+select self_service_cancel(:'token') ->> 'code' as cancel_code \gset
+select format('RESULT editable=%s cancellable=%s cancel_code=%s', :'editable', :'cancellable', :'cancel_code') as result;
+rollback;
+`;
+    const out = runLocalSql(sql);
+    const match = out.match(/RESULT editable=(\w+) cancellable=(\w+) cancel_code=(\S*)/);
+    assert.ok(match, `the boundary transaction printed no result: ${out.trim()}`);
+    assert.equal(match[1], 'true', 'rescheduling must stay possible exactly at the 3-hour boundary');
+    assert.equal(match[2], 'false', 'exactly 3 hours remaining must already read as not cancellable');
+    assert.equal(match[3], 'cutoff', 'cancellation at exactly 3 hours is rejected server-side');
+  });
+
+  test('unanchored appointment (NULL starts_at) fails closed for patient changes (issue #33)', async () => {
+    // A legacy/unanchored row has no absolute start, so "more than 3 hours
+    // remain" cannot be proven. The patient link must fail closed on both
+    // mutations (never invent a window) — only the clinic can manage such a
+    // visit. The patient sees both capabilities closed.
+    const ins = await service.from('appointments').insert({
+      full_name: 'Unanchored Cutoff', phone: FIXTURE_PHONE(96),
+      service: SERVICE, doctor: DOCTOR,
+      appointment_date: addDays(cairoToday(), 40),
+      appointment_time: '10:00 AM',
+      status: 'confirmed', starts_at: null, duration_minutes: 30, buffer_minutes: 10,
+    }).select('id').single();
+    assert.ifError(ins.error);
+    const token = tokenFor();
+    const tok = await service.from('appointment_access_tokens').insert({
+      token_hash: hashOf(token), appointment_id: ins.data.id,
+    });
+    assert.ifError(tok.error);
+
+    const info = await anon.rpc('self_service_get', { p_token: token });
+    assert.equal(info.data.appointment.editable, false, 'unanchored rows expose no reschedule window');
+    assert.equal(info.data.appointment.cancellable, false, 'unanchored rows expose no cancellation window');
+
+    const skipCancel = await anon.rpc('self_service_cancel', { p_token: token });
+    assert.equal(skipCancel.data.ok, false);
+    assert.equal(skipCancel.data.code, 'cutoff', 'cancellation cannot prove a window and fails closed');
+    const row = await service.from('appointments').select('status').eq('id', ins.data.id).maybeSingle();
+    assert.equal(row.data.status, 'confirmed', 'the visit itself was left untouched');
+    const tokensLeft = await service.from('appointment_access_tokens').select('token_hash').eq('appointment_id', ins.data.id);
+    assert.equal((tokensLeft.data ?? []).length, 1, 'the token survives a rejected cancellation');
+
+    const { data: listing } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: addDays(cairoToday(), 6),
+    });
+    assert.equal(listing.ok, true);
+    assert.ok(listing.slots.length > 0);
+    const skipMove = await anon.rpc('self_service_reschedule', {
+      p_token: token, p_start: listing.slots[0].start,
+    });
+    assert.equal(skipMove.data.ok, false);
+    assert.equal(skipMove.data.code, 'cutoff', 'rescheduling cannot prove a window and fails closed');
+  });
+
+  test('a concurrently-cancelled visit is never moved by the patient link (issue #33 write guard)', { skip: localSqlReady ? false : 'requires SUPABASE_TEST_DB_URL pointing at the loopback Supabase database' }, async () => {
+    // Deterministic race: a psql transaction performs the patient cancel and
+    // holds its row lock for 3 seconds before committing, while the patient
+    // reschedule (started mid-transaction) had already validated the old
+    // state. Without the write-time guard the reschedule would commit a move
+    // on top of (and after) a terminal cancellation; with it, the committed
+    // cancel wins deterministically and the reschedule reports the retired
+    // state.
+    const day = addDays(cairoToday(), 6);
+    const { data: listing } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: day,
+    });
+    assert.equal(listing.ok, true);
+    assert.ok(listing.slots.length > 0);
+    const start = listing.slots[listing.slots.length - 1].start;
+    const booked = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: start,
+      p_full_name: 'Concurrency Patient', p_phone: FIXTURE_PHONE(95), p_email: null, p_notes: null,
+    });
+    assert.ifError(booked.error);
+    assert.equal(booked.data.ok, true);
+    const token = tokenFor();
+    const tok = await service.from('appointment_access_tokens').insert({
+      token_hash: hashOf(token), appointment_id: booked.data.id,
+    });
+    assert.ifError(tok.error);
+    const target = listing.slots.find((s) => s.start !== start);
+
+    const holderOutput = [];
+    let holderDone = false;
+    const holder = spawn('docker', [
+      'exec', '-i', `supabase_db_${supabaseProjectId}`, 'psql', '-U', 'supabase_admin', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1',
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const holderClosed = new Promise((resolveClose) => holder.on('close', () => { holderDone = true; resolveClose(); }));
+    const holderLocked = new Promise((resolveReady, rejectReady) => {
+      holder.stdout.on('data', (chunk) => {
+        holderOutput.push(String(chunk));
+        if (/LOCKED/.test(holderOutput.join(''))) resolveReady();
+      });
+      holder.stderr.on('data', (chunk) => holderOutput.push(String(chunk)));
+      holder.on('error', rejectReady);
+      setTimeout(() => rejectReady(new Error(`holder never locked the row: ${holderOutput.join('')}`)), 20_000);
+    });
+    holder.stdin.write(
+      `begin;\n` +
+      `select coalesce(public.self_service_cancel('${token}') ->> 'ok', 'null') as holder_cancel_ok;\n` +
+      `\\echo LOCKED\n` +
+      `select pg_sleep(1.5);\n` +
+      `commit;\n`,
+    );
+    holder.stdin.end();
+
+    try {
+      await holderLocked;
+      // Started while the cancel holds the row: the reschedule validates the
+      // still-confirmed visit, then blocks on the row lock until the cancel
+      // commits — and must then refuse the write.
+      const move = await anon.rpc('self_service_reschedule', {
+        p_token: token, p_start: target.start,
+      });
+      assert.ifError(move.error);
+      assert.equal(move.data.ok, false, 'a cancelled visit cannot be rescheduled by the patient link');
+      assert.equal(move.data.code, 'unavailable', 'the write-time guard refuses to overwrite the committed cancel');
+
+      const row = await service.from('appointments').select('status, starts_at').eq('id', booked.data.id).maybeSingle();
+      assert.ifError(row.error);
+      assert.equal(row.data.status, 'cancelled');
+      assert.equal(
+        new Date(row.data.starts_at).getTime(),
+        new Date(start).getTime(),
+        'starts_at was untouched by the losing reschedule',
+      );
+      const tokensLeft = await service.from('appointment_access_tokens').select('token_hash').eq('appointment_id', booked.data.id);
+      assert.equal((tokensLeft.data ?? []).length, 0, 'the winning cancellation still deleted the token rows');
+    } finally {
+      if (!holderDone) holder.kill();
+      const killAfter = new Promise((resolveKill) => setTimeout(() => {
+        if (!holderDone) holder.kill();
+        resolveKill();
+      }, 5_000));
+      await Promise.race([holderClosed, killAfter]);
+    }
   });
 
   test('bad input fails closed', async () => {
