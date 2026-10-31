@@ -275,23 +275,18 @@ export default function ChatWidget() {
         <button
           onClick={() => setIsOpen(!isOpen)}
           className="relative w-16 h-16 rounded-full bg-gradient-to-br from-primary-500 to-primary-700 flex items-center justify-center shadow-2xl shadow-primary-600/30 hover:scale-105 transition-all duration-300 group"
-          aria-label={isArabic ? 'افتح المساعد' : 'Open chat assistant'}
+          aria-label={isArabic ? 'افتح مساعد بيور سمايل' : 'Open Pure Smile chat assistant'}
         >
-          {/* Simple clinic-branded chat icon */}
+          {/* Launcher artwork: the clinic's supplied Pure Smile icon asset.
+              Used only here — never as the site logo. */}
           {isOpen ? (
             <X className="w-7 h-7 text-white" />
           ) : (
-            <svg viewBox="0 0 48 48" aria-hidden="true" className="w-10 h-10 group-hover:scale-105 transition-transform">
-              <path d="M24 7v4" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
-              <circle cx="24" cy="6" r="2.5" fill="#B8F2E6" />
-              <rect x="10" y="12" width="28" height="25" rx="10" fill="white" />
-              <circle cx="19" cy="23" r="2.1" fill="#087FB8" />
-              <circle cx="29" cy="23" r="2.1" fill="#087FB8" />
-              <path d="M19 29c1.3 1.7 3 2.5 5 2.5s3.7-.8 5-2.5" fill="none" stroke="#087FB8" strokeWidth="2" strokeLinecap="round" />
-              <path d="M9 21H6m36 0h-3" stroke="white" strokeWidth="2" strokeLinecap="round" />
-              <circle cx="6" cy="21" r="1.5" fill="#B8F2E6" />
-              <circle cx="42" cy="21" r="1.5" fill="#B8F2E6" />
-            </svg>
+            <img
+              src="/pure-smile-chatbot-icon.jpeg"
+              alt=""
+              className="w-14 h-14 rounded-full object-cover group-hover:scale-105 transition-transform"
+            />
           )}
 
           {/* Pulsing ring */}

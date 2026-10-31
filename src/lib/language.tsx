@@ -15,8 +15,8 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     document.documentElement.lang = language;
     document.documentElement.dir = language === 'ar' ? 'rtl' : 'ltr';
     document.title = language === 'ar'
-      ? 'عيادات ابتسامة القاهرة لطب الأسنان | القاهرة الجديدة'
-      : 'Cairo Smile Dental Clinics | New Cairo';
+      ? 'عيادات بيور سمايل لطب الأسنان | القاهرة الجديدة'
+      : 'Pure Smile Dental Clinics | New Cairo';
   }, [language]);
 
   const value = useMemo(() => ({ language, setLanguage }), [language]);

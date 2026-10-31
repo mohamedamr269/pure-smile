@@ -203,10 +203,10 @@ export function makeHandler(deps = {}) {
         body: JSON.stringify({
           from: APPOINTMENT_EMAIL_FROM,
           to: [appointment.email],
-          subject: 'Cairo Smile Dental Clinics — تم تأكيد حجز موعدك / Your appointment is confirmed',
+          subject: 'Pure Smile Dental Clinics — تم تأكيد حجز موعدك / Your appointment is confirmed',
           text: [
-            'Thank you for booking with Cairo Smile Dental Clinics.',
-            'شكراً لحجزك في عيادات ابتسامة القاهرة.',
+            'Thank you for booking with Pure Smile Dental Clinics.',
+            'شكراً لحجزك في عيادات بيور سمايل.',
             '',
             `Doctor / الطبيب: ${doctorName}`,
             `Service / الخدمة: ${serviceName}`,

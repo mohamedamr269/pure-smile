@@ -295,8 +295,8 @@ export default function Booking() {
 
   const whatsappMessage = `${bilingual(
     language,
-    'مرحباً عيادات ابتسامة القاهرة، أود الاستفسار عن حجز موعد:',
-    'Hello Cairo Smile Dental Clinics, I would like to inquire about booking an appointment:',
+    'مرحباً عيادات بيور سمايل، أود الاستفسار عن حجز موعد:',
+    'Hello Pure Smile Dental Clinics, I would like to inquire about booking an appointment:',
   )}
 ${bilingual(language, 'الاسم', 'Name')}: ${form.full_name || '-'}
 ${bilingual(language, 'الهاتف', 'Phone')}: ${form.phone || '-'}

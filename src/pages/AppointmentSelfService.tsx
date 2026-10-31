@@ -326,7 +326,7 @@ export default function AppointmentSelfService() {
                         : 'Self-service changes closed because the visit is within (or past) the next 24 hours. To change it, please contact the clinic.',
                     )}
                     {' '}
-                    <a href={whatsappLink(bilingual(language, 'مرحباً، أود تعديل موعدي في عيادات ابتسامة القاهرة.', 'Hello, I would like to change my appointment at Cairo Smile Dental Clinics.'))} className="text-accent-600 font-semibold hover:underline">
+                    <a href={whatsappLink(bilingual(language, 'مرحباً، أود تعديل موعدي في عيادات بيور سمايل.', 'Hello, I would like to change my appointment at Pure Smile Dental Clinics.'))} className="text-accent-600 font-semibold hover:underline">
                       {bilingual(language, 'واتساب', 'WhatsApp')}
                     </a>
                   </div>

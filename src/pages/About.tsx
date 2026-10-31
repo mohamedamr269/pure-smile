@@ -38,7 +38,7 @@ export default function About() {
   return (
     <div className="pt-16 lg:pt-20">
       <PageHero
-        title={bilingual(language, 'عن عيادات ابتسامة القاهرة', 'About Cairo Smile Dental Clinics')}
+        title={bilingual(language, 'عن عيادات بيور سمايل', 'About Pure Smile Dental Clinics')}
         subtitle={bilingual(language, 'فريق يهتم بصحة أسنانك وراحتك، ويساعدك على اتخاذ قرارات مناسبة لابتسامتك.', 'A dental team focused on your oral health and comfort, helping you make informed choices for your smile.')}
         crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'عن العيادة', 'About') }]}
       />
@@ -50,7 +50,7 @@ export default function About() {
             <div className="relative">
               <img
                 src="https://images.pexels.com/photos/6473194/pexels-photo-6473194.jpeg?auto=compress&cs=tinysrgb&h=700&w=900"
-                alt={bilingual(language, 'داخل عيادات ابتسامة القاهرة', 'Cairo Smile Dental Clinics interior')}
+                alt={bilingual(language, 'داخل عيادات بيور سمايل', 'Pure Smile Dental Clinics interior')}
                 className="rounded-3xl shadow-xl object-cover w-full h-[420px] lg:h-[500px]"
               />
               <div className="absolute -bottom-6 -right-6 bg-primary-600 text-white rounded-2xl p-6 shadow-2xl hidden sm:block">
@@ -65,7 +65,7 @@ export default function About() {
               </h2>
               <div className="space-y-4 mt-6 text-neutral-600 leading-relaxed">
                 <p>
-                  {bilingual(language, 'تقدم عيادات ابتسامة القاهرة خدمات طب الأسنان للأسرة في القاهرة الجديدة. نحرص على أن يشعر كل مريض بالترحيب، وأن يفهم خيارات العلاج المتاحة له.', 'Cairo Smile Dental Clinics provides family dental care in New Cairo. We want every patient to feel welcome and understand the treatment options available to them.')}
+                  {bilingual(language, 'تقدم عيادات بيور سمايل خدمات طب الأسنان للأسرة في القاهرة الجديدة. نحرص على أن يشعر كل مريض بالترحيب، وأن يفهم خيارات العلاج المتاحة له.', 'Pure Smile Dental Clinics provides family dental care in New Cairo. We want every patient to feel welcome and understand the treatment options available to them.')}
                 </p>
                 <p>
                   {bilingual(language, 'نؤمن بالوضوح والاهتمام وشرح خطوات العلاج قبل البدء بها. ونستخدم تقنيات حديثة لدعم التشخيص وتجربة علاج مريحة.', 'We value clear communication, thoughtful care, and explaining treatment before it begins. Modern tools support accurate diagnosis and a more comfortable experience.')}
@@ -147,7 +147,7 @@ export default function About() {
             </div>
             <div>
               <span className="label-eyebrow">Why Choose Us</span>
-              <h2 className="section-title mt-2">{bilingual(language, 'رعاية ابتسامة القاهرة', 'The Cairo Smile Difference')}</h2>
+              <h2 className="section-title mt-2">{bilingual(language, 'رعاية بيور سمايل', 'The Pure Smile Difference')}</h2>
               <p className="section-subtitle">
                 We do not just fix teeth — we build relationships. Here is what sets us apart.
               </p>
