@@ -383,6 +383,11 @@ inspector_port = 8083
 # The Deno major version to use.
 deno_version = 2
 
+[functions.chat-webhook]
+# Public website visitors are not signed-in Supabase users. The function
+# validates the request itself and keeps webhook credentials server-side.
+verify_jwt = false
+
 # [edge_runtime.secrets]
 # secret_key = "env(SECRET_VALUE)"
 
