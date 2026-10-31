@@ -39,3 +39,9 @@ A situation where a phone number matches existing patient records under a differ
 
 **Unmerged appointment**:
 An appointment not yet linked to a patient record (such as legacy appointments). Remains unmerged until authorized staff explicitly reviews and confirms a clear match.
+
+**Appointment notification**:
+The server-authoritative record of one message the clinic owes a patient for one appointment - a **reminder**, due two hours before the visit starts, and a **feedback request**, due two hours after the visit's scheduled end. One of each per appointment, ever: duplicates are impossible at the storage layer. Rescheduling re-times a pending message; cancelling or revoking keeps the sent history. A reminder is deliverable only while the visit is still active; a feedback request only after staff mark the visit completed.
+
+**Notification claim**:
+The atomic worker step that takes ownership of a due, deliverable message so exactly one delivery program can send it. A failed delivery de-schedules a retry (the attempt count and next retry time live on the row) until attempts are exhausted; a crashed worker's claim expires and the row becomes claimable again.
