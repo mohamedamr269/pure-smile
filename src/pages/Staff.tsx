@@ -1,5 +1,4 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
-import { Link } from 'react-router-dom';
 import {
   Calendar,
   Clock,
@@ -935,7 +934,7 @@ export default function Staff() {
               ) : (
                 <AlertCircle className="w-4 h-4 flex-shrink-0" />
               )}
-              <span>{bannerMessage.text}{(bannerMessage.bookingReference || bannerMessage.appointmentId) && <> · {bilingual(language, 'رقم الحجز', 'Booking ID')}: <code className="select-all" data-testid="staff-booking-reference">{bannerMessage.bookingReference ?? bannerMessage.appointmentId}</code> <Link className="underline font-semibold" to={`/appointment/${bannerMessage.bookingReference ?? bannerMessage.appointmentId}`}>{bilingual(language, 'تتبّع', 'Track')}</Link></>}</span>
+              <span>{bannerMessage.text}{(bannerMessage.bookingReference || bannerMessage.appointmentId) && <> · {bilingual(language, 'رقم الحجز', 'Booking ID')}: <code className="select-all" data-testid="staff-booking-reference">{bannerMessage.bookingReference ?? bannerMessage.appointmentId}</code> <span className="text-xs opacity-80">{bilingual(language, 'ابحث به في القائمة للوصول للموعد', 'search it in the roster to open the appointment')}</span></>}</span>
             </div>
             <button
               onClick={() => setBannerMessage(null)}

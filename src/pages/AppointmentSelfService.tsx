@@ -25,8 +25,10 @@ import {
   type SlotDay,
 } from '../lib/onlineBooking';
 
-// Patient self-service accepts either a booking UUID or a legacy e-mailed token.
-// The server treats the unguessable UUID as a bearer reference and enforces cutoffs.
+// Patient self-service opens only through the secure e-mailed token link.
+// A booking ID alone — the readable reference or the appointment UUID — can no
+// longer look up or manage an appointment (issue #32); tracking by Booking ID
+// is a staff-only capability in the authenticated staff panel.
 export default function AppointmentSelfService() {
   const { token: routeReference } = useParams();
   const { language } = useLanguage();
@@ -34,8 +36,6 @@ export default function AppointmentSelfService() {
 
   const [info, setInfo] = useState<SelfServiceInfo | null>(null);
   const [loading, setLoading] = useState(Boolean(routeReference));
-  const [referenceInput, setReferenceInput] = useState(routeReference ?? '');
-  const [activeReference, setActiveReference] = useState(routeReference ?? '');
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<'view' | 'reschedule'>('view');
   const [day, setDay] = useState('');
@@ -43,6 +43,8 @@ export default function AppointmentSelfService() {
   const [slotsLoading, setSlotsLoading] = useState(false);
   const [chosen, setChosen] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
+
+  const activeReference = routeReference ?? '';
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -58,11 +60,6 @@ export default function AppointmentSelfService() {
       setLoading(false);
     }
   }, [activeReference, language]);
-
-  useEffect(() => {
-    setReferenceInput(routeReference ?? '');
-    setActiveReference(routeReference ?? '');
-  }, [routeReference]);
 
   useEffect(() => {
     if (activeReference) void load();
@@ -134,8 +131,8 @@ export default function AppointmentSelfService() {
         title={bilingual(language, heading.ar, heading.en)}
         subtitle={bilingual(
           language,
-          'أدخل رقم الحجز لمتابعة حالته أو تعديله أو إلغائه. لا يلزم تحقق بالبريد أو الهاتف، والتعديل الذاتي متاح حتى ٢٤ ساعة قبل الموعد.',
-          'Enter your booking ID to view, reschedule, or cancel it. No email or phone verification is required; self-service changes are available until 24 hours before the visit.',
+          'استخدم الرابط الآمن الوارد في بريد التأكيد لعرض موعدك أو تعديله أو إلغائه. رقم الحجز وحده لا يفتح هذه الصفحة، والتعديل الذاتي متاح حتى ٢٤ ساعة قبل الموعد.',
+          'Use the secure link from your confirmation e-mail to view, reschedule, or cancel your appointment. A booking ID alone cannot open this page; self-service changes are available until 24 hours before the visit.',
         )}
         crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'موعدك', 'Your Appointment') }]}
       />
@@ -150,22 +147,26 @@ export default function AppointmentSelfService() {
             )}
 
             {!loading && !activeReference && (
-              <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); setActiveReference(referenceInput.trim()); }}>
-                <label className="block text-sm font-semibold text-neutral-700" htmlFor="appointment-reference">
-                  {bilingual(language, 'أدخل رقم الحجز لمتابعته', 'Enter your booking ID to track it')}
-                </label>
-                <input id="appointment-reference" className="input-field" value={referenceInput} onChange={(event) => setReferenceInput(event.target.value)} required autoComplete="off" />
-                <button type="submit" className="btn-primary w-full" disabled={!referenceInput.trim()}>
-                  {bilingual(language, 'عرض الموعد', 'Find appointment')}
-                </button>
-              </form>
+              <div className="text-center py-8 space-y-4">
+                <CheckCircle2 className="w-10 h-10 text-primary-400 mx-auto" />
+                <p className="text-sm text-neutral-700 leading-relaxed">
+                  {bilingual(
+                    language,
+                    'لا حاجة لإدخال أي رقم هنا. استخدم رابط الخدمة الذاتية داخل بريد تأكيد الحجز لعرض موعدك أو تعديله أو إلغائه حتى ٢٤ ساعة قبل الموعد.',
+                    'There is nothing to type here. Use the self-service link inside your booking confirmation e-mail to view, reschedule, or cancel your appointment up to 24 hours before the visit.',
+                  )}
+                </p>
+                <p className="text-sm text-neutral-500">
+                  {bilingual(language, 'لم يصلك البريد أو نسيت الرابط؟ تواصل معنا', 'Did not receive the e-mail or lost the link? Contact us')}{' '}
+                  <a href={`tel:${clinicInfo.phone}`} className="text-primary-600 font-medium">{clinicInfo.phone}</a>
+                </p>
+              </div>
             )}
 
             {!loading && error && (
               <div className="text-center py-8">
                 <AlertCircle className="w-10 h-10 text-red-500 mx-auto mb-4" />
                 <p className="text-sm text-neutral-700 mb-6">{error}</p>
-                {activeReference && <button type="button" className="btn-outline text-sm" onClick={() => { setActiveReference(''); setReferenceInput(''); }}>{bilingual(language, 'إدخال رقم آخر', 'Enter another ID')}</button>}
                 <p className="text-sm text-neutral-500">
                   {bilingual(language, 'اتصل بنا', 'Call us')}{' '}
                   <a href={`tel:${clinicInfo.phone}`} className="text-primary-600 font-medium">{clinicInfo.phone}</a>
@@ -331,9 +332,6 @@ export default function AppointmentSelfService() {
                     </a>
                   </div>
                 )}
-                {!routeReference && <button type="button" className="btn-outline w-full mt-4" onClick={() => { setActiveReference(''); setReferenceInput(''); }}>
-                  {bilingual(language, 'متابعة حجز آخر', 'Track another booking')}
-                </button>}
               </>
             )}
           </div>

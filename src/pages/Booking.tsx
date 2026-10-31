@@ -268,8 +268,10 @@ export default function Booking() {
 
       // Reservation confirmed immediately! Show success without waiting for
       // email (the followup resolves independently whenever it settles).
-      // Prefer the readable booking reference (#26); the UUID remains valid
-      // wherever the server did not hand back a reference.
+      // Prefer the readable booking reference (#26); the UUID remains a
+      // display fallback wherever the server did not hand back a reference.
+      // The Booking ID is for staff-assisted tracking only (issue #32): public
+      // self-service works solely through the secure e-mailed token link.
       setAppointmentReference(outcome.bookingReference ?? outcome.appointmentId);
       setSuccess(true);
       setSubmitting(false);
@@ -344,7 +346,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
             {appointmentReference && (
               <div className="rounded-xl border border-primary-200 bg-primary-50 p-4 mb-6 text-left rtl:text-right" data-testid="booking-reference">
                 <p className="text-sm font-semibold text-primary-900 mb-2">
-                  {bilingual(language, 'رقم الحجز — احتفظ به لمتابعة الموعد', 'Booking ID — keep it to track your appointment')}
+                  {bilingual(language, 'رقم الحجز — احتفظ به ليبينه موظفو العيادة عند تتبّع موعدك', 'Booking ID — keep it so clinic staff can look up your appointment')}
                 </p>
                 <code className="block rounded-lg bg-white px-3 py-2 text-sm text-neutral-900 break-all select-all">{appointmentReference}</code>
                 <div className="flex flex-col sm:flex-row gap-2 mt-3">
@@ -353,10 +355,14 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   }}>
                     {referenceCopied ? bilingual(language, 'تم النسخ', 'Copied') : bilingual(language, 'نسخ رقم الحجز', 'Copy booking ID')}
                   </button>
-                  <Link to={`/appointment/${appointmentReference}`} className="btn-primary text-sm">
-                    {bilingual(language, 'متابعة أو تعديل الموعد', 'Track or manage appointment')}
-                  </Link>
                 </div>
+                <p className="text-xs text-neutral-500 mt-2">
+                  {bilingual(
+                    language,
+                    'إدارة الموعد ذاتياً (التعديل أو الإلغاء) تتم عبر الرابط الآمن في بريد التأكيد فقط؛ رقم الحجز لا يفتح هذه الصفحة.',
+                    'Self-service changes (reschedule or cancel) happen only through the secure link in your confirmation e-mail; a booking ID cannot open it.',
+                  )}
+                </p>
               </div>
             )}
 
@@ -386,8 +392,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   <p className="text-neutral-600 leading-relaxed">
                     {bilingual(
                       language,
-                      'موعدك مؤكد. احتفظ برقم الحجز أعلاه لمتابعته أو تعديله أو إلغائه؛ لا تحتاج إلى تحقق عبر البريد أو الهاتف.',
-                      'Your appointment is confirmed. Keep the booking ID above to track, reschedule, or cancel it; no email or phone verification is required.',
+                      'موعدك مؤكد. احتفظ برقم الحجز أعلاه؛ يعتمد عليه موظفو العيادة لتتبّع موعدك. للتعديل أو الإلغاء ذاتياً استخدم رابط بريد التأكيد، أو تواصل مع العيادة.',
+                      'Your appointment is confirmed. Keep the booking ID above; clinic staff rely on it to track your appointment. For self-service changes use the link in the confirmation e-mail, or contact the clinic.',
                     )}
                   </p>
                 </div>

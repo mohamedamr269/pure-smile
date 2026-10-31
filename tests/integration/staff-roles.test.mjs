@@ -1171,7 +1171,9 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.equal(created.data.patient_record_id, record.data.id, 'the selected reusable patient record is linked');
     const sharedRef = created.data.booking_reference ?? created.data.id;
     assert.equal(recepBrowser.window.document.querySelector('[data-testid="staff-booking-reference"]')?.textContent, sharedRef, 'the receptionist sees the readable booking reference to share');
-    assert.ok(recepBrowser.window.document.querySelector(`a[href="/appointment/${sharedRef}"]`), "the receptionist can open the patient's tracking page");
+    // Issue #32: the patient's self-service page opens only through the secure
+    // e-mailed token link; booking IDs are never minted into URLs.
+    assert.ok(!recepBrowser.window.document.querySelector('a[href^="/appointment/"]'), 'staff UI never links patients to a Booking-ID tracking URL');
 
     // The shared component and server-authoritative RPC are available to the
     // administrator role as well as the receptionist.
@@ -1362,7 +1364,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.equal(created.data.patient_record_id, patient.data.id, 'the new appointment links its newly created patient record');
     const sharedRef13 = created.data.booking_reference ?? created.data.id;
     assert.equal(recepBrowser.window.document.querySelector('[data-testid="staff-booking-reference"]')?.textContent, sharedRef13, 'the receptionist sees the readable booking reference to share');
-    assert.ok(recepBrowser.window.document.querySelector(`a[href="/appointment/${sharedRef13}"]`), 'the receptionist can open the patient tracking page');
+    assert.ok(!recepBrowser.window.document.querySelector('a[href^="/appointment/"]'), 'no Booking-ID tracking URL is offered to patients');
 
     // The fresh row renders on the server-paged roster once the live reload
     // lands (debounced 250 ms + the fetch itself); poll with the same

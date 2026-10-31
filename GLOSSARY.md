@@ -10,6 +10,9 @@ A visit for a patient with a selected service, doctor, and date and time.
 **Confirmed appointment**:
 An appointment whose time has been reserved after availability was checked. Staff approval is not part of confirmation.
 
+**Booking ID**:
+A readable identifier displayed for a booking. Patients may share it with clinic staff for lookup in the authenticated panel; it does not grant public access. Patient self-service uses the secure token link delivered by e-mail.
+
 **Doctor availability**:
 The times when a doctor can see patients, based on their recurring working hours and date-specific exceptions.
 
