@@ -72,6 +72,28 @@ and settled decisions below; the glossary holds the complete term list.
   pagination and a stable filtered total; the browser never receives full
   appointment history to filter client-side. Status actions, staff RBAC, and
   anonymous restrictions are unchanged.
+- **Issue #34 (reminder & feedback-request tracking)** — the clinic owes
+  exactly **one reminder and one feedback request per appointment**, tracked
+  as a row each in `appointment_notifications` with the message type, due
+  time, status, sent time, creation time, attempt count, next retry time,
+  and one business-safe diagnostic reason; a unique
+  (appointment_id, type) index makes duplicates impossible at the storage
+  layer, not by sender discipline. An `appointments` trigger holds the
+  tracking rows to the visit's lifecycle on every scheduling path: a visit
+  is tracked when it is active (pending/confirmed) and anchored
+  (absolute start + configured duration), the reminder is due 2 hours
+  before it and the feedback request 2 hours after its scheduled end;
+  reschedule re-times still-pending rows transactionally (delivered history
+  keeps its sent/scheduled times), cancellation revokes still-owed rows as
+  non-deliverable with a safe reason, completion revokes only the reminder
+  because completion is exactly the gate that makes feedback deliverable.
+  The delivery program claims and reports through two service-role RPCs
+  (`claim_appointment_notifications` / `report_appointment_notification`)
+  with row-locked exclusivity, attempt counting, a stepped retry backoff,
+  and a claim lease for crashed workers; reminders are deliverable only
+  while a visit is still active, feedback requests only for completed
+  visits. No patient-visible surface changes.
+
 
 ## Code map
 
