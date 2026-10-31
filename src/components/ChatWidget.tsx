@@ -11,6 +11,23 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { useLanguage } from '../lib/language';
+import { supabase } from '../lib/supabase';
+
+const MAX_TEXT_LENGTH = 2_000;
+const MAX_MEDIA_BYTES = 2 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_AUDIO_TYPES = new Set(['audio/webm', 'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg']);
+
+function loadChatSessionId(): string | null {
+  try {
+    const value = sessionStorage.getItem('pure-smile-chat-session');
+    return value && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+      ? value
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 type Message = {
   id: string;
@@ -80,6 +97,8 @@ export default function ChatWidget() {
   const [typing, setTyping] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotification, setShowNotification] = useState(true);
+  const [sessionId, setSessionId] = useState<string | null>(loadChatSessionId);
+  const sendingRef = useRef(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -108,83 +127,113 @@ export default function ChatWidget() {
     setMessages((prev) => [...prev, msg]);
   };
 
+  const sendChatMessage = async (type: Message['type'], content: string, durationSeconds?: number) => {
+    if (sendingRef.current) return;
+    const cleanContent = type === 'text' ? content.trim() : content;
+    if (!cleanContent || (type === 'text' && cleanContent.length > MAX_TEXT_LENGTH)) {
+      addMessage({
+        id: crypto.randomUUID(), sender: 'bot', type: 'text',
+        content: isArabic ? 'الرسالة النصية طويلة جدًا. الحد الأقصى 2000 حرف.' : 'That message is too long. Please keep it under 2,000 characters.',
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    sendingRef.current = true;
+    const messageId = crypto.randomUUID();
+    const userMsg: Message = {
+      id: messageId,
+      sender: 'user',
+      type,
+      content: cleanContent,
+      duration: durationSeconds,
+      timestamp: Date.now(),
+    };
+    addMessage(userMsg);
+    setTyping(true);
+    try {
+      let reply: string;
+      let replyMessageId = crypto.randomUUID();
+      if (supabase) {
+        const { data, error } = await supabase.functions.invoke('chat-webhook', {
+          body: {
+            session_id: sessionId,
+            message_id: messageId,
+            type,
+            content: cleanContent,
+            ...(type === 'voice' && durationSeconds ? { duration_seconds: durationSeconds } : {}),
+          },
+        });
+        if (error || !data?.ok || typeof data.reply !== 'string') throw new Error('Chat request failed');
+        reply = data.reply;
+        replyMessageId = typeof data.reply_message_id === 'string' ? data.reply_message_id : replyMessageId;
+        if (typeof data.session_id === 'string') {
+          setSessionId(data.session_id);
+          try { sessionStorage.setItem('pure-smile-chat-session', data.session_id); } catch { /* session remains in memory */ }
+        }
+      } else {
+        reply = type === 'text'
+          ? getBotResponse(cleanContent)
+          : isArabic
+            ? 'استقبلنا رسالتك. يمكنك التواصل مع العيادة إذا احتجت مساعدة إضافية.'
+            : 'We received your message. Please contact the clinic if you need more help.';
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      addMessage({
+        id: replyMessageId,
+        sender: 'bot',
+        type: 'text',
+        content: reply,
+        timestamp: Date.now(),
+      });
+      if (!isOpen) setUnreadCount((count) => count + 1);
+    } catch {
+      addMessage({
+        id: crypto.randomUUID(),
+        sender: 'bot',
+        type: 'text',
+        content: isArabic
+          ? 'تعذر إرسال الرسالة الآن. حاول مرة أخرى بعد قليل.'
+          : 'Your message could not be sent. Please try again in a moment.',
+        timestamp: Date.now(),
+      });
+    } finally {
+      sendingRef.current = false;
+      setTyping(false);
+    }
+  };
+
   const sendTextMessage = () => {
     const text = input.trim();
     if (!text) return;
-    const userMsg: Message = {
-      id: `u-${Date.now()}`,
-      sender: 'user',
-      type: 'text',
-      content: text,
-      timestamp: Date.now(),
-    };
-    addMessage(userMsg);
     setInput('');
-    setTyping(true);
-    setTimeout(() => {
-      const response = getBotResponse(text);
-      const botMsg: Message = {
-        id: `b-${Date.now()}`,
-        sender: 'bot',
-        type: 'text',
-        content: response,
-        timestamp: Date.now(),
-      };
-      addMessage(botMsg);
-      setTyping(false);
-      if (!isOpen) setUnreadCount((c) => c + 1);
-    }, 1200);
+    void sendChatMessage('text', text);
   };
 
   const handleQuickReply = (action: string) => {
-    const userMsg: Message = {
-      id: `u-${Date.now()}`,
-      sender: 'user',
-      type: 'text',
-      content: quickReplies.find((q) => q.action === action)?.label ?? action,
-      timestamp: Date.now(),
-    };
-    addMessage(userMsg);
-    setTyping(true);
-    setTimeout(() => {
-      const botMsg: Message = {
-        id: `b-${Date.now()}`,
-        sender: 'bot',
-        type: 'text',
-        content: botResponses[action] ?? botResponses.default,
-        timestamp: Date.now(),
-      };
-      addMessage(botMsg);
-      setTyping(false);
-    }, 1000);
+    void sendChatMessage('text', quickReplies.find((reply) => reply.action === action)?.label ?? action);
   };
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!ALLOWED_IMAGE_TYPES.has(file.type) || file.size > MAX_MEDIA_BYTES) {
+      addMessage({
+        id: crypto.randomUUID(), sender: 'bot', type: 'text',
+        content: isArabic ? 'ارفع صورة JPG أو PNG أو WebP لا يتجاوز حجمها 2 ميجابايت.' : 'Upload a JPG, PNG, or WebP image smaller than 2 MB.',
+        timestamp: Date.now(),
+      });
+      e.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
-      const userMsg: Message = {
-        id: `u-${Date.now()}`,
-        sender: 'user',
-        type: 'image',
-        content: reader.result as string,
-        timestamp: Date.now(),
-      };
-      addMessage(userMsg);
-      setTyping(true);
-      setTimeout(() => {
-        const botMsg: Message = {
-          id: `b-${Date.now()}`,
-          sender: 'bot',
-          type: 'text',
-          content: "Thanks for sharing that image! I can see you've uploaded a photo. For a proper assessment, our doctors would need to examine you in person. Would you like to book a consultation so they can take a closer look?",
-          timestamp: Date.now(),
-        };
-        addMessage(botMsg);
-        setTyping(false);
-      }, 1500);
+      if (typeof reader.result === 'string') void sendChatMessage('image', reader.result);
     };
+    reader.onerror = () => addMessage({
+      id: crypto.randomUUID(), sender: 'bot', type: 'text',
+      content: isArabic ? 'تعذر قراءة الصورة. حاول رفعها مرة أخرى.' : 'The image could not be read. Please upload it again.',
+      timestamp: Date.now(),
+    });
     reader.readAsDataURL(file);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
@@ -198,33 +247,27 @@ export default function ChatWidget() {
         if (e.data.size > 0) audioChunksRef.current.push(e.data);
       };
       recorder.onstop = () => {
-        const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+        const audioType = (recorder.mimeType || 'audio/webm').split(';', 1)[0];
+        const blob = new Blob(audioChunksRef.current, { type: audioType });
+        stream.getTracks().forEach((track) => track.stop());
+        if (!ALLOWED_AUDIO_TYPES.has(blob.type) || blob.size > MAX_MEDIA_BYTES) {
+          addMessage({
+            id: crypto.randomUUID(), sender: 'bot', type: 'text',
+            content: isArabic ? 'التسجيل الصوتي غير مدعوم أو أكبر من 2 ميجابايت.' : 'That audio format is not supported or the recording is larger than 2 MB.',
+            timestamp: Date.now(),
+          });
+          return;
+        }
         const reader = new FileReader();
         reader.onload = () => {
-          const userMsg: Message = {
-            id: `u-${Date.now()}`,
-            sender: 'user',
-            type: 'voice',
-            content: reader.result as string,
-            duration: recordingTime,
-            timestamp: Date.now(),
-          };
-          addMessage(userMsg);
-          setTyping(true);
-          setTimeout(() => {
-            const botMsg: Message = {
-              id: `b-${Date.now()}`,
-              sender: 'bot',
-              type: 'text',
-              content: "Thanks for your voice message! I've received it. For now, I can best help you through text — but our team will review your message. Is there anything specific I can help you with?",
-              timestamp: Date.now(),
-            };
-            addMessage(botMsg);
-            setTyping(false);
-          }, 1500);
+          if (typeof reader.result === 'string') void sendChatMessage('voice', reader.result, recordingTime);
         };
+        reader.onerror = () => addMessage({
+          id: crypto.randomUUID(), sender: 'bot', type: 'text',
+          content: isArabic ? 'تعذر قراءة التسجيل. حاول مرة أخرى.' : 'The recording could not be read. Please try again.',
+          timestamp: Date.now(),
+        });
         reader.readAsDataURL(blob);
-        stream.getTracks().forEach((t) => t.stop());
       };
       recorder.start();
       mediaRecorderRef.current = recorder;
@@ -358,6 +401,7 @@ export default function ChatWidget() {
                   <button
                     key={qr.action}
                     onClick={() => handleQuickReply(qr.action)}
+                    disabled={typing}
                     className="flex items-center gap-2 px-4 py-2.5 bg-white border border-primary-100 rounded-xl text-sm font-medium text-primary-700 hover:bg-primary-50 hover:border-primary-300 transition-all duration-200 text-left shadow-sm"
                   >
                     <qr.icon className="w-4 h-4 text-primary-500" />
@@ -389,12 +433,13 @@ export default function ChatWidget() {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/jpeg,image/png,image/webp"
                 onChange={handleImageUpload}
                 className="hidden"
               />
               <button
                 onClick={() => fileInputRef.current?.click()}
+                disabled={typing}
                 className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
                 aria-label="Upload image"
               >
@@ -402,6 +447,7 @@ export default function ChatWidget() {
               </button>
               <button
                 onClick={startRecording}
+                disabled={typing}
                 className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
                 aria-label="Record voice message"
               >
@@ -409,15 +455,17 @@ export default function ChatWidget() {
               </button>
               <input
                 type="text"
+                maxLength={MAX_TEXT_LENGTH}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && sendTextMessage()}
+                disabled={typing}
                 placeholder="Type a message..."
                 className="flex-1 px-3 py-2 text-sm rounded-full bg-neutral-100 border-0 focus:outline-none focus:ring-2 focus:ring-primary-300 transition-all"
               />
               <button
                 onClick={sendTextMessage}
-                disabled={!input.trim()}
+                disabled={!input.trim() || typing}
                 className="w-9 h-9 rounded-full bg-primary-600 text-white flex items-center justify-center hover:bg-primary-700 transition-all flex-shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
                 aria-label="Send message"
               >
