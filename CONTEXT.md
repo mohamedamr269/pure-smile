@@ -26,7 +26,9 @@ and settled decisions below; the glossary holds the complete term list.
   manage for anonymous callers.
 - **Self-service link** — an email-only link carrying the SHA-256-hashed
   self-service token; the token remains usable for viewing and eligible
-  changes before the 24-hour cutoff. Cancellation (public or staff) deletes
+  changes: rescheduling until the appointment starts, and patient
+  cancellation until **3 hours** before it (issue #33; the superseded single
+  24-hour cutoff is retired). Cancellation (public or staff) deletes
   the token rows, making the link single-use.
 - **Patient record** — a staff-only record containing a patient's booking
   contact details (name, phone, email); contains no clinical data.
@@ -38,7 +40,9 @@ and settled decisions below; the glossary holds the complete term list.
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
   booking displays its booking ID (random UUID, readable reference since
   issue #26) for staff-assisted tracking, while public self-service runs
-  solely through the secure e-mailed token link (issue #32); optional
+  solely through the secure e-mailed token link (issue #32) with the
+  patient cutoffs of issue #33 — rescheduling until the visit starts,
+  cancellation until 3 hours before it; optional
   bilingual confirmation e-mail remains independent of booking success;
   staff appointment changes are manual-notification-only.
 - **Issue #2 (schedules & atomic availability)** — staff-only management via

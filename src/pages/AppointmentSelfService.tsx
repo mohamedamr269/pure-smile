@@ -131,8 +131,8 @@ export default function AppointmentSelfService() {
         title={bilingual(language, heading.ar, heading.en)}
         subtitle={bilingual(
           language,
-          'استخدم الرابط الآمن الوارد في بريد التأكيد لعرض موعدك أو تعديله أو إلغائه. رقم الحجز وحده لا يفتح هذه الصفحة، والتعديل الذاتي متاح حتى ٢٤ ساعة قبل الموعد.',
-          'Use the secure link from your confirmation e-mail to view, reschedule, or cancel your appointment. A booking ID alone cannot open this page; self-service changes are available until 24 hours before the visit.',
+          'استخدم الرابط الآمن الوارد في بريد التأكيد لعرض موعدك أو تعديله أو إلغائه. رقم الحجز وحده لا يفتح هذه الصفحة، والتعديل متاح حتى بدء الموعد، والإلغاء الذاتي حتى ٣ ساعات قبله.',
+          'Use the secure link from your confirmation e-mail to view, reschedule, or cancel your appointment. A booking ID alone cannot open this page; rescheduling stays open until the visit starts, and online cancellation until 3 hours before.',
         )}
         crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'موعدك', 'Your Appointment') }]}
       />
@@ -152,8 +152,8 @@ export default function AppointmentSelfService() {
                 <p className="text-sm text-neutral-700 leading-relaxed">
                   {bilingual(
                     language,
-                    'لا حاجة لإدخال أي رقم هنا. استخدم رابط الخدمة الذاتية داخل بريد تأكيد الحجز لعرض موعدك أو تعديله أو إلغائه حتى ٢٤ ساعة قبل الموعد.',
-                    'There is nothing to type here. Use the self-service link inside your booking confirmation e-mail to view, reschedule, or cancel your appointment up to 24 hours before the visit.',
+                    'لا حاجة لإدخال أي رقم هنا. استخدم رابط الخدمة الذاتية داخل بريد تأكيد الحجز لعرض موعدك، أو تعديله حتى بدء الموعد، أو إلغائه حتى ٣ ساعات قبله.',
+                    'There is nothing to type here. Use the self-service link inside your booking confirmation e-mail to view your appointment, reschedule it until the visit starts, or cancel it until 3 hours before.',
                   )}
                 </p>
                 <p className="text-sm text-neutral-500">
@@ -227,23 +227,48 @@ export default function AppointmentSelfService() {
 
                 {appt.editable ? (
                   mode === 'view' ? (
-                    <div className="flex flex-col sm:flex-row gap-3">
-                      <button
-                        onClick={() => {
-                          setMode('reschedule');
-                          setError(null);
-                          loadSlots(day || cairoToday());
-                        }}
-                        className="btn-primary flex-1"
-                      >
-                        <Calendar className="w-5 h-5" />
-                        {bilingual(language, 'تعديل الموعد', 'Reschedule')}
-                      </button>
-                      <button onClick={doCancel} disabled={working} className="btn-outline flex-1">
-                        {working ? <Loader2 className="w-5 h-5 animate-spin" /> : <XCircle className="w-5 h-5" />}
-                        {bilingual(language, 'إلغاء الموعد', 'Cancel')}
-                      </button>
-                    </div>
+                    <>
+                      <div className="flex flex-col sm:flex-row gap-3">
+                        <button
+                          onClick={() => {
+                            setMode('reschedule');
+                            setError(null);
+                            loadSlots(day || cairoToday());
+                          }}
+                          className="btn-primary flex-1"
+                        >
+                          <Calendar className="w-5 h-5" />
+                          {bilingual(language, 'تعديل الموعد', 'Reschedule')}
+                        </button>
+                        <button
+                          onClick={doCancel}
+                          disabled={working || !appt.cancellable}
+                          className="btn-outline flex-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          {working ? <Loader2 className="w-5 h-5 animate-spin" /> : <XCircle className="w-5 h-5" />}
+                          {bilingual(language, 'إلغاء الموعد', 'Cancel')}
+                        </button>
+                      </div>
+                      {!appt.cancellable && (
+                        // Issue #33: inside the last three hours the server
+                        // rejects patient cancellation, but rescheduling above
+                        // stays buttoned-up and available until the visit.
+                        <div className="mt-4 p-4 rounded-xl bg-neutral-50 border border-neutral-200 text-sm text-neutral-700">
+                          {bilingual(
+                            language,
+                            'الإلغاء الإلكتروني غير متاح لأن الموعد يبدأ خلال ٣ ساعات أو أقل. يمكنك تعديل الموعد أعلاه حتى بدء الزيارة، وللإلغاء تواصل مع العيادة.',
+                            'Online cancellation is unavailable because the visit starts in 3 hours or less. You can still reschedule above until the visit starts; to cancel, please contact the clinic.',
+                          )}
+                          {' '}
+                          <a
+                            href={whatsappLink(bilingual(language, 'مرحباً، أود إلغاء موعدي في عيادات بيور سمايل.', 'Hello, I would like to cancel my appointment at Pure Smile Dental Clinics.'))}
+                            className="text-accent-600 font-semibold hover:underline"
+                          >
+                            {bilingual(language, 'واتساب', 'WhatsApp')}
+                          </a>
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <div className="space-y-5">
                       <div>
@@ -321,10 +346,10 @@ export default function AppointmentSelfService() {
                       language,
                       appt.status === 'cancelled'
                         ? 'تم إلغاء هذا الموعد ولا يمكن تعديله.'
-                        : 'توقف تعديل الموعد ذاتياً لأن موعدك بعد أقل من ٢٤ ساعة أو مرّ بالفعل. لتعديله أو إلغائه تواصل مع العيادة.',
+                        : 'توقف التعديل والإلغاء الذاتي لأن الموعد قد بدأ أو مرّ بالفعل. لتعديله أو إلغائه تواصل مع العيادة.',
                       appt.status === 'cancelled'
                         ? 'This appointment was cancelled and cannot be changed.'
-                        : 'Self-service changes closed because the visit is within (or past) the next 24 hours. To change it, please contact the clinic.',
+                        : 'Self-service changes closed because the visit has already started (or passed). To change it, please contact the clinic.',
                     )}
                     {' '}
                     <a href={whatsappLink(bilingual(language, 'مرحباً، أود تعديل موعدي في عيادات بيور سمايل.', 'Hello, I would like to change my appointment at Pure Smile Dental Clinics.'))} className="text-accent-600 font-semibold hover:underline">

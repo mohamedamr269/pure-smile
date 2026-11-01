@@ -376,8 +376,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   <p className="text-neutral-600 leading-relaxed">
                     {bilingual(
                       language,
-                      `تم إرسال رابط الخدمة الذاتية الآمن إلى ${form.email}. يمكنك استخدامه لتعديل أو إلغاء موعدك حتى ٢٤ ساعة قبل موعد الزيارة.`,
-                      `A secure self-service link was sent to ${form.email}. You can reschedule or cancel your visit online up to 24 hours before your start time.`,
+                      `تم إرسال رابط الخدمة الذاتية الآمن إلى ${form.email}. يمكنك استخدامه لتعديل موعدك حتى بدء الزيارة، وإلغائه حتى ٣ ساعات قبل موعده.`,
+                      `A secure self-service link was sent to ${form.email}. You can use it to reschedule your visit until it starts, and to cancel it until 3 hours before the start.`,
                     )}
                   </p>
                 </div>
@@ -790,8 +790,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   <p className="text-xs text-neutral-400 mt-1">
                     {bilingual(
                       language,
-                      'إذا أدخلت بريدك، ستصلك رسالة تحتوي على رابط خاص لتعديل أو إلغاء موعدك حتى ٢٤ ساعة قبل الزيارة.',
-                      'If provided, you will receive an email with a secure link to reschedule or cancel up to 24h before your visit.',
+                      'إذا أدخلت بريدك، ستصلك رسالة تحتوي على رابط خاص لتعديل موعدك حتى بدء الزيارة، وإلغائه حتى ٣ ساعات قبله.',
+                      'If provided, you will receive an email with a secure link to reschedule your visit until it starts, and to cancel it until 3 hours before.',
                     )}
                   </p>
                 </div>
