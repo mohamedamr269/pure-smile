@@ -32,6 +32,10 @@ and settled decisions below; the glossary holds the complete term list.
   the token rows, making the link single-use.
 - **Patient record** — a staff-only record containing a patient's booking
   contact details (name, phone, email); contains no clinical data.
+- **Multi-service appointment** — one visit may include multiple services
+  offered by the selected doctor. It reserves one contiguous interval equal to
+  the sum of each configured service duration and buffer; itemized snapshots
+  preserve the booking while legacy single-service rows remain readable.
 
 ## Decisions that shape this context
 
@@ -69,6 +73,13 @@ and settled decisions below; the glossary holds the complete term list.
   legacy appointments remain unmerged until staff reviews/confirms a match;
   public booking with an ambiguous phone match creates a separate record and
   surfaces a candidate review; anonymous visitors denied all read access.
+  Phone formats are normalized on patient-record writes and before matching;
+  booking transactions recheck identity under a per-phone lock (issue #48).
+- **Issue #47 (multiple services per appointment)** — every selected service
+  must be active, configured with duration and buffer, and offered by the same
+  doctor. The booking stores an ordered service snapshot, but reserves one
+  contiguous interval for all service durations and buffers; the existing
+  appointment-level overlap rules remain authoritative.
 - **Issue #28 (filtered staff appointment roster)** — receptionists and
   administrators share one server-side roster seam
   (`staff_appointment_roster` RPC): the date window defaults to today in
@@ -112,6 +123,7 @@ and settled decisions below; the glossary holds the complete term list.
    and retry/attempt limits stay in the database RPCs. The importable n8n
    workflow ships inactive with placeholders; provider credentials live only
    in n8n's credential store.
+- **Issue #49 (clinic finance ledger)** — [ADR-0005](docs/adr/0005-auditable-finance-ledger.md): administrators maintain an RLS-protected EGP ledger of collected revenue and paid expenses, dated in the Africa/Cairo business calendar. Revenue may reference an appointment; corrections preserve creator/creation time and stamp updater/time without changing appointment history. Receptionists and anonymous callers cannot access the ledger.
 
 
 ## Code map
@@ -127,6 +139,8 @@ and settled decisions below; the glossary holds the complete term list.
   paged roster through `fetchStaffRoster` and opens
   `src/components/StaffAppointmentDetail.tsx` for the per-appointment detail
   (appointment + linked patient profile, existing staff actions reused).
+- `src/components/AdminFinancePanel.tsx` — administrator-only revenue and
+  expense ledger UI backed by the RLS-protected `clinic_finance_entries` table.
 - `supabase/demo/setup-demo-clinic.mjs` — guarded operator provisioning of
   the showcase clinic, including the two showcase role accounts.
 - `supabase/migrations/` — server-authoritative schema, RPCs, RLS, grants.

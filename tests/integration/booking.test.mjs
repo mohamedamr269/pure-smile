@@ -251,10 +251,10 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
   const RUN_TAG = crypto.randomBytes(6).toString('hex');
   // Digits-only, unique per run: safe against any phone-format validation and
   // trivially attributable to this run after a crash.
-  const PHONE_PREFIX =
-    `+2010${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
-  /** Fixture phone for a given integer suffix (all digits). */
-  const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
+  const PHONE_PREFIX = `+2010${String(Date.now() % 1_000_000).padStart(6, '0')}`;
+  const STORED_PHONE_PREFIX = `0${PHONE_PREFIX.replace(/\D/g, '').slice(2)}`;
+  /** Valid 11-digit Egyptian national phone, unique to this isolated test run. */
+  const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(2, '0')}`;
   const STAFF_EMAIL = `booking-staff-${RUN_TAG}@clinic-test.local`;
   const PLAIN_EMAIL = `booking-plain-${RUN_TAG}@clinic-test.local`;
 
@@ -303,6 +303,8 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     }
     const appt = await service.from('appointments').delete().like('phone', `${PHONE_PREFIX}%`);
     assert.ifError(appt.error);
+    const patients = await service.from('patient_records').delete().like('phone', `${STORED_PHONE_PREFIX}%`);
+    assert.ifError(patients.error);
   };
 
   /** Remove only weekly-hours rows (fixture doctors) that the suite created. */

@@ -77,7 +77,11 @@ export default function AppointmentSelfService() {
     setSlotsLoading(true);
     setChosen(null);
     try {
-      const result = await fetchSlots(appt.doctor_slug, appt.service_slug, d);
+      const result = await fetchSlots(
+        appt.doctor_slug,
+        appt.services?.map((service) => service.service).filter((slug): slug is string => Boolean(slug)) ?? [appt.service_slug],
+        d,
+      );
       setSlots(result);
     } finally {
       setSlotsLoading(false);
@@ -198,10 +202,14 @@ export default function AppointmentSelfService() {
                     <dt className="text-neutral-500">{bilingual(language, 'الاسم', 'Name')}</dt>
                     <dd className="font-medium text-neutral-900">{appt.patient_name}</dd>
                   </div>
-                  <div className="flex justify-between">
-                    <dt className="text-neutral-500">{bilingual(language, 'الخدمة', 'Service')}</dt>
-                    <dd className="font-medium text-neutral-900">
-                      {english ? appt.service_l10n.en ?? appt.service : appt.service_l10n.ar ?? appt.service}
+                  <div className="flex justify-between gap-4">
+                    <dt className="text-neutral-500">{bilingual(language, 'الخدمات', 'Services')}</dt>
+                    <dd className="font-medium text-neutral-900 text-end">
+                      {(appt.services?.length ? appt.services : [{ service: appt.service, service_l10n: appt.service_l10n }])
+                        .map((service) => english
+                          ? service.service_l10n?.en ?? service.service ?? appt.service
+                          : service.service_l10n?.ar ?? service.service ?? appt.service)
+                        .join(' + ')}
                     </dd>
                   </div>
                   <div className="flex justify-between">
