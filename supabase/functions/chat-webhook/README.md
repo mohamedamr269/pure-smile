@@ -10,8 +10,8 @@ secrets and are never returned to the browser.
 - `CHAT_WEBHOOK_HEADER_NAME` and `CHAT_WEBHOOK_HEADER_VALUE` — optional pair for
   provider authentication. Set both or leave both empty.
 - `CHAT_ALLOWED_ORIGINS` — optional comma-separated exact website origins. The
-  current Vercel origin and localhost development origin are accepted by
-  default.
+  canonical Vercel origin (`https://pure-smile-clinic-egypt.vercel.app`) and
+  localhost development origins are accepted by default.
 
 ## Request sent to the webhook
 

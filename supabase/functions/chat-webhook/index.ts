@@ -29,7 +29,7 @@ function configuredOrigins(env: Record<string, string>): Set<string> {
   const values = [
     ...(env.CHAT_ALLOWED_ORIGINS ?? '').split(','),
     env.PUBLIC_APP_URL ?? '',
-    'https://clinic-connect-website.vercel.app',
+    'https://pure-smile-clinic-egypt.vercel.app',
     'http://localhost:5173',
     'http://127.0.0.1:5173',
   ];
