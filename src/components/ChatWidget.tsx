@@ -95,6 +95,7 @@ export default function ChatWidget() {
   const [isRecording, setIsRecording] = useState(false);
   const [recordingTime, setRecordingTime] = useState(0);
   const [typing, setTyping] = useState(false);
+  const [speechError, setSpeechError] = useState('');
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotification, setShowNotification] = useState(true);
   const [sessionId, setSessionId] = useState<string | null>(loadChatSessionId);
@@ -105,6 +106,7 @@ export default function ChatWidget() {
   const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const replyAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -185,6 +187,7 @@ export default function ChatWidget() {
         content: reply,
         timestamp: Date.now(),
       });
+      void speakReply(reply);
       if (!isOpen) setUnreadCount((count) => count + 1);
     } catch {
       addMessage({
@@ -199,6 +202,34 @@ export default function ChatWidget() {
     } finally {
       sendingRef.current = false;
       setTyping(false);
+    }
+  };
+
+  const speakReply = async (text: string) => {
+    if (!supabase) return;
+    try {
+      const { data, error } = await supabase.functions.invoke('clinic-speech', { body: { text } });
+      if (error) throw error;
+      if (!(data instanceof Blob) || data.size === 0 || !data.type.startsWith('audio/')) {
+        throw new Error('Speech response did not contain audio');
+      }
+
+      const audioUrl = URL.createObjectURL(data);
+      if (replyAudioRef.current) {
+        replyAudioRef.current.pause();
+        URL.revokeObjectURL(replyAudioRef.current.src);
+      }
+      const audio = new Audio(audioUrl);
+      replyAudioRef.current = audio;
+      audio.onended = () => URL.revokeObjectURL(audioUrl);
+      audio.onerror = () => {
+        URL.revokeObjectURL(audioUrl);
+        setSpeechError(isArabic ? 'تعذّر تشغيل الرد الصوتي.' : 'Voice playback is unavailable.');
+      };
+      await audio.play();
+      setSpeechError('');
+    } catch {
+      setSpeechError(isArabic ? 'تعذّر تشغيل الرد الصوتي.' : 'Voice playback is unavailable.');
     }
   };
 
@@ -290,6 +321,8 @@ export default function ChatWidget() {
   useEffect(() => {
     return () => {
       if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+      replyAudioRef.current?.pause();
+      if (replyAudioRef.current) URL.revokeObjectURL(replyAudioRef.current.src);
     };
   }, []);
 
@@ -472,6 +505,11 @@ export default function ChatWidget() {
                 <Send className="w-4 h-4" />
               </button>
             </div>
+          )}
+          {speechError && (
+            <p role="status" className="px-4 py-2 text-xs text-amber-800 bg-amber-50 border-t border-amber-100">
+              {speechError}
+            </p>
           )}
         </div>
       )}
