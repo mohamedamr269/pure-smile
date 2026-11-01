@@ -182,9 +182,9 @@ Never point the workflow at real patients during setup:
    (self-service or staff-created appointment with the test contact), observe
    one live execution, then verify in the staff roster that the
    appointment's tracking rows show one `sent` reminder with a
-   `provider_message_id` and a `sent_at` timestamp, and no clinical data
-   anywhere in n8n's execution log but the contact fields the patient
-   already receives.
+   `provider_message_id` and a `sent_at` timestamp. Confirm the configured
+   workflow settings keep execution payloads from being retained; do not use
+   n8n execution history for delivery verification.
 3. To stop deliveries entirely, deactivate the workflow in n8n's UI; in-flight
    unreported claims are auto-recovered by the RPC's 10-minute lease and
    nothing retries to a real patient beyond the attempt budget.
