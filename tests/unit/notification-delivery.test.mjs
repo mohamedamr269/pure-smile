@@ -1,0 +1,446 @@
+// Unit tests for the notification-delivery Edge Function boundary (issue #35).
+//
+// This IS the seam n8n uses: the tests issue real handler requests with the
+// exact `op: claim` / `op: report` shapes the workflow sends, authenticated
+// with a worker token that is NOT a Supabase key. Everything behind the seam
+// is injected: the PostgREST calls run against a routing fake and the
+// WhatsApp provider is never touched at all — no Deno, no edge runtime, no
+// network egress, no real messages, no real credentials.
+//
+// Coverage:
+//   * request/auth validation (method, bearer token, content type, bodies)
+//   * claim contract: full-argument RPC forwarding, narrow response fields,
+//     eligibility re-check at the boundary (cancelled visit / unfinished
+//     visit / completed visit)
+//   * report contract: forwarding shape, reason-code allowlist, provider
+//     message id validation + stamping, upstream failure handling
+//   * no clinical data, no e-mail, no raw provider errors, no service-role
+//     key ever leaves the boundary
+
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+
+const { makeHandler, RETURNS_FIELDS, ALLOWED_REASONS } = await import(
+  '../../supabase/functions/notification-delivery/handler.js'
+);
+
+const WORKER_TOKEN = 'test-worker-token';
+const SERVICE_KEY = 'test-service-role-key';
+const ENV = {
+  SUPABASE_URL: 'https://test-project.supabase.co',
+  SUPABASE_SERVICE_ROLE_KEY: SERVICE_KEY,
+  N8N_DELIVERY_TOKEN: WORKER_TOKEN,
+};
+
+const NOTIFICATION_ID = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
+const APPOINTMENT_ID = 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e';
+
+/** A claimed item exactly as the tracking RPC (issue #34) returns it. */
+const CLAIM_ITEM = {
+  id: NOTIFICATION_ID,
+  appointment_id: APPOINTMENT_ID,
+  type: 'reminder',
+  scheduled_for: '2026-11-05T07:00:00+00:00',
+  attempt_count: 1,
+  appointment_email: 'patient@example.test',
+  appointment_phone: '+201234567890',
+  patient_name: 'Test Patient',
+  visit_start: '2026-11-05T09:00:00Z',
+  visit_end: '2026-11-05T09:30:00Z',
+};
+
+/**
+ * Routing fake fetch matching on URL substrings, recording every call's
+ * URL, headers, and parsed body.
+ */
+const mockFetch = (routes) => {
+  const calls = [];
+  const impl = async (url, init = {}) => {
+    calls.push({
+      url: String(url),
+      init,
+      body: init.body ? JSON.parse(String(init.body)) : null,
+    });
+    for (const [selector, respond] of routes) {
+      if (String(url).includes(selector)) {
+        const { status = 200, body = {} } = respond(calls.length) ?? {};
+        return new Response(JSON.stringify(body), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+    }
+    throw new Error(`unexpected fetch: ${String(url)}`);
+  };
+  impl.calls = calls;
+  return impl;
+};
+
+const rpcCalls = (fetchImpl, rpc) =>
+  fetchImpl.calls.filter((c) => c.url.includes(`/rpc/${rpc}`));
+
+const boundaryRequest = (handler, body, { token = WORKER_TOKEN, contentType = 'application/json' } = {}) => {
+  const headers = {};
+  if (token !== null) headers.authorization = token.startsWith('Bearer') ? token : `Bearer ${token}`;
+  if (contentType !== null) headers['content-type'] = contentType;
+  return handler(
+    new Request('https://edge.notification-delivery.invalid', {
+      method: 'POST',
+      headers,
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+    }),
+  );
+};
+
+/** Standard claim routes: one claimed reminder whose visit is still active. */
+const claimRoutes = ({ claimItems = [CLAIM_ITEM], statuses = [{ id: APPOINTMENT_ID, status: 'confirmed' }] } = {}) => [
+  ['/rpc/claim_appointment_notifications', () => ({ status: 200, body: { ok: true, code: null, items: claimItems } })],
+  ['/rest/v1/appointments?', () => ({ status: 200, body: statuses })],
+  // A dropped claim's lease-release report: the tracking row is already
+  // revoked, so the RPC answers non_deliverable.
+  ['/rpc/report_appointment_notification', () => ({ status: 200, body: { ok: false, code: 'non_deliverable' } })],
+];
+
+describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
+  test('request validation: non-POST is refused without touching anything', async () => {
+    const fetchImpl = mockFetch([]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await handler(new Request('https://edge.invalid', { method: 'GET' }));
+    assert.equal(res.status, 405);
+    assert.equal((await res.json()).error, 'method_not_allowed');
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
+  test('request validation: unconfigured boundary answers 503 before auth', async () => {
+    const fetchImpl = mockFetch([]);
+    const handler = makeHandler({ env: { SUPABASE_URL: ENV.SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY: SERVICE_KEY }, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error, 'backend_not_configured');
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
+  test('auth: missing, malformed, and wrong bearer tokens are all 401', async () => {
+    const fetchImpl = mockFetch([]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    for (const token of [null, 'Token abc', `Bearer ${WORKER_TOKEN.slice(0, -1)}X`]) {
+      const res = await boundaryRequest(handler, { op: 'claim' }, { token });
+      assert.equal(res.status, 401, `token variant ${JSON.stringify(token)} must be refused`);
+      assert.equal((await res.json()).error, 'unauthorized');
+    }
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
+  test('request validation: JSON content type and parseable bodies only', async () => {
+    const fetchImpl = mockFetch([]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const wrongType = await boundaryRequest(handler, { op: 'claim' }, { contentType: 'text/plain' });
+    assert.equal(wrongType.status, 415);
+    assert.equal((await wrongType.json()).error, 'content_type_must_be_json');
+
+    const badJson = await boundaryRequest(handler, '{"op": "claim"', {});
+    assert.equal(badJson.status, 400);
+    assert.equal((await badJson.json()).error, 'invalid_json');
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
+  test('request validation: unknown ops are refused', async () => {
+    const fetchImpl = mockFetch([]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    for (const body of [{}, { op: 'purge' }, { op: 'select', query: 'appointments' }]) {
+      const res = await boundaryRequest(handler, body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.equal((await res.json()).error, 'invalid_op');
+    }
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
+  test('claim contract: full-argument RPC call, never a client clock or scope', async () => {
+    const fetchImpl = mockFetch(claimRoutes());
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    // Extra fields (incl. a client-supplied clock and scope) are ignored,
+    // not forwarded.
+    const res = await boundaryRequest(handler, { op: 'claim', limit: 20, p_now: 'evil', p_appointment_ids: 'all' });
+    assert.equal(res.status, 200);
+    const claim = rpcCalls(fetchImpl, 'claim_appointment_notifications')[0];
+    assert.deepEqual(claim.body, {
+      p_limit: 20,
+      p_appointment_ids: null,
+      p_now: null,
+    });
+    assert.equal(claim.init.headers.apikey, SERVICE_KEY);
+    assert.equal(claim.init.headers.Authorization, `Bearer ${SERVICE_KEY}`);
+  });
+
+  test('claim contract: invalid limit is refused without an RPC call', async () => {
+    const fetchImpl = mockFetch(claimRoutes());
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    for (const limit of [0, -1, 51, 2.5, '20']) {
+      const res = await boundaryRequest(handler, { op: 'claim', limit });
+      assert.equal(res.status, 400, JSON.stringify(limit));
+      assert.equal((await res.json()).error, 'invalid_limit');
+    }
+    assert.equal(rpcCalls(fetchImpl, 'claim_appointment_notifications').length, 0);
+  });
+
+  test('claim contract: n8n receives ONLY the fields needed to send a message', async () => {
+    const fetchImpl = mockFetch(claimRoutes());
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    const { ok, items } = await res.json();
+    assert.equal(ok, true);
+    assert.equal(items.length, 1);
+    assert.deepEqual(Object.keys(items[0]).sort(), [...RETURNS_FIELDS].sort());
+    // Never the e-mail address (not a WhatsApp destination), never delivery
+    // bookkeeping, never clinical data.
+    assert.equal(items[0].appointment_email, undefined);
+    assert.equal(items[0].scheduled_for, undefined);
+    assert.equal(items[0].attempt_count, undefined);
+    assert.equal(items[0].visit_end, undefined);
+    assert.equal(items[0].appointment_phone, CLAIM_ITEM.appointment_phone);
+    assert.equal(items[0].patient_name, CLAIM_ITEM.patient_name);
+  });
+
+  test('claim re-check: a cancelled appointment is dropped and reported back unsendable', async () => {
+    const fetchImpl = mockFetch(claimRoutes({ statuses: [{ id: APPOINTMENT_ID, status: 'cancelled' }] }));
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    assert.deepEqual((await res.json()).items, [], 'a cancelled visit is never handed out as a reminder');
+    const report = rpcCalls(fetchImpl, 'report_appointment_notification')[0];
+    assert.ok(report, 'the ineligible claim is reported so its lease is released');
+    assert.equal(report.body.p_notification_id, NOTIFICATION_ID);
+    assert.equal(report.body.p_ok, false);
+    assert.equal(report.body.p_reason, null);
+  });
+
+  test('claim re-check: feedback stays unsendable before completion', async () => {
+    const fetchImpl = mockFetch(claimRoutes({
+      claimItems: [{ ...CLAIM_ITEM, type: 'feedback_request' }],
+      statuses: [{ id: APPOINTMENT_ID, status: 'pending' }],
+    }));
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    assert.deepEqual((await res.json()).items, [], 'an unfinished visit is never handed a feedback request');
+  });
+
+  test('claim re-check: a completed visit keeps its feedback request', async () => {
+    const fetchImpl = mockFetch(claimRoutes({
+      claimItems: [{ ...CLAIM_ITEM, type: 'feedback_request' }],
+      statuses: [{ id: APPOINTMENT_ID, status: 'completed' }],
+    }));
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    const { items } = await res.json();
+    assert.equal(items.length, 1);
+    assert.equal(items[0].type, 'feedback_request');
+    assert.equal(rpcCalls(fetchImpl, 'report_appointment_notification').length, 0);
+  });
+
+  test('claim re-check: multiple claims across appointments each get their own status', async () => {
+    const second = 'c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f';
+    const fetchImpl = mockFetch(claimRoutes({
+      claimItems: [
+        { ...CLAIM_ITEM, type: 'feedback_request' },
+        { ...CLAIM_ITEM, appointment_id: second },
+      ],
+      statuses: [
+        { id: APPOINTMENT_ID, status: 'completed' },
+        { id: second, status: 'cancelled' },
+      ],
+    }));
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    const { items } = await res.json();
+    assert.deepEqual(items.map((i) => i.type), ['feedback_request']);
+    const report = rpcCalls(fetchImpl, 'report_appointment_notification')[0];
+    assert.equal(report.body.p_notification_id, CLAIM_ITEM.id);
+  });
+
+  test('claim failure: an upstream database error is a 502 that leaks nothing', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/claim_appointment_notifications', () => ({ status: 500, body: { message: `role ${SERVICE_KEY} failed` } })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    assert.equal(res.status, 502);
+    const body = await res.json();
+    assert.equal(body.error, 'upstream_unavailable');
+    assert.ok(!JSON.stringify(body).includes(SERVICE_KEY), 'the service-role key never leaves the boundary');
+  });
+
+  test('report contract: success forwards EXACTLY the RPC report arguments and stamps the provider id', async () => {
+    const providerMessageId = 'wamid.HBgLMjAxMDA0NzU3NDUBFQIAEhggNzFENzdBODM2NTJCRA==';
+    const fetchImpl = mockFetch([
+      ['/rpc/report_appointment_notification', () => ({
+        status: 200,
+        body: { ok: true, code: null, notification: { id: NOTIFICATION_ID, status: 'sent', attempt_count: 1 } },
+      })],
+      ['/rpc/record_appointment_notification_provider_id', () => ({
+        status: 200,
+        body: { ok: true, code: null, provider_message_id: providerMessageId },
+      })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'report', notification_id: NOTIFICATION_ID, ok: true, message_id: providerMessageId });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.notification.status, 'sent');
+    assert.equal(body.message_id_recorded, true);
+    const report = rpcCalls(fetchImpl, 'report_appointment_notification')[0];
+    // Regression: `report_appointment_notification` accepts EXACTLY these
+    // five arguments (issue #34 signatures, unchanged) — an extra key like a
+    // provider message id would make PostgREST reject the call and the
+    // delivery outcome would never be recorded. The stamp is the only place
+    // a provider id is persisted.
+    assert.deepEqual(report.body, {
+      p_notification_id: NOTIFICATION_ID,
+      p_ok: true,
+      p_reason: null,
+      p_max_attempts: 5,
+      p_now: null,
+    });
+    const stamp = rpcCalls(fetchImpl, 'record_appointment_notification_provider_id')[0];
+    assert.deepEqual(stamp.body, {
+      p_notification_id: NOTIFICATION_ID,
+      p_provider_message_id: providerMessageId,
+    });
+  });
+
+  test('report contract: a success without provider id performs no stamp', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/report_appointment_notification', () => ({ status: 200, body: { ok: true, code: null, notification: { id: NOTIFICATION_ID, status: 'sent' } } })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'report', notification_id: NOTIFICATION_ID, ok: true });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.ok, true);
+    assert.equal('message_id_recorded' in body, false);
+    assert.equal(rpcCalls(fetchImpl, 'record_appointment_notification_provider_id').length, 0);
+  });
+
+  test('report contract: failures forward the safe reason, never a stamp', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/report_appointment_notification', () => ({
+        status: 200,
+        body: { ok: true, code: null, notification: { id: NOTIFICATION_ID, status: 'pending', next_retry_at: '2026-11-01T10:05:00Z' } },
+      })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, {
+      op: 'report', notification_id: NOTIFICATION_ID, ok: false, reason: 'recipient_unreachable',
+    });
+    assert.equal(res.status, 200);
+    const report = rpcCalls(fetchImpl, 'report_appointment_notification')[0];
+    assert.equal(report.body.p_ok, false);
+    assert.equal(report.body.p_reason, 'recipient_unreachable');
+    assert.equal(rpcCalls(fetchImpl, 'record_appointment_notification_provider_id').length, 0);
+  });
+
+  test('report validation: raw provider text, bad ids, and bad booleans never reach the database', async () => {
+    const fetchImpl = mockFetch([]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const cases = [
+      [{ op: 'report', notification_id: NOTIFICATION_ID, ok: false, reason: 'provider error for +201234567890: SMTP down' }, 400, 'invalid_reason'],
+      [{ op: 'report', notification_id: NOTIFICATION_ID, ok: false, reason: 'send_failed;  extra' }, 400, 'invalid_reason'],
+      [{ op: 'report', notification_id: 'not-a-uuid', ok: true }, 400, 'invalid_notification_id'],
+      [{ op: 'report', notification_id: NOTIFICATION_ID, ok: 'yes' }, 400, 'invalid_ok'],
+      [{ op: 'report', notification_id: NOTIFICATION_ID, ok: true, message_id: 'bad id!' }, 400, 'invalid_message_id'],
+      [{ op: 'report', notification_id: NOTIFICATION_ID, ok: true, message_id: 'x'.repeat(129) }, 400, 'invalid_message_id'],
+    ];
+    for (const [body, expectedStatus, expectedError] of cases) {
+      const res = await boundaryRequest(handler, body);
+      assert.equal(res.status, expectedStatus, JSON.stringify(body));
+      assert.equal((await res.json()).error, expectedError);
+    }
+    assert.equal(fetchImpl.calls.length, 0, 'invalid reports touch nothing');
+  });
+
+  test('report validation: every allowlisted reason is accepted; unknown ones are not', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/report_appointment_notification', () => ({ status: 200, body: { ok: true, code: null, notification: {} } })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    for (const reason of ALLOWED_REASONS) {
+      const res = await boundaryRequest(handler, { op: 'report', notification_id: NOTIFICATION_ID, ok: false, reason });
+      assert.equal(res.status, 200, reason);
+    }
+    // A WhatsApp-irrelevant but RPC-accepted code stays accepted at the
+    // boundary: the allowlist is exactly the database's contract.
+    assert.ok(ALLOWED_REASONS.has('no_email_on_file'));
+  });
+
+  test('report failure: an upstream error is a 502, and no stamp is attempted', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/report_appointment_notification', () => ({ status: 404, body: { message: 'missing function' } })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'report', notification_id: NOTIFICATION_ID, ok: true, message_id: 'wamid.abc' });
+    assert.equal(res.status, 502);
+    assert.equal((await res.json()).error, 'upstream_unavailable');
+    assert.equal(rpcCalls(fetchImpl, 'record_appointment_notification_provider_id').length, 0);
+  });
+
+  test('a stamp failure after a successful report still answers 200 (never retried as a send)', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/report_appointment_notification', () => ({ status: 200, body: { ok: true, code: null, notification: { id: NOTIFICATION_ID, status: 'sent' } } })],
+      ['/rpc/record_appointment_notification_provider_id', () => ({ status: 500, body: { message: 'boom' } })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'report', notification_id: NOTIFICATION_ID, ok: true, message_id: 'wamid.abc' });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.message_id_recorded, false, 'the delivery is reported even when the supplementary stamp fails');
+  });
+
+  test('regression: the report call carries ONLY the five accepted arguments (never a provider id)', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/report_appointment_notification', () => ({ status: 200, body: { ok: true, code: null, notification: { id: NOTIFICATION_ID, status: 'sent' } } })],
+      ['/rpc/record_appointment_notification_provider_id', () => ({ status: 200, body: { ok: true, code: null, provider_message_id: 'wamid.abc' } })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'report', notification_id: NOTIFICATION_ID, ok: true, message_id: 'wamid.abc' });
+    assert.equal(res.status, 200);
+    const report = rpcCalls(fetchImpl, 'report_appointment_notification')[0];
+    assert.deepEqual(Object.keys(report.body).sort(), [
+      'p_max_attempts', 'p_notification_id', 'p_now', 'p_ok', 'p_reason',
+    ]);
+    assert.ok(!JSON.stringify(report.body).includes('provider_message_id'),
+      'the report RPC has no provider-message-id argument; the stamp RPC persists it');
+    // The stamp is still issued with the id.
+    const stamp = rpcCalls(fetchImpl, 'record_appointment_notification_provider_id')[0];
+    assert.deepEqual(stamp.body, {
+      p_notification_id: NOTIFICATION_ID,
+      p_provider_message_id: 'wamid.abc',
+    });
+  });
+
+  test('regression: the ineligible-claim cleanup report carries ONLY the accepted arguments', async () => {
+    const fetchImpl = mockFetch(claimRoutes({ statuses: [{ id: APPOINTMENT_ID, status: 'cancelled' }] }));
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).items, []);
+    const reports = rpcCalls(fetchImpl, 'report_appointment_notification');
+    assert.equal(reports.length, 1);
+    assert.deepEqual(reports[0].body, {
+      p_notification_id: NOTIFICATION_ID,
+      p_ok: false,
+      p_reason: null,
+      p_max_attempts: 5,
+      p_now: null,
+    });
+  });
+
+  test('an empty claim answers immediately without the eligibility re-check', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/claim_appointment_notifications', () => ({ status: 200, body: { ok: true, code: null, items: [] } })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    assert.deepEqual((await res.json()).items, []);
+    assert.equal(fetchImpl.calls.length, 1, 'no appointment reads for an empty batch');
+  });
+});

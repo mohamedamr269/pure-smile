@@ -388,6 +388,18 @@ deno_version = 2
 # validates the request itself and keeps webhook credentials server-side.
 verify_jwt = false
 
+[functions.notification-delivery]
+# The n8n worker authenticates with `Authorization: Bearer <N8N_DELIVERY_TOKEN>`
+# (issue #35), which is NOT a Supabase JWT. With gateway JWT validation on
+# (the default), the edge gateway rejects that bearer token before the handler
+# can run. Disabling the gateway check here does NOT make the function public:
+# the handler itself performs a constant-time comparison of the bearer against
+# N8N_DELIVERY_TOKEN and answers 401 without it (see
+# supabase/functions/notification-delivery/handler.js). This setting must stay
+# scoped to this function; every other function keeps the default gateway JWT
+# validation.
+verify_jwt = false
+
 # [edge_runtime.secrets]
 # secret_key = "env(SECRET_VALUE)"
 

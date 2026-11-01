@@ -1,0 +1,222 @@
+{
+  "name": "Appointment WhatsApp delivery",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Cairo"
+  },
+  "meta": {
+    "instanceId": "",
+    "templateCredsSetupCompleted": false
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 2
+            }
+          ]
+        }
+      },
+      "id": "c1f3b8a0-0000-4000-8000-000000000001",
+      "name": "Every 2 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -560,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://PASTE-PROJECT-REF.supabase.co/functions/v1/notification-delivery",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"op\": \"claim\",\n  \"limit\": 20\n}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "neverError": false
+            }
+          }
+        }
+      },
+      "id": "c1f3b8a0-0000-4000-8000-000000000002",
+      "name": "Claim due notifications",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -340,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "items",
+        "options": {}
+      },
+      "id": "c1f3b8a0-0000-4000-8000-000000000003",
+      "name": "Split claims",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Compose ONE claimed notification into its approved WhatsApp TEMPLATE\n// configuration. Approved template names and language codes are\n// OPERATOR-SUPPLIED prerequisites (created in the WhatsApp Business\n// Manager; see docs/n8n/whatsapp-delivery-setup.md) — until the PASTE\n// placeholders below are filled in, the workflow fails fast and can never\n// send a real message.\nconst REMINDER_TEMPLATE = 'PASTE-REMINDER-TEMPLATE-NAME';\nconst REMINDER_LANGUAGE = 'PASTE-REMINDER-LANGUAGE-CODE';\nconst FEEDBACK_TEMPLATE = 'PASTE-FEEDBACK-TEMPLATE-NAME';\nconst FEEDBACK_LANGUAGE = 'PASTE-FEEDBACK-LANGUAGE-CODE';\n\nconst claim = $json;\n// Ordered BODY parameters for each template. Edit each list to match YOUR\n// approved template's {{1}}, {{2}}, … placeholders; the reminder's default\n// parameter is the Cairo-local visit time of the claimed notification.\nconst when = new Intl.DateTimeFormat('ar-EG', {\n  timeZone: 'Africa/Cairo',\n  dateStyle: 'full',\n  timeStyle: 'short',\n}).format(new Date(claim.visit_start));\n\nlet template;\nlet language;\nlet bodyParams;\nif (claim.type === 'reminder') {\n  template = REMINDER_TEMPLATE;\n  language = REMINDER_LANGUAGE;\n  bodyParams = [when];\n} else if (claim.type === 'feedback_request') {\n  template = FEEDBACK_TEMPLATE;\n  language = FEEDBACK_LANGUAGE;\n  bodyParams = [];\n} else {\n  // Unknown message type: fail fast on THIS item so it is never sent with\n  // guessed wording; the unreported row is recovered by the claim lease.\n  throw new Error('unknown notification type: ' + claim.type);\n}\n\n// Fail fast BEFORE any provider call while placeholders remain unfilled:\n// scheduling sends require operator-approved templates.\nif (/^PASTE-/.test(template) || /^PASTE-/.test(language)) {\n  throw new Error(\n    'WhatsApp template not configured: fill in the PASTE- template placeholders in'\n    + ' the Compose WhatsApp message node (docs/n8n/whatsapp-delivery-setup.md)',\n  );\n}\n\nreturn {\n  json: {\n    ...claim,\n    whatsapp_template: template,\n    whatsapp_language: language,\n    whatsapp_body_params: bodyParams,\n  },\n};"
+      },
+      "id": "c1f3b8a0-0000-4000-8000-000000000004",
+      "name": "Compose WhatsApp message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        100,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v22.0/PASTE-WHATSAPP-PHONE-NUMBER-ID/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: $json.appointment_phone, type: 'template', template: { name: $json.whatsapp_template, language: { code: $json.whatsapp_language }, ...( (($json.whatsapp_body_params || []).length) ? { components: [{ type: 'body', parameters: $json.whatsapp_body_params.map((t) => ({ type: 'text', text: t })) }] } : {}) } }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "c1f3b8a0-0000-4000-8000-000000000005",
+      "name": "Send WhatsApp message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        320,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Map the send result to ONE business-safe outcome for the boundary.\n// Success keeps the provider message id when the provider returned one;\n// failure is reduced to a single reason code from the boundary's allowlist\n// so no raw provider error, patient contact, or message body is ever\n// forwarded.\nconst send = $json;\nconst claim = $('Split claims').item.json;\nconst failure = send.error ?? null;\n\nlet ok = !failure;\nlet reason = null;\nif (failure) {\n  const text = String(failure.description ?? failure.message ?? '').toLowerCase();\n  const http = Number(failure.httpCode ?? 0) || null;\n  if (http === 429 || /rate.?limit|throttl/.test(text)) {\n    reason = 'rate_limited';\n  } else if (/recipient|no_?route|not a whatsapp|invalid.?phone|phone.?number/.test(text)) {\n    reason = 'recipient_unreachable';\n  } else if (/timeout|timed out|aborted|econn|enotfound|dns|network|fetch failed|socket/.test(text)) {\n    reason = 'send_timeout';\n  } else if (http !== null && http >= 500) {\n    reason = 'provider_unavailable';\n  } else {\n    reason = 'provider_rejected';\n  }\n}\n\nconst messageId = ok\n  ? (send?.messages?.[0]?.id ?? send?.messageId ?? null)\n  : null;\n\nreturn {\n  json: {\n    op: 'report',\n    notification_id: claim.id,\n    ok,\n    reason,\n    message_id: messageId,\n  },\n};"
+      },
+      "id": "c1f3b8a0-0000-4000-8000-000000000006",
+      "name": "Build outcome report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        540,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://PASTE-PROJECT-REF.supabase.co/functions/v1/notification-delivery",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "c1f3b8a0-0000-4000-8000-000000000007",
+      "name": "Report outcome",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    }
+  ],
+  "connections": {
+    "Every 2 minutes": {
+      "main": [
+        [
+          {
+            "node": "Claim due notifications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim due notifications": {
+      "main": [
+        [
+          {
+            "node": "Split claims",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split claims": {
+      "main": [
+        [
+          {
+            "node": "Compose WhatsApp message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose WhatsApp message": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send WhatsApp message": {
+      "main": [
+        [
+          {
+            "node": "Build outcome report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build outcome report": {
+      "main": [
+        [
+          {
+            "node": "Report outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
