@@ -388,9 +388,6 @@ deno_version = 2
 # validates the request itself and keeps webhook credentials server-side.
 verify_jwt = false
 
-[functions.clinic-speech]
-verify_jwt = true
-
 [functions.notification-delivery]
 # The n8n worker authenticates with `Authorization: Bearer <N8N_DELIVERY_TOKEN>`
 # (issue #35), which is NOT a Supabase JWT. With gateway JWT validation on
