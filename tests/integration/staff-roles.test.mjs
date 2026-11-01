@@ -136,13 +136,16 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
   const ALTERNATE_SERVICE_NAME = `Test Service Issue 16 ${RUN_TAG}`;
   const PATIENT_NAME = `Issue 11 Patient ${RUN_TAG}`;
   const PATIENT_EMAIL = `issue11-patient-${RUN_TAG}@clinic-test.local`;
-  const PHONE_PREFIX = `+2010${String(Date.now() % 10_000_000).padStart(7, '0')}`;
-  const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n)}`;
+  const PHONE_PREFIX = `+2010${String(Date.now() % 1_000_000).padStart(6, '0')}`;
+  const STORED_PHONE_PREFIX = `0${PHONE_PREFIX.replace(/\D/g, '').slice(2)}`;
+  const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(2, '0')}`;
+  const STORED_FIXTURE_PHONE = (n) => `${STORED_PHONE_PREFIX}${String(n).padStart(2, '0')}`;
   const RECEPTION_EMAIL = `issue11-reception-${RUN_TAG}@clinic-test.local`;
   const ADMIN_EMAIL = `issue11-admin-${RUN_TAG}@clinic-test.local`;
   const SIGNUP_EMAIL = `issue11-signup-${RUN_TAG}@clinic-test.local`;
 
   const createdUserIds = [];
+  const financeEntryIds = [];
   const suiteErrors = [];
   /** The admin-published target day, chosen dynamically in Cairo. */
   let targetDay = null;
@@ -398,7 +401,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     [...browser.window.document.querySelectorAll('button')]
       .map((b) => b.textContent.replace(/\s+/g, ' ').trim())
       .filter((t) =>
-        ['Appointments', 'Patient Records', 'Doctor Profiles', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations'].some((label) => t.includes(label)));
+        ['Appointments', 'Patient Records', 'Doctor Profiles', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations', 'Revenue & Expenses'].some((label) => t.includes(label)));
 
   const renderSignedIn = async (browser, email, password, roleTextFragment) => {
     await browser.render('/src/pages/Staff.tsx');
@@ -536,8 +539,10 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     if (service) {
       await track('appointments', async () => {
         // Self-service tokens cascade with the appointments (FK on delete).
-        const appt = await service.from('appointments').delete().like('phone', `${PHONE_PREFIX}%`);
-        assert.ifError(appt.error);
+        for (const prefix of [PHONE_PREFIX, STORED_PHONE_PREFIX]) {
+          const appt = await service.from('appointments').delete().like('phone', `${prefix}%`);
+          assert.ifError(appt.error);
+        }
       });
       if (bookedAppointmentId) {
         await track('primary booked appointment cleanup', async () => {
@@ -546,7 +551,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
         });
       }
       await track('patient records', async () => {
-        const del = await service.from('patient_records').delete().like('phone', `${PHONE_PREFIX}%`);
+        const del = await service.from('patient_records').delete().like('phone', `${STORED_PHONE_PREFIX}%`);
         assert.ifError(del.error);
       });
       await track('weekly hours', async () => {
@@ -581,6 +586,11 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
         const del = await service.from('doctors').delete().eq('slug', RENDERED_DOCTOR);
         assert.ifError(del.error);
       });
+      await track('finance entries', async () => {
+        if (!financeEntryIds.length) return;
+        const del = await service.from('clinic_finance_entries').delete().in('id', financeEntryIds);
+        assert.ifError(del.error);
+      });
       for (const id of createdUserIds) {
         // Cascades the roster row (FK on auth.users).
         await track(`auth user ${id}`, () => service.auth.admin.deleteUser(id));
@@ -589,7 +599,8 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
       await track('zero leftovers', async () => {
         const checks = await Promise.all([
           service.from('appointments').select('id').like('phone', `${PHONE_PREFIX}%`),
-          service.from('patient_records').select('id').like('phone', `${PHONE_PREFIX}%`),
+          service.from('appointments').select('id').like('phone', `${STORED_PHONE_PREFIX}%`),
+          service.from('patient_records').select('id').like('phone', `${STORED_PHONE_PREFIX}%`),
           service.from('doctors').select('slug').eq('slug', DOCTOR),
           service.from('doctors').select('slug').eq('slug', ALTERNATE_DOCTOR),
           service.from('doctors').select('slug').eq('slug', ADMIN_CREATED_DOCTOR),
@@ -825,6 +836,40 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     bookedAppointmentId = booked.data.id;
   });
 
+  test('online multi-service booking stores and reserves the full ordered visit (issue #47)', async () => {
+    const anon = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const day = addDays(targetDay, 14);
+    const selected = [SERVICE, ALTERNATE_SERVICE];
+    const available = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_services: selected, p_day: day });
+    assert.ifError(available.error);
+    assert.equal(available.data.ok, true, 'the doctor has available capacity for the full combined duration');
+    const slot = available.data.slots[0];
+    const booked = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_services: selected, p_start: slot.start,
+      p_full_name: `Online Multi Service ${RUN_TAG}`, p_phone: FIXTURE_PHONE(42), p_email: null, p_notes: null,
+    });
+    assert.ifError(booked.error);
+    assert.equal(booked.data.ok, true, 'public booking accepts the multi-service selection');
+    const items = await service.from('appointment_services').select('service,position').eq('appointment_id', booked.data.id).order('position');
+    assert.ifError(items.error);
+    assert.deepEqual(items.data.map((item) => item.service), selected, 'the service order is preserved');
+    const appointment = await service.from('appointments').select('starts_at,ends_at,duration_minutes,buffer_minutes').eq('id', booked.data.id).single();
+    assert.ifError(appointment.error);
+    assert.equal(appointment.data.duration_minutes, 60);
+    assert.equal(appointment.data.buffer_minutes, 20);
+    assert.equal(new Date(appointment.data.ends_at).getTime() - new Date(appointment.data.starts_at).getTime(), 80 * 60_000);
+    const after = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_services: selected, p_day: day });
+    assert.ifError(after.error);
+    assert.ok(after.data.slots.every((candidate) => {
+      const start = new Date(candidate.start).getTime();
+      const end = start + 80 * 60_000;
+      return end <= new Date(appointment.data.starts_at).getTime() || start >= new Date(appointment.data.ends_at).getTime();
+    }), 'all starts overlapping the full reserved interval are removed');
+    const invalidDoctor = await anon.rpc('available_slots', { p_doctor: ALTERNATE_DOCTOR, p_services: selected, p_day: day });
+    assert.ifError(invalidDoctor.error);
+    assert.equal(invalidDoctor.data.code, 'not_offered', 'a doctor must be eligible for every selected service');
+  });
+
   test('rendered receptionist sees ONLY the shared appointment workflow', async () => {
     await renderSignedIn(recepBrowser, RECEPTION_EMAIL, STAFF_PASSWORD, 'Authorized Staff Member · Receptionist');
 
@@ -884,7 +929,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
   });
 
   test('rendered patient-record search, history, legacy link review, and ambiguous public booking', async () => {
-    const recordLookup = await service.from('patient_records').select('*').eq('phone', FIXTURE_PHONE(1)).single();
+    const recordLookup = await service.from('patient_records').select('*').eq('phone', STORED_FIXTURE_PHONE(1)).single();
     assert.ifError(recordLookup.error);
     const originalRecordId = recordLookup.data.id;
     const searchableEmail = `maillookup-${RUN_TAG}@example.test`;
@@ -896,7 +941,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
 
     // Simulate an existing legacy appointment: it remains unlinked until
     // staff review and explicitly confirms the match in the rendered UI. Store
-    // its phone in local format while the patient record retains +20 format.
+    // its phone in local format while the patient record remains in the same canonical local form.
     const legacyUnlink = await service.from('appointments').update({ patient_record_id: null, phone: localPhone }).eq('id', bookedAppointmentId);
     assert.ifError(legacyUnlink.error);
     press(recepBrowser, 'Patient Records', 'open the staff patient-record tab');
@@ -917,7 +962,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     await waitForText(recepBrowser, 'Unlinked legacy appointments');
     await waitForText(recepBrowser, 'Contact details only');
     assert.ok(textOf(recepBrowser).includes(PATIENT_NAME), 'record detail shows the patient name');
-    assert.ok(textOf(recepBrowser).includes(FIXTURE_PHONE(1)), 'record detail shows the phone number');
+    assert.ok(textOf(recepBrowser).includes(STORED_FIXTURE_PHONE(1)), 'record detail shows the normalized phone number');
     assert.ok(textOf(recepBrowser).includes(recordLookup.data.patient_code), 'selected record details show the Patient ID');
 
     recepBrowser.window.confirm = () => true;
@@ -962,7 +1007,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.ok(textOf(recepBrowser).includes(PATIENT_NAME), 'candidate identity is visible for staff review');
     press(recepBrowser, 'Different person', 'dismiss ambiguity without merging');
     await waitForText(recepBrowser, 'Phone matches for review', { absent: true });
-    const separateRecords = await service.from('patient_records').select('id').like('phone', `${PHONE_PREFIX}%`);
+    const separateRecords = await service.from('patient_records').select('id').like('phone', `${STORED_PHONE_PREFIX}%`);
     assert.ifError(separateRecords.error);
     assert.ok(separateRecords.data.some((row) => row.id === originalRecordId));
     assert.ok(separateRecords.data.some((row) => row.id === newAppointment.data.patient_record_id), 'the dismissed match remains a separate record');
@@ -979,7 +1024,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     setValue(recepBrowser, inputByType(recepBrowser, 'tel'), FIXTURE_PHONE(9));
     press(recepBrowser, 'Create record', 'create a patient record without searching');
     await waitForText(recepBrowser, 'Patient record created.');
-    const created = await service.from('patient_records').select('id,full_name').eq('phone', FIXTURE_PHONE(9)).single();
+    const created = await service.from('patient_records').select('id,full_name').eq('phone', STORED_FIXTURE_PHONE(9)).single();
     assert.ifError(created.error);
     assert.equal(created.data.full_name, unmatchedName, 'the receptionist-created record is persisted');
   });
@@ -1044,7 +1089,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const distinctRecord = await service.from('patient_records').select('*').eq('id', newRecordId).single();
     assert.ifError(distinctRecord.error);
     assert.equal(distinctRecord.data.full_name, multiBookingName);
-    assert.equal(distinctRecord.data.phone, multiMatchPhone);
+    assert.equal(distinctRecord.data.phone, STORED_FIXTURE_PHONE(30));
 
     // 2. Verify pending candidate-review rows created for EVERY pre-existing match
     const reviews = await service
@@ -1133,7 +1178,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     patientResult.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
 
     const selectors = [...dialog.querySelectorAll('select')];
-    assert.equal(selectors.length, 3, 'doctor, service, and available-time pickers are rendered');
+    assert.equal(selectors.length, 2, 'doctor and available-time pickers are rendered; services use multi-select checkboxes');
     const waitForOption = async (select, value) => {
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
@@ -1144,19 +1189,23 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     };
     await waitForOption(selectors[0], DOCTOR);
     setValue(recepBrowser, selectors[0], DOCTOR);
-    await waitForOption(selectors[1], SERVICE);
-    setValue(recepBrowser, selectors[1], SERVICE);
+    const serviceChoice = dialog.querySelector(`[data-service-slug="${SERVICE}"]`);
+    assert.ok(serviceChoice, 'the offered service appears as a selectable service');
+    serviceChoice.click();
+    const secondServiceChoice = dialog.querySelector(`[data-service-slug="${ALTERNATE_SERVICE}"]`);
+    assert.ok(secondServiceChoice, 'the second offered service can be selected for the same visit');
+    secondServiceChoice.click();
     setValue(recepBrowser, dialog.querySelector('input[type="date"]'), targetDay);
     const slotDeadline = Date.now() + 10_000;
     let choices = [];
     while (Date.now() < slotDeadline) {
-      choices = [...selectors[2].options].map((option) => option.value).filter(Boolean);
+      choices = [...selectors[1].options].map((option) => option.value).filter(Boolean);
       if (choices.length) break;
       await tick(25);
     }
     assert.ok(choices.length, 'available slots load from the server');
     const chosenStart = choices[0];
-    setValue(recepBrowser, selectors[2], chosenStart);
+    setValue(recepBrowser, selectors[1], chosenStart);
     press(recepBrowser, 'Confirm appointment', 'confirm a receptionist booking');
     await waitForWorkflowClosed(recepBrowser);
     await waitForText(recepBrowser, 'Appointment confirmed. Share the booking ID with the patient.');
@@ -1169,11 +1218,22 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.ifError(created.error);
     assert.equal(created.data.status, 'confirmed', 'staff booking is confirmed only after the database accepts it');
     assert.equal(created.data.patient_record_id, record.data.id, 'the selected reusable patient record is linked');
+    const itemized = await service.from('appointment_services').select('service,position,duration_minutes,buffer_minutes')
+      .eq('appointment_id', created.data.id).order('position');
+    assert.ifError(itemized.error);
+    assert.deepEqual(itemized.data.map((entry) => entry.service), [SERVICE, ALTERNATE_SERVICE], 'both selected services are stored in order');
+    assert.deepEqual(itemized.data.map((entry) => [entry.duration_minutes, entry.buffer_minutes]), [[30, 10], [DURATION_MINUTES, BUFFER_MINUTES]], 'duration/buffer are snapshotted for each service');
+    const combined = await service.from('appointments').select('duration_minutes,buffer_minutes,ends_at').eq('id', created.data.id).single();
+    assert.ifError(combined.error);
+    assert.equal(combined.data.duration_minutes, 30 + DURATION_MINUTES);
+    assert.equal(combined.data.buffer_minutes, 10 + BUFFER_MINUTES);
+    assert.equal(new Date(combined.data.ends_at).getTime() - new Date(created.data.starts_at).getTime(), (40 + DURATION_MINUTES + BUFFER_MINUTES) * 60_000, 'the reserved interval covers all service durations and buffers');
     const sharedRef = created.data.booking_reference ?? created.data.id;
     assert.equal(recepBrowser.window.document.querySelector('[data-testid="staff-booking-reference"]')?.textContent, sharedRef, 'the receptionist sees the readable booking reference to share');
     // Issue #32: the patient's self-service page opens only through the secure
     // e-mailed token link; booking IDs are never minted into URLs.
     assert.ok(!recepBrowser.window.document.querySelector('a[href^="/appointment/"]'), 'staff UI never links patients to a Booking-ID tracking URL');
+    await waitForText(recepBrowser, `${SERVICE_NAME} + ${ALTERNATE_SERVICE_NAME}`, { timeout: 5_000 });
 
     // The shared component and server-authoritative RPC are available to the
     // administrator role as well as the receptionist.
@@ -1233,14 +1293,15 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     };
     await waitForAdminOption(adminSelectors[0], DOCTOR);
     setValue(adminBrowser, adminSelectors[0], DOCTOR);
-    await waitForAdminOption(adminSelectors[1], SERVICE);
-    setValue(adminBrowser, adminSelectors[1], SERVICE);
+    const adminServiceChoice = adminDialog.querySelector(`[data-service-slug="${SERVICE}"]`);
+    assert.ok(adminServiceChoice, 'the offered service appears in the administrator booking form');
+    adminServiceChoice.click();
     const adminBookingDay = addDays(targetDay, 7);
     setValue(adminBrowser, adminDialog.querySelector('input[type="date"]'), adminBookingDay);
     const adminSlotDeadline = Date.now() + 10_000;
     let adminChoices = [];
     while (Date.now() < adminSlotDeadline) {
-      adminChoices = [...adminSelectors[2].options].map((option) => option.value).filter((value) =>
+      adminChoices = [...adminSelectors[1].options].map((option) => option.value).filter((value) =>
         value && new Date(value).toISOString().slice(0, 10) === adminBookingDay,
       );
       if (adminChoices.length) break;
@@ -1248,7 +1309,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     }
     assert.ok(adminChoices.length, 'the administrator can choose a real available slot in the staff form');
     const adminStart = adminChoices[0];
-    setValue(adminBrowser, adminSelectors[2], adminStart);
+    setValue(adminBrowser, adminSelectors[1], adminStart);
     press(adminBrowser, 'Confirm appointment', 'confirm the administrator booking from the rendered form');
     await waitForWorkflowClosed(adminBrowser);
     await waitForText(adminBrowser, 'Appointment confirmed. Share the booking ID with the patient.');
@@ -1274,7 +1335,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const adminEditSlotDeadline = Date.now() + 10_000;
     let adminEditChoices = [];
     while (Date.now() < adminEditSlotDeadline) {
-      adminEditChoices = [...adminEditSelectors[2].options].map((option) => option.value).filter((value) =>
+      adminEditChoices = [...adminEditSelectors[1].options].map((option) => option.value).filter((value) =>
         value && new Date(value).toISOString().slice(0, 10) === adminRescheduleDay,
       );
       if (adminEditChoices.length) break;
@@ -1282,7 +1343,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     }
     assert.ok(adminEditChoices.length, 'administrator can choose an available reschedule time');
     const adminMovedStart = adminEditChoices[0];
-    setValue(adminBrowser, adminEditSelectors[2], adminMovedStart);
+    setValue(adminBrowser, adminEditSelectors[1], adminMovedStart);
     press(adminBrowser, 'Save changes', 'reschedule the appointment as administrator');
     await waitForWorkflowClosed(adminBrowser);
     await waitForText(adminBrowser, 'Changes saved. Contact the patient manually.');
@@ -1335,19 +1396,20 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     };
     await waitForOption(selectors[0], DOCTOR);
     setValue(recepBrowser, selectors[0], DOCTOR);
-    await waitForOption(selectors[1], SERVICE);
-    setValue(recepBrowser, selectors[1], SERVICE);
+    const serviceChoice = dialog.querySelector(`[data-service-slug="${SERVICE}"]`);
+    assert.ok(serviceChoice, 'the offered service appears as a selectable service');
+    serviceChoice.click();
     setValue(recepBrowser, dialog.querySelector('input[type="date"]'), targetDay);
     const slotDeadline = Date.now() + 10_000;
     let choices = [];
     while (Date.now() < slotDeadline) {
-      choices = [...selectors[2].options].map((option) => option.value).filter(Boolean);
+      choices = [...selectors[1].options].map((option) => option.value).filter(Boolean);
       if (choices.length) break;
       await tick(25);
     }
     assert.ok(choices.length, 'the server supplies slots for the selected synthetic schedule');
     const firstStart = choices[0];
-    setValue(recepBrowser, selectors[2], firstStart);
+    setValue(recepBrowser, selectors[1], firstStart);
     press(recepBrowser, 'Confirm appointment', 'create a new patient and confirmed appointment');
     await waitForWorkflowClosed(recepBrowser);
     await waitForText(recepBrowser, 'Appointment confirmed. Share the booking ID with the patient.');
@@ -1355,11 +1417,12 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     // same way a human would before asserting the row renders.
     await ensureAllDates(recepBrowser, 'receptionist all-dates toggle before the roster check');
 
-    const patient = await service.from('patient_records').select('id,full_name,phone').eq('phone', patientPhone).single();
+    const patient = await service.from('patient_records').select('id,full_name,phone').eq('phone', STORED_FIXTURE_PHONE(16)).single();
     assert.ifError(patient.error);
     assert.equal(patient.data.full_name, patientName, 'the new contact-only patient record is stored');
     let created = await service.from('appointments').select('*')
-      .eq('starts_at', firstStart).eq('doctor', DOCTOR).eq('service', SERVICE).single();
+      .eq('starts_at', firstStart).eq('doctor', DOCTOR).eq('service', SERVICE)
+      .eq('patient_record_id', patient.data.id).single();
     assert.ifError(created.error);
     assert.equal(created.data.patient_record_id, patient.data.id, 'the new appointment links its newly created patient record');
     const sharedRef13 = created.data.booking_reference ?? created.data.id;
@@ -1391,14 +1454,15 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const editSelectors = [...editDialog.querySelectorAll('select')];
     await waitForOption(editSelectors[0], ALTERNATE_DOCTOR);
     setValue(recepBrowser, editSelectors[0], ALTERNATE_DOCTOR);
-    await waitForOption(editDialog.querySelectorAll('select')[1], ALTERNATE_SERVICE);
-    setValue(recepBrowser, editDialog.querySelectorAll('select')[1], ALTERNATE_SERVICE);
+    const alternateServiceChoice = editDialog.querySelector(`[data-service-slug="${ALTERNATE_SERVICE}"]`);
+    assert.ok(alternateServiceChoice, 'the newly selected doctor offers the existing service');
+    alternateServiceChoice.click();
     const editDay = addDays(targetDay, 7);
     setValue(recepBrowser, editDialog.querySelector('input[type="date"]'), editDay);
     const editSlotDeadline = Date.now() + 10_000;
     let editChoices = [];
     while (Date.now() < editSlotDeadline) {
-      editChoices = [...editSelectors[2].options].map((option) => option.value).filter((value) =>
+      editChoices = [...editSelectors[1].options].map((option) => option.value).filter((value) =>
         value && new Date(value).toISOString().slice(0, 10) === editDay,
       );
       if (editChoices.some((value) => value !== firstStart)) break;
@@ -1407,7 +1471,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.ok(editChoices.length, 'edit availability excludes the appointment being moved');
     const movedStart = editChoices.find((value) => value !== firstStart);
     assert.notEqual(movedStart, firstStart, 'the rescheduled start changes');
-    setValue(recepBrowser, editSelectors[2], movedStart);
+    setValue(recepBrowser, editSelectors[1], movedStart);
     press(recepBrowser, 'Save changes', 'save contact and appointment changes');
     await waitForText(recepBrowser, 'Changes saved. Contact the patient manually.');
 
@@ -1420,7 +1484,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.equal(created.data.status, 'confirmed', 'the confirmed appointment stays confirmed after rescheduling');
     const updatedPatient = await service.from('patient_records').select('phone').eq('id', patient.data.id).single();
     assert.ifError(updatedPatient.error);
-    assert.equal(updatedPatient.data.phone, FIXTURE_PHONE(17), 'linked patient contact details are updated as well');
+    assert.equal(updatedPatient.data.phone, STORED_FIXTURE_PHONE(17), 'linked patient contact details are normalized as well');
 
     // The server-paged roster re-renders ~250 ms after a save. The edit
     // dialog inherits doctor/service/time from the ROSTER ROW, so wait until
@@ -1447,7 +1511,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const conflictDeadline = Date.now() + 10_000;
     let conflictChoices = [];
     while (Date.now() < conflictDeadline) {
-      conflictChoices = [...conflictSelects[2].options].map((option) => option.value).filter((value) =>
+      conflictChoices = [...conflictSelects[1].options].map((option) => option.value).filter((value) =>
         value && new Date(value).toISOString().slice(0, 10) === targetDay,
       );
       if (conflictChoices.length) break;
@@ -1461,7 +1525,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     });
     assert.ifError(competingBooking.error);
     assert.equal(competingBooking.data.ok, true, 'a competing receptionist booking takes the selected slot');
-    setValue(recepBrowser, conflictSelects[2], racedStart);
+    setValue(recepBrowser, conflictSelects[1], racedStart);
     press(recepBrowser, 'Save changes', 'attempt to reschedule into a slot booked moments ago');
     await waitForText(recepBrowser, 'That time was just booked by someone else. Please choose another time.');
     const afterConflict = await service.from('appointments').select('phone,starts_at,status').eq('id', created.data.id).single();
@@ -1685,6 +1749,65 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const { data: hours } = await admin
       .from('doctor_weekly_hours').select('*').eq('doctor_slug', DOCTOR);
     assert.ok(hours.length >= 2, 'the administrator reads the schedule');
+  });
+
+  test('administrator manages the finance ledger while receptionist and anonymous access are denied (issue #49)', async () => {
+    press(adminBrowser, 'Revenue & Expenses', 'open administrator finance ledger');
+    await waitForText(adminBrowser, 'Record amounts actually collected or paid.');
+    const form = adminBrowser.window.document.querySelector('[data-testid="finance-entry-form"]');
+    assert.ok(form, 'the finance entry form is rendered only in the administrator panel');
+    setValue(adminBrowser, form.querySelector('input[type="number"]'), '125.50');
+    setValue(adminBrowser, form.querySelector('input[type="date"]'), cairoToday());
+    const textInputs = [...form.querySelectorAll('input:not([type])')];
+    assert.ok(textInputs.length >= 1, 'category input is rendered');
+    setValue(adminBrowser, textInputs[0], `Consultation ${RUN_TAG}`);
+    setValue(adminBrowser, form.querySelector('textarea'), 'Collected in reception');
+    press(adminBrowser, 'Add entry', 'create an audited clinic revenue entry');
+    await waitForText(adminBrowser, `Consultation ${RUN_TAG}`);
+    const created = await service.from('clinic_finance_entries').select('*').eq('category', `Consultation ${RUN_TAG}`).single();
+    assert.ifError(created.error);
+    financeEntryIds.push(created.data.id);
+    const adminClient = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { data: signedIn, error: signedInError } = await adminClient.auth.signInWithPassword({ email: ADMIN_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(signedInError);
+    const adminId = signedIn.user.id;
+    assert.equal(created.data.currency, 'EGP');
+    assert.equal(created.data.created_by, adminId, 'creator is stamped by the database');
+    assert.equal(created.data.updated_by, adminId, 'initial updater is stamped by the database');
+
+    const correction = [...adminBrowser.window.document.querySelectorAll('[data-testid="finance-entry-row"] button')]
+      .find((button) => button.textContent.includes('Correct'));
+    assert.ok(correction, 'the admin can correct a ledger entry');
+    correction.click();
+    setValue(adminBrowser, form.querySelector('input[type="number"]'), '150.75');
+    setValue(adminBrowser, form.querySelector('textarea'), 'Corrected amount after reconciliation');
+    press(adminBrowser, 'Save correction', 'save the audited correction');
+    await waitForText(adminBrowser, '150.75');
+    const corrected = await service.from('clinic_finance_entries').select('*').eq('id', created.data.id).single();
+    assert.ifError(corrected.error);
+    assert.equal(Number(corrected.data.amount), 150.75);
+    assert.equal(corrected.data.created_by, created.data.created_by, 'correction preserves creator');
+    assert.equal(corrected.data.created_at, created.data.created_at, 'correction preserves creation time');
+    assert.ok(new Date(corrected.data.updated_at) >= new Date(created.data.updated_at), 'correction advances the audit timestamp');
+
+    const receptionist = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { error: signInError } = await receptionist.auth.signInWithPassword({ email: RECEPTION_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(signInError);
+    const anonymous = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const [receptionRead, anonRead] = await Promise.all([
+      receptionist.from('clinic_finance_entries').select('id').eq('id', created.data.id),
+      anonymous.from('clinic_finance_entries').select('id').eq('id', created.data.id),
+    ]);
+    assert.ok(receptionRead.error || receptionRead.data.length === 0, 'reception cannot read ledger rows');
+    assert.ok(anonRead.error || anonRead.data.length === 0, 'anonymous callers cannot read ledger rows');
+    const [receptionInsert, anonInsert] = await Promise.all([
+      receptionist.from('clinic_finance_entries').insert({ kind: 'expense', amount: 1, currency: 'EGP', entry_date: cairoToday(), category: 'Denied', description: '' }),
+      anonymous.from('clinic_finance_entries').insert({ kind: 'expense', amount: 1, currency: 'EGP', entry_date: cairoToday(), category: 'Denied', description: '' }),
+    ]);
+    assert.ok(receptionInsert.error, 'reception cannot insert ledger rows');
+    assert.ok(anonInsert.error, 'anonymous callers cannot insert ledger rows');
+    const deleteAttempt = await adminClient.from('clinic_finance_entries').delete().eq('id', created.data.id);
+    assert.ok(deleteAttempt.error, 'even an administrator corrects entries instead of deleting the audit record');
   });
 
   test('anonymous visitors cannot read patient, staff, or schedule data and cannot self-provision', async () => {

@@ -48,7 +48,17 @@ export default function StaffAppointmentDetail({ appointment, busy, onClose, onE
           : 'bg-amber-100 text-amber-800';
 
   const doctorLabel = localized(appointment.doctor_l10n, appointment.doctor);
-  const serviceLabel = localized(appointment.service_l10n, appointment.service);
+  const serviceRows = appointment.services?.length ? appointment.services : [{
+    service: appointment.service,
+    service_l10n: appointment.service_l10n,
+    duration_minutes: appointment.duration_minutes,
+    buffer_minutes: appointment.buffer_minutes,
+  }];
+  const serviceLabels = serviceRows.map((service) =>
+    localized(service.service_l10n ?? appointment.service_l10n, service.service ?? appointment.service),
+  );
+  const totalServiceDuration = serviceRows.reduce((sum, service) => sum + (service.duration_minutes ?? 0), 0);
+  const totalServiceBuffer = serviceRows.reduce((sum, service) => sum + (service.buffer_minutes ?? 0), 0);
   const whenLabel = appointment.starts_at
     ? formatInstantLabel(appointment.starts_at, language)
     : bilingual(language, `${appointment.appointment_date} · ${appointment.appointment_time}`, `${appointment.appointment_date} · ${appointment.appointment_time}`);
@@ -96,11 +106,14 @@ export default function StaffAppointmentDetail({ appointment, busy, onClose, onE
               <h5 className="font-semibold text-sm text-neutral-900">{bilingual(language, 'بيانات الموعد', 'Appointment details')}</h5>
               <DetailRow label={bilingual(language, 'التاريخ والوقت (القاهرة)', 'Date & time (Cairo)')} value={whenLabel} />
               <DetailRow label={bilingual(language, 'الطبيب', 'Doctor')} value={doctorLabel} />
-              <DetailRow label={bilingual(language, 'الخدمة', 'Service')} value={serviceLabel} />
+              <DetailRow
+                label={bilingual(language, 'الخدمات', 'Services')}
+                value={<ul className="space-y-1">{serviceLabels.map((service, index) => <li key={`${service}-${index}`}>{service}</li>)}</ul>}
+              />
               {appointment.duration_minutes !== null && (
                 <DetailRow
                   label={bilingual(language, 'مدة الزيارة والفاصل', 'Duration & buffer')}
-                  value={`${appointment.duration_minutes} + ${appointment.buffer_minutes ?? 0}`}
+                  value={`${totalServiceDuration} + ${totalServiceBuffer} ${bilingual(language, 'دقيقة', 'min')}`}
                 />
               )}
               {appointment.notes && <DetailRow label={bilingual(language, 'ملاحظات', 'Notes')} value={appointment.notes} />}

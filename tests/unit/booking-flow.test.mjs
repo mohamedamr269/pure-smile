@@ -31,7 +31,7 @@ const refuseBook = (code) => async () => ({ ok: false, code, id: null });
 
 const INPUT = {
   doctor: 'dr-mariam-ahmed',
-  service: 'teeth-cleaning',
+  services: ['teeth-cleaning'],
   start: '2026-10-30T09:00:00Z',
   fullName: 'Test Patient',
   phone: '+201000000000',

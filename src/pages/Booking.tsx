@@ -27,6 +27,7 @@ import {
   formatSlotLabel,
   bookingCodeMessage,
   type Catalog,
+  type CatalogEntry,
   type SlotDay,
 } from '../lib/onlineBooking';
 import { attemptBooking } from '../lib/bookingFlow';
@@ -34,8 +35,9 @@ import { attemptBooking } from '../lib/bookingFlow';
 type FormData = {
   doctor_slug: string;
   doctor_name: string;
-  service_slug: string;
-  service_name: string;
+  /** All selected offered services (issue #47): one contiguous visit. */
+  service_slugs: string[];
+  /** Total contiguous slot length: configured durations plus buffers. */
   duration_minutes: number;
   appointment_date: string;
   appointment_time: string;
@@ -49,8 +51,7 @@ type FormData = {
 const emptyForm: FormData = {
   doctor_slug: '',
   doctor_name: '',
-  service_slug: '',
-  service_name: '',
+  service_slugs: [],
   duration_minutes: 0,
   appointment_date: '',
   appointment_time: '',
@@ -136,22 +137,37 @@ export default function Booking() {
     return catalog.services.filter((s) => eligibleSlugs.includes(s.slug));
   }, [form.doctor_slug, catalog]);
 
-  const update = (field: keyof FormData, value: string | number) => {
+  // The multi-service selection (issue #47): every service must be offered
+  // by the chosen doctor. The reserved interval equals the SUM of the
+  // selected services' configured durations and buffers, enforced by the
+  // server; the client only derives a display total from the public catalog.
+  const selectedServiceEntries = useMemo(() => {
+    const bySlug = new Map(catalog?.services.map((s) => [s.slug, s]));
+    return form.service_slugs
+      .map((slug) => bySlug.get(slug))
+      .filter((s): s is CatalogEntry => Boolean(s));
+  }, [catalog, form.service_slugs]);
+
+  const serviceNamesLabel = selectedServiceEntries
+    .map((s) => (english ? s.name_en : s.name_ar))
+    .join(bilingual(language, ' + ', ' + '));
+
+  const update = (field: keyof FormData, value: string | string[] | number) => {
     setForm((prev) => ({ ...prev, [field]: value }));
     setError(null);
   };
 
   // Fetch slots whenever date or selection changes
   const loadSlotsForDate = useCallback(
-    async (doctorSlug: string, serviceSlug: string, date: string) => {
-      if (!doctorSlug || !serviceSlug || !date) {
+    async (doctorSlug: string, serviceSlugs: string[], date: string) => {
+      if (!doctorSlug || serviceSlugs.length === 0 || !date) {
         setSlotsResult(null);
         return;
       }
       setSlotsLoading(true);
       setError(null);
       try {
-        const res = await fetchSlots(doctorSlug, serviceSlug, date);
+        const res = await fetchSlots(doctorSlug, serviceSlugs, date);
         setSlotsResult(res);
       } catch (err) {
         console.error('Error fetching slots:', err);
@@ -164,12 +180,12 @@ export default function Booking() {
   );
 
   useEffect(() => {
-    if (form.doctor_slug && form.service_slug && form.appointment_date) {
-      loadSlotsForDate(form.doctor_slug, form.service_slug, form.appointment_date);
+    if (form.doctor_slug && form.service_slugs.length && form.appointment_date) {
+      loadSlotsForDate(form.doctor_slug, form.service_slugs, form.appointment_date);
     } else {
       setSlotsResult(null);
     }
-  }, [form.doctor_slug, form.service_slug, form.appointment_date, loadSlotsForDate]);
+  }, [form.doctor_slug, form.service_slugs, form.appointment_date, loadSlotsForDate]);
 
   const handleSelectDoctor = (doc: (typeof doctorsList)[0]) => {
     const docName = english ? doc.name_en : doc.name_ar;
@@ -177,8 +193,7 @@ export default function Booking() {
       ...prev,
       doctor_slug: doc.slug,
       doctor_name: docName,
-      service_slug: '',
-      service_name: '',
+      service_slugs: [],
       duration_minutes: 0,
       appointment_date: '',
       appointment_time: '',
@@ -187,23 +202,31 @@ export default function Booking() {
     setError(null);
   };
 
-  const handleSelectService = (srv: (typeof offeredServices)[0]) => {
+  const handleToggleService = (srv: (typeof offeredServices)[0]) => {
     if (
       srv.duration_minutes === null ||
       srv.duration_minutes <= 0 ||
       srv.buffer_minutes === null ||
       srv.buffer_minutes < 0
     ) return;
-    const srvName = english ? srv.name_en : srv.name_ar;
-    setForm((prev) => ({
-      ...prev,
-      service_slug: srv.slug,
-      service_name: srvName,
-      duration_minutes: srv.duration_minutes || 0,
-      appointment_date: '',
-      appointment_time: '',
-      start: '',
-    }));
+    setForm((prev) => {
+      const slugs = prev.service_slugs.includes(srv.slug)
+        ? prev.service_slugs.filter((slug) => slug !== srv.slug)
+        : [...prev.service_slugs, srv.slug];
+      const bySlug = new Map((catalog?.services ?? []).map((s) => [s.slug, s]));
+      const totalMinutes = slugs.reduce((sum, slug) => {
+        const entry = bySlug.get(slug);
+        return sum + (entry?.duration_minutes ?? 0) + (entry?.buffer_minutes ?? 0);
+      }, 0);
+      return {
+        ...prev,
+        service_slugs: slugs,
+        duration_minutes: slugs.length ? totalMinutes : 0,
+        appointment_date: '',
+        appointment_time: '',
+        start: '',
+      };
+    });
     setError(null);
   };
 
@@ -216,7 +239,7 @@ export default function Booking() {
     setError(null);
   };
 
-  const canProceedStep1 = Boolean(form.doctor_slug && form.service_slug && form.duration_minutes > 0);
+  const canProceedStep1 = Boolean(form.doctor_slug && form.service_slugs.length > 0 && form.duration_minutes > 0);
   const canProceedStep2 = Boolean(form.appointment_date && form.start);
   const canSubmit = Boolean(form.full_name.trim().length >= 2 && form.phone.trim().length >= 6);
 
@@ -244,7 +267,7 @@ export default function Booking() {
       const { outcome, emailFollowup } = await attemptBooking({
         input: {
           doctor: form.doctor_slug,
-          service: form.service_slug,
+          services: form.service_slugs,
           start: form.start,
           fullName: form.full_name,
           phone: form.phone,
@@ -257,7 +280,7 @@ export default function Booking() {
           // Conflict/outside hours: send the patient back to step 2 so they
           // can choose another time from fresh availability.
           setStep(2);
-          loadSlotsForDate(form.doctor_slug, form.service_slug, form.appointment_date);
+          loadSlotsForDate(form.doctor_slug, form.service_slugs, form.appointment_date);
         },
       });
 
@@ -303,7 +326,7 @@ export default function Booking() {
 ${bilingual(language, 'الاسم', 'Name')}: ${form.full_name || '-'}
 ${bilingual(language, 'الهاتف', 'Phone')}: ${form.phone || '-'}
 ${bilingual(language, 'الطبيب', 'Doctor')}: ${form.doctor_name || '-'}
-${bilingual(language, 'الخدمة', 'Service')}: ${form.service_name || '-'}
+${bilingual(language, 'الخدمة', 'Services')}: ${serviceNamesLabel || '-'}
 ${bilingual(language, 'التاريخ', 'Date')}: ${form.appointment_date || '-'}
 ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
 
@@ -326,8 +349,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                 <span className="font-semibold text-neutral-900">{form.doctor_name}</span>
               </div>
               <div className="flex justify-between border-b border-neutral-200/60 pb-2">
-                <span className="text-neutral-500">{bilingual(language, 'الخدمة', 'Service')}:</span>
-                <span className="font-semibold text-neutral-900">{form.service_name}</span>
+                <span className="text-neutral-500">{bilingual(language, 'الخدمات', 'Services')}:</span>
+                <span className="font-semibold text-neutral-900">{serviceNamesLabel}</span>
               </div>
               <div className="flex justify-between border-b border-neutral-200/60 pb-2">
                 <span className="text-neutral-500">{bilingual(language, 'التاريخ', 'Date')}:</span>
@@ -426,8 +449,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
         title={bilingual(language, 'احجز موعداً مؤكداً فوراً', 'Instant Appointment Booking')}
         subtitle={bilingual(
           language,
-          'اختر الطبيب أولاً، ثم الخدمة والوقت المتاح بتوقيت القاهرة لتأكيد حجزك بشكل فوري دون انتظار موافقة يدوية.',
-          'Choose your doctor first, then an offered service and available Cairo time slot for instant self-service confirmation.',
+          'اختر الطبيب أولاً، ثم خدمة أو أكثر من خدماته والوقت المتاح بتوقيت القاهرة لتأكيد حجزك بشكل فوري دون انتظار موافقة يدوية.',
+          'Choose your doctor first, then one or more offered services and an available Cairo time slot for instant self-service confirmation.',
         )}
         crumbs={[
           { label: bilingual(language, 'الرئيسية', 'Home'), path: '/' },
@@ -440,8 +463,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
           {/* Progress Steps */}
           <div className="flex items-center justify-between mb-10">
             {(english
-              ? ['Doctor & Service', 'Date & Time', 'Your Details']
-              : ['الطبيب والخدمة', 'التاريخ والوقت', 'بياناتك']
+              ? ['Doctor & Services', 'Date & Time', 'Your Details']
+            : ['الطبيب والخدمات', 'التاريخ والوقت', 'بياناتك']
             ).map((label, i) => {
               const num = i + 1;
               const active = step === num;
@@ -540,10 +563,19 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     <Stethoscope className="w-4 h-4 text-primary-600" />
                     {bilingual(
                       language,
-                      '٢. اختر الخدمة التي يقدمها هذا الطبيب *',
-                      '2. Select an Offered Service *',
+                      '٢. اختر خدمة أو أكثر يقدمها هذا الطبيب *',
+                      '2. Select One or More Offered Services *',
                     )}
                   </label>
+                  {form.doctor_slug && offeredServices.some((s) => s.duration_minutes !== null && s.duration_minutes > 0 && s.buffer_minutes !== null && s.buffer_minutes >= 0) && (
+                    <p className="text-xs text-neutral-500 mb-3">
+                      {bilingual(
+                        language,
+                        'يمكنك دمج أكثر من خدمة في موعد واحد؛ ستُحجز مدة الزيارة بمدة جميع الخدمات المختارة وفواصلها معاً.',
+                        'You can combine several services in one visit; the reserved time covers the durations and buffers of all selected services combined.',
+                      )}
+                    </p>
+                  )}
 
                   {!form.doctor_slug ? (
                     <div className="p-4 rounded-xl bg-neutral-50 border border-neutral-200 text-sm text-neutral-500 text-center">
@@ -569,14 +601,15 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                           s.duration_minutes > 0 &&
                           s.buffer_minutes !== null &&
                           s.buffer_minutes >= 0;
-                        const isSelected = form.service_slug === s.slug;
+                        const isSelected = form.service_slugs.includes(s.slug);
 
                         return (
                           <button
                             key={s.slug}
                             type="button"
                             disabled={!hasDurationAndBuffer}
-                            onClick={() => handleSelectService(s)}
+                            onClick={() => handleToggleService(s)}
+                            aria-pressed={isSelected}
                             className={`text-left rtl:text-right p-4 rounded-xl border-2 transition-all duration-200 flex flex-col justify-between ${
                               !hasDurationAndBuffer
                                 ? 'border-neutral-200 bg-neutral-100 opacity-60 cursor-not-allowed'
@@ -823,9 +856,9 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     <span className="font-medium text-neutral-900">{form.doctor_name}</span>
                   </div>
                   <div className="flex justify-between text-neutral-600">
-                    <span>{bilingual(language, 'الخدمة', 'Service')}</span>
+                    <span>{bilingual(language, 'الخدمات', 'Services')}</span>
                     <span className="font-medium text-neutral-900">
-                      {form.service_name} ({form.duration_minutes} {bilingual(language, 'دقيقة', 'mins')})
+                      {serviceNamesLabel} ({form.duration_minutes} {bilingual(language, 'دقيقة مع الفواصل', 'mins including buffers')})
                     </span>
                   </div>
                   <div className="flex justify-between text-neutral-600">

@@ -174,9 +174,9 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
   const SERVICE2_SPAN = 45; // 30 + 15
 
   const RUN_TAG = crypto.randomBytes(6).toString('hex');
-  const PHONE_PREFIX =
-    `+2011${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
-  const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
+  const PHONE_PREFIX = `+2011${String(Date.now() % 1_000_000).padStart(6, '0')}`;
+  const STORED_PHONE_PREFIX = `0${PHONE_PREFIX.replace(/\D/g, '').slice(2)}`;
+  const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(2, '0')}`;
   const STAFF_EMAIL = `readable-staff-${RUN_TAG}@clinic-test.local`;
 
   // Secure self-service tokens: the raw value travels only inside the e-mailed
@@ -222,7 +222,7 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
 
   /** Records created by this run (bookings, staff panel, direct inserts). */
   const cleanupOwnedPatientRecords = async () => {
-    const del = await service.from('patient_records').delete().like('phone', `${PHONE_PREFIX}%`);
+    const del = await service.from('patient_records').delete().like('phone', `${STORED_PHONE_PREFIX}%`);
     assert.ifError(del.error);
   };
 
@@ -906,6 +906,9 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
     assert.ifError(error);
     assert.equal(rows.length, 1, 'one confirmed row at that instant');
     assert.ok(rows[0].patient_record_id, 'the winner is linked to the person record');
+    const identity = await service.from('patient_records').select('phone,full_name').eq('id', rows[0].patient_record_id).single();
+    assert.ifError(identity.error);
+    assert.equal(identity.data.phone, `${STORED_PHONE_PREFIX}43`, 'the phone-keyed concurrent identity is persisted once in canonical local form');
   });
 
   test('phone+e-mail repeats are identified without merging; phone alone never blocks', async () => {
@@ -952,9 +955,10 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
     const { data: mustafaRecords, error: mustafaErr } = await service
       .from('patient_records')
       .select('id, full_name, phone')
-      .like('phone', `${PHONE_PREFIX}044%`);
+      .in('full_name', ['Mustafa Primary', 'Mustafa Repeat']);
     assert.ifError(mustafaErr);
     assert.equal(mustafaRecords.length, 2, 'phone repeats stay on distinct records (no merge)');
+    assert.equal(new Set(mustafaRecords.map((record) => record.phone)).size, 1, 'phone variants are normalized consistently at storage');
     const names = new Set(mustafaRecords.map((r) => r.full_name));
     assert.ok(names.has('Mustafa Primary') && names.has('Mustafa Repeat'), 'both records persist with their names');
 

@@ -106,11 +106,15 @@ export async function fetchBookingCatalog(): Promise<Catalog | null> {
   });
 }
 
-export async function fetchSlots(doctor: string, service: string, day: string): Promise<SlotDay> {
+export async function fetchSlots(doctor: string, service: string | string[], day: string): Promise<SlotDay> {
   if (!supabase) return { ok: false, code: 'unavailable', slots: [] };
+  const services = Array.isArray(service) ? service : [service];
+  // A multi-service visit books ONE contiguous interval; the server
+  // generates slots for that full combined interval (issue #47).
+  if (!services.length) return { ok: false, code: 'unavailable', slots: [] };
   const { data, error } = await supabase.rpc('available_slots', {
     p_doctor: doctor,
-    p_service: service,
+    p_services: services,
     p_day: day,
   });
   if (error || !data) return { ok: false, code: 'unavailable', slots: [] };
@@ -124,14 +128,16 @@ export async function fetchSlots(doctor: string, service: string, day: string): 
 
 export async function fetchStaffSlots(
   doctor: string,
-  service: string,
+  service: string | string[],
   day: string,
   excludeAppointmentId?: string,
 ): Promise<SlotDay> {
   if (!supabase) return { ok: false, code: 'unavailable', slots: [] };
+  const services = Array.isArray(service) ? service : [service];
+  if (!services.length) return { ok: false, code: 'unavailable', slots: [] };
   const { data, error } = await supabase.rpc('staff_available_slots', {
     p_doctor: doctor,
-    p_service: service,
+    p_services: services,
     p_day: day,
     p_exclude_appointment_id: excludeAppointmentId ?? null,
   });
@@ -146,7 +152,8 @@ export async function fetchStaffSlots(
 
 export async function staffCreateAppointment(input: {
   doctor: string;
-  service: string;
+  service?: string | string[];
+  services?: string[];
   start: string;
   patientRecordId?: string | null;
   fullName?: string;
@@ -154,9 +161,11 @@ export async function staffCreateAppointment(input: {
   email?: string | null;
 }): Promise<BookResult> {
   if (!supabase) return { ok: false, code: 'unavailable' };
+  const services = input.services ?? (Array.isArray(input.service) ? input.service : input.service ? [input.service] : []);
+  if (!services.length) return { ok: false, code: 'unavailable' };
   const { data, error } = await supabase.rpc('staff_create_appointment', {
     p_doctor: input.doctor,
-    p_service: input.service,
+    p_services: services,
     p_start: input.start,
     p_patient_record_id: input.patientRecordId ?? null,
     p_full_name: input.fullName ?? null,
@@ -171,17 +180,24 @@ export async function staffCreateAppointment(input: {
 export async function staffUpdateAppointment(input: {
   id: string;
   doctor: string;
-  service: string;
+  /** Omit/null to keep the current services; a non-empty array replaces them. */
+  service?: string | string[] | null;
+  services?: string[];
   start: string | null;
   fullName: string;
   phone: string;
   email?: string | null;
 }): Promise<{ ok: boolean; code: string | null }> {
   if (!supabase) return { ok: false, code: 'unavailable' };
+  const services = input.services ?? (Array.isArray(input.service)
+    ? input.service
+    : input.service
+      ? [input.service]
+      : []);
   const { data, error } = await supabase.rpc('staff_update_appointment', {
     p_id: input.id,
     p_doctor: input.doctor,
-    p_service: input.service,
+    p_services: services,
     p_start: input.start,
     p_full_name: input.fullName,
     p_phone: input.phone,
@@ -200,7 +216,9 @@ export async function staffCancelAppointment(id: string): Promise<{ ok: boolean;
 
 export async function bookAppointment(input: {
   doctor: string;
-  service: string;
+  /** `service` keeps older app-level callers source-compatible. */
+  service?: string | string[];
+  services?: string[];
   start: string; // ISO instant (UTC)
   fullName: string;
   phone: string;
@@ -208,9 +226,11 @@ export async function bookAppointment(input: {
   notes?: string | null;
 }): Promise<BookResult> {
   if (!supabase) return { ok: false, code: 'unavailable' };
+  const services = input.services ?? (Array.isArray(input.service) ? input.service : input.service ? [input.service] : []);
+  if (!services.length) return { ok: false, code: 'unavailable' };
   const { data, error } = await supabase.rpc('book_appointment', {
     p_doctor: input.doctor,
-    p_service: input.service,
+    p_services: services,
     p_start: input.start,
     p_full_name: input.fullName,
     p_phone: input.phone,
@@ -245,6 +265,13 @@ export async function sendConfirmationEmail(appointmentId: string): Promise<bool
 // only inside the confirmation e-mail. Booking-ID tracking lives in the
 // authenticated staff roster (`fetchStaffRoster`).
 
+export type SelectedServiceInfo = {
+  service: string | null;
+  service_l10n?: { ar: string | null; en: string | null };
+  duration_minutes: number | null;
+  buffer_minutes: number | null;
+};
+
 export type SelfServiceInfo = {
   ok: boolean;
   code: string | null;
@@ -255,6 +282,8 @@ export type SelfServiceInfo = {
     status: string;
     patient_name: string;
     doctor_slug: string;
+    /** All selected services of this visit (issue #47; single-entry for legacy rows). */
+    services?: SelectedServiceInfo[];
     service_slug: string;
     service: string;
     service_l10n: { ar: string | null; en: string | null };
@@ -352,6 +381,8 @@ export type StaffRosterRow = {
   patient_record_id: string | null;
   doctor: string;
   doctor_l10n: { ar: string | null; en: string | null };
+  /** All selected services (issue #47; falls back to the legacy single service). */
+  services?: SelectedServiceInfo[];
   service: string;
   service_l10n: { ar: string | null; en: string | null };
   status: 'pending' | 'confirmed' | 'cancelled' | 'completed';
@@ -483,7 +514,9 @@ export function bookingCodeMessage(
         'This appointment cannot be moved until its service duration is configured; please contact the clinic.',
       );
     case 'not_offered':
-      return m('هذا الطبيب لا يقدم هذه الخدمة عبر الحجز الإلكتروني.', 'The doctor does not offer this service online.');
+      return m('الطبيب لا يقدم إحدى الخدمات المختارة عبر الحجز الإلكتروني.', 'The doctor does not offer the selected services online.');
+    case 'duplicate_service':
+      return m('لا يمكن اختيار نفس الخدمة مرتين.', 'The same service cannot be selected twice.');
     case 'not_published':
       return m(
         'لم تنشر إدارة العيادة مواعيد هذا الطبيب بعد؛ تواصل معنا لتحديد موعد.',

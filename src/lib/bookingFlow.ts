@@ -17,7 +17,8 @@ import type { BookResult } from './onlineBooking';
 
 export type BookingAttemptInput = {
   doctor: string;
-  service: string;
+  /** One or more active services, all offered by the doctor (issue #47). */
+  services: string[];
   start: string; // ISO instant (UTC) chosen from the slot grid
   fullName: string;
   phone: string;

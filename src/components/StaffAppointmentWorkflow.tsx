@@ -11,6 +11,7 @@ import {
   staffCreateAppointment,
   staffUpdateAppointment,
   type Catalog,
+  type SelectedServiceInfo,
   type SlotDay,
 } from '../lib/onlineBooking';
 import type { PatientRecord } from '../lib/patientRecords';
@@ -19,6 +20,7 @@ export type StaffAppointment = {
   id: string;
   doctor: string;
   service: string;
+  services?: SelectedServiceInfo[];
   appointment_date: string;
   appointment_time: string;
   starts_at: string | null;
@@ -46,7 +48,10 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
   const english = language === 'en';
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [doctor, setDoctor] = useState(appointment?.doctor ?? '');
-  const [service, setService] = useState(appointment?.service ?? '');
+  const [serviceSlugs, setServiceSlugs] = useState<string[]>(() =>
+    appointment?.services?.map((entry) => entry.service).filter((slug): slug is string => Boolean(slug))
+      ?? (appointment?.service ? [appointment.service] : []),
+  );
   const [day, setDay] = useState(appointment?.starts_at ? localDateOf(appointment.starts_at) : appointment?.appointment_date ?? '');
   const [start, setStart] = useState(appointment?.starts_at ?? '');
   const [slotDay, setSlotDay] = useState<SlotDay>({ ok: false, code: null, slots: [] });
@@ -70,22 +75,22 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
   }, []);
 
   useEffect(() => {
-    if (!catalog || !doctor || !service || !day) {
+    if (!catalog || !doctor || serviceSlugs.length === 0 || !day) {
       setSlotDay({ ok: false, code: null, slots: [] });
       return;
     }
     let active = true;
     setLoading(true);
     const load = appointment
-      ? fetchStaffSlots(doctor, service, day, appointment.id)
-      : fetchSlots(doctor, service, day);
+      ? fetchStaffSlots(doctor, serviceSlugs, day, appointment.id)
+      : fetchSlots(doctor, serviceSlugs, day);
     void load.then((result) => {
       if (active) setSlotDay(result);
     }).finally(() => {
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [appointment, catalog, day, doctor, service]);
+  }, [appointment, catalog, day, doctor, serviceSlugs]);
 
   const eligibleServices = useMemo(() => {
     const slugs = catalog?.eligibility.services_by_doctor[doctor] ?? [];
@@ -121,8 +126,8 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     setMessage(null);
-    if (!doctor || !service) {
-      setMessage(bilingual(language, 'اختر الطبيب والخدمة أولاً.', 'Choose a doctor and service first.'));
+    if (!doctor || serviceSlugs.length === 0) {
+      setMessage(bilingual(language, 'اختر الطبيب وخدمة واحدة على الأقل.', 'Choose a doctor and at least one service.'));
       return;
     }
     if (!appointment && patientMode === 'existing' && !selectedPatient) {
@@ -135,7 +140,9 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
     }
 
     const changedSchedule = Boolean(appointment && (
-      appointment.doctor !== doctor || appointment.service !== service || (appointment.starts_at ?? '') !== start
+      appointment.doctor !== doctor ||
+      (appointment.services?.map((entry) => entry.service).filter((slug): slug is string => Boolean(slug)) ?? [appointment.service]).sort().join('|') !== [...serviceSlugs].sort().join('|') ||
+      (appointment.starts_at ?? '') !== start
     ));
     if ((!appointment || changedSchedule) && !start) {
       setMessage(bilingual(language, 'اختر وقتًا متاحًا.', 'Choose an available time.'));
@@ -152,7 +159,7 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
       result = await staffUpdateAppointment({
           id: appointment.id,
           doctor,
-          service,
+          services: serviceSlugs,
           start: start || null,
           fullName,
           phone,
@@ -161,7 +168,7 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
     } else {
       result = await staffCreateAppointment({
           doctor,
-          service,
+          services: serviceSlugs,
           start,
           patientRecordId: patientMode === 'existing' ? selectedPatient?.id : null,
           fullName: patientMode === 'new' ? fullName : undefined,
@@ -233,22 +240,34 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
 
         <section className="grid gap-3 sm:grid-cols-2">
           <label className="text-xs font-medium text-neutral-700">{bilingual(language, 'الطبيب', 'Doctor')}
-            <select className="input-field mt-1 text-sm" value={doctor} onChange={(event) => { setDoctor(event.target.value); setService(''); setStart(''); }} required>
+            <select className="input-field mt-1 text-sm" value={doctor} onChange={(event) => { setDoctor(event.target.value); setServiceSlugs([]); setStart(''); }} required>
               <option value="">{bilingual(language, 'اختر الطبيب', 'Select a doctor')}</option>
               {(catalog?.doctors ?? []).map((entry) => <option key={entry.slug} value={entry.slug}>{english ? entry.name_en : entry.name_ar}</option>)}
             </select>
           </label>
-          <label className="text-xs font-medium text-neutral-700">{bilingual(language, 'الخدمة', 'Service')}
-            <select className="input-field mt-1 text-sm" value={service} onChange={(event) => { setService(event.target.value); setStart(''); }} disabled={!doctor} required>
-              <option value="">{bilingual(language, 'اختر الخدمة', 'Select a service')}</option>
-              {eligibleServices.map((entry) => <option key={entry.slug} value={entry.slug} disabled={!entry.duration_minutes || entry.buffer_minutes === null}>{english ? entry.name_en : entry.name_ar}</option>)}
-            </select>
-          </label>
+          <fieldset className="text-xs font-medium text-neutral-700">
+            <legend>{bilingual(language, 'الخدمات (اختر خدمة واحدة على الأقل)', 'Services (choose at least one)')}</legend>
+            <div className="mt-1 space-y-2 rounded-xl border border-neutral-200 p-3">
+              {eligibleServices.map((entry) => {
+                const configured = entry.duration_minutes !== null && entry.duration_minutes > 0 && entry.buffer_minutes !== null && entry.buffer_minutes >= 0;
+                const checked = serviceSlugs.includes(entry.slug);
+                return <label key={entry.slug} className={`flex items-center gap-2 ${configured ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'}`}>
+                  <input type="checkbox" data-service-slug={entry.slug} checked={checked} disabled={!configured || !doctor} onChange={() => {
+                    setServiceSlugs((prev) => prev.includes(entry.slug) ? prev.filter((slug) => slug !== entry.slug) : [...prev, entry.slug]);
+                    setStart('');
+                  }} />
+                  <span>{english ? entry.name_en : entry.name_ar}</span>
+                  <span className="text-neutral-500">({entry.duration_minutes ?? '—'} + {entry.buffer_minutes ?? '—'} {bilingual(language, 'دقيقة', 'min')})</span>
+                </label>;
+              })}
+              {eligibleServices.length === 0 && <p className="text-neutral-500">{bilingual(language, 'اختر الطبيب لعرض خدماته.', 'Choose a doctor to see offered services.')}</p>}
+            </div>
+          </fieldset>
           <label className="text-xs font-medium text-neutral-700">{bilingual(language, 'التاريخ (توقيت القاهرة)', 'Date (Cairo time)')}
             <input className="input-field mt-1 text-sm" type="date" value={day} min={addCairoDays(0)} max={addCairoDays(30)} onChange={(event) => { setDay(event.target.value); setStart(''); }} required />
           </label>
           <label className="text-xs font-medium text-neutral-700">{bilingual(language, 'الوقت المتاح', 'Available time')}
-            <select className="input-field mt-1 text-sm" value={start} onChange={(event) => setStart(event.target.value)} disabled={!doctor || !service || loading} required={!appointment || Boolean(appointment.starts_at)}>
+            <select className="input-field mt-1 text-sm" value={start} onChange={(event) => setStart(event.target.value)} disabled={!doctor || !serviceSlugs.length || loading} required={!appointment || Boolean(appointment.starts_at)}>
               <option value="">{loading ? bilingual(language, 'جارٍ تحميل الأوقات…', 'Loading times…') : bilingual(language, 'اختر وقتًا', 'Select a time')}</option>
               {slots.map((slot) => <option key={slot.start} value={slot.start}>{formatSlotLabel(slot.label, language)}</option>)}
             </select>

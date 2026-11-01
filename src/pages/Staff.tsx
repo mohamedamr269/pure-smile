@@ -19,12 +19,14 @@ import {
   ChevronDown,
   Pencil,
   Eye,
+  DollarSign,
 } from 'lucide-react';
 import { supabase, isDemoMode } from '../lib/supabase';
 import { useLanguage, bilingual } from '../lib/language';
 import PageHero from '../components/PageHero';
 import StaffAppointmentWorkflow, { type StaffAppointment } from '../components/StaffAppointmentWorkflow';
 import StaffAppointmentDetail from '../components/StaffAppointmentDetail';
+import AdminFinancePanel from '../components/AdminFinancePanel';
 import {
   cairoToday,
   categorizeAppointments,
@@ -148,7 +150,7 @@ export default function Staff() {
   const [loginError, setLoginError] = useState<string | null>(null);
 
   // Tab navigation
-  const [currentTab, setCurrentTab] = useState<'appointments' | 'patients' | 'doctors' | 'weekly' | 'exceptions' | 'services'>('appointments');
+  const [currentTab, setCurrentTab] = useState<'appointments' | 'patients' | 'doctors' | 'weekly' | 'exceptions' | 'services' | 'finance'>('appointments');
 
   // Shared clinic state
   const [doctors, setDoctors] = useState<DoctorRow[]>([]);
@@ -1129,6 +1131,7 @@ export default function Staff() {
                 { id: 'weekly', labelAr: 'ساعات العمل الأسبوعية', labelEn: 'Weekly Hours', icon: Clock, adminOnly: true },
                 { id: 'exceptions', labelAr: 'الاستثناءات والإجازات', labelEn: 'Schedule Exceptions', icon: ShieldCheck, adminOnly: true },
                 { id: 'services', labelAr: 'الخدمات والتأهيل والمدد', labelEn: 'Services & Durations', icon: Stethoscope, adminOnly: true },
+                { id: 'finance', labelAr: 'الإيرادات والمصروفات', labelEn: 'Revenue & Expenses', icon: DollarSign, adminOnly: true },
               ]
                 .filter((tab) => !tab.adminOnly || isAdmin)
                 .map((tab) => {
@@ -1437,7 +1440,11 @@ export default function Staff() {
                                     {english ? a.doctor_l10n.en ?? a.doctor : a.doctor_l10n.ar ?? a.doctor}
                                   </div>
                                   <div className="text-neutral-500">
-                                    {english ? a.service_l10n.en ?? a.service : a.service_l10n.ar ?? a.service}
+                                    {(a.services?.length ? a.services : [{ service: a.service, service_l10n: a.service_l10n }])
+                                      .map((service) => english
+                                        ? service.service_l10n?.en ?? service.service ?? a.service
+                                        : service.service_l10n?.ar ?? service.service ?? a.service)
+                                      .join(' + ')}
                                   </div>
                                 </td>
                                 <td className="p-3">
@@ -2601,6 +2608,8 @@ export default function Staff() {
                 </div>
               </div>
             )}
+
+            {activeTab === 'finance' && isAdmin && <AdminFinancePanel />}
           </div>
         )}
       </div>
