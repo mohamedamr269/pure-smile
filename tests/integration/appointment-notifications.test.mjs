@@ -619,6 +619,98 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
     assert.equal(revoked.code, 'non_deliverable');
     assert.equal(revoked.notification.status, 'cancelled');
   });
+
+  // -- Issue #35: the delivery worker boundary stamps the provider's message
+  //    id through its own narrow service-role RPC; the claim/report seam of
+  //    issue #34 keeps its exact signatures and semantics.
+
+  const readProviderId = async (notificationId) => {
+    const { data, error } = await service
+      .from('appointment_notifications')
+      .select('provider_message_id, status, sent_at')
+      .eq('id', notificationId)
+      .maybeSingle();
+    assert.ifError(error);
+    return data?.provider_message_id ?? null;
+  };
+
+  test('the boundary records the provider message id with its report (issue #35)', async () => {
+    // The additive migration must be present on the isolated stack first;
+    // missing schema fails HERE with the fix, never as a confusing column error.
+    const probe = await service.from('appointment_notifications').select('provider_message_id').limit(1);
+    if (probe.error) {
+      assert.fail(
+        'provider_message_id column unavailable — apply migration '
+        + '20261101000000_appointment_notification_provider_message_id.sql to the isolated stack '
+        + `(isolated stack: \`supabase db reset\`): ${probe.error.message}`,
+      );
+    }
+
+    const visit = await bookPublicly(9, 13, 9, 0);
+    await completeVisit(visit.id);
+    let { byType } = await notificationsOf(visit.id);
+    const feedback = byType.get('feedback_request');
+    const when = addMinutes(addMinutes(visit.end, 120), 1);
+
+    const items = await claim([visit.id], when);
+    assert.deepEqual(items.map((i) => i.type), ['feedback_request']);
+
+    const res = await report(feedback.id, true, { p_now: when });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.notification.status, 'sent');
+
+    // Exactly the boundary's second step: only a row the worker already
+    // reported sent can gain the provider's bounded identifier.
+    const providerMessageId = `wamid.${crypto.randomBytes(16).toString('hex')}`;
+    const stamp = await service.rpc('record_appointment_notification_provider_id', {
+      p_notification_id: feedback.id,
+      p_provider_message_id: providerMessageId,
+    });
+    assert.ifError(stamp.error, JSON.stringify(stamp.error));
+    assert.equal(stamp.data.ok, true, JSON.stringify(stamp.data));
+    assert.equal(stamp.data.provider_message_id, providerMessageId);
+    assert.equal(await readProviderId(feedback.id), providerMessageId);
+  });
+
+  test('provider ids: only bounded shapes on sent rows ever get stored', async () => {
+    const visit = await bookPublicly(10, 14, 9, 0);
+    let { byType } = await notificationsOf(visit.id);
+    const reminder = byType.get('reminder');
+
+    // Raw provider error text (with patient contact) can never be stored,
+    // however the worker calls the stamp.
+    const bad = await service.rpc('record_appointment_notification_provider_id', {
+      p_notification_id: reminder.id,
+      p_provider_message_id: `provider error for +201234567890: ${'x'.repeat(150)}`,
+    });
+    assert.ifError(bad.error);
+    assert.equal(bad.data.ok, false, JSON.stringify(bad.data));
+    assert.equal(bad.data.code, 'invalid_message_id');
+    assert.equal(await readProviderId(reminder.id), null, 'the raw text never reached the row');
+
+    // A pending (not yet reported sent) row is refused entirely.
+    const unsent = await service.rpc('record_appointment_notification_provider_id', {
+      p_notification_id: reminder.id,
+      p_provider_message_id: 'wamid.not-sent-yet',
+    });
+    assert.ifError(unsent.error);
+    assert.equal(unsent.data.ok, false, JSON.stringify(unsent.data));
+    assert.equal(unsent.data.code, 'not_sent');
+    assert.equal(await readProviderId(reminder.id), null);
+
+    // A sent row takes the id...
+    const stamp = await service.from('appointment_notifications')
+      .update({ status: 'sent', sent_at: '2026-11-01T00:00:00Z' })
+      .eq('id', reminder.id);
+    assert.ifError(stamp.error);
+    const ok = await service.rpc('record_appointment_notification_provider_id', {
+      p_notification_id: reminder.id,
+      p_provider_message_id: `wamid.${crypto.randomBytes(8).toString('hex')}==`,
+    });
+    assert.ifError(ok.error);
+    assert.equal(ok.data.ok, true, JSON.stringify(ok.data));
+    assert.ok(await readProviderId(reminder.id), 'the sent row carries its provider id');
+  });
 });
 
 if (!tested) {

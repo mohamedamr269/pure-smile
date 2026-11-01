@@ -98,6 +98,20 @@ and settled decisions below; the glossary holds the complete term list.
   and a claim lease for crashed workers; reminders are deliverable only
   while a visit is still active, feedback requests only for completed
   visits. No patient-visible surface changes.
+- **Issue #35 (WhatsApp delivery through n8n)** — [ADR-0004](docs/adr/0004-whatsapp-delivery-through-n8n.md):
+   n8n is the delivery worker but holds **no Supabase service-role key and no
+   table access**; it polls only the `notification-delivery` Edge Function —
+   the narrow authenticated server boundary that holds server credentials
+   internally and exposes exactly `claim` and `report` under the worker's
+   shared token. The claim response carries only the fields needed to send
+   (recipient phone, patient name, visit start); eligibility is re-checked at
+   the boundary so a cancelled visit is never handed out as a reminder and a
+   feedback request never before completion. Failures are reported as
+   business-safe reason codes only (never raw provider error text), provider
+   message ids are stamped on `sent` rows through their own service-role RPC,
+   and retry/attempt limits stay in the database RPCs. The importable n8n
+   workflow ships inactive with placeholders; provider credentials live only
+   in n8n's credential store.
 
 
 ## Code map
@@ -119,7 +133,17 @@ and settled decisions below; the glossary holds the complete term list.
 - `supabase/functions/appointment-confirmation/` — deployment-only e-mail
   Edge Function (`handler.js` is the shared, dependency-injected core run
   under Deno in production and under Node 22 in unit tests).
+- `supabase/functions/notification-delivery/` — the worker-facing
+  notification delivery boundary (issue #35): claim/report only, worker
+  token auth, eligibility re-check; `handler.js` shared core, `index.ts` the
+  Deno entry.
+- `supabase/n8n/appointment-whatsapp-delivery.workflow.json` — the importable
+  n8n delivery workflow (schedule → claim → WhatsApp send → report); imports
+  inactive, no secrets, placeholder configuration.
+- `docs/n8n/whatsapp-delivery-setup.md` — operator setup: secrets, credential
+  binding, import/configuration, activation, safe verification.
 - `tests/integration/` — API-boundary suites against an isolated Supabase
   stack (missing config fails the run; it is never a passing skip).
-- `tests/unit/` — Node 22 unit tests for the e-mail handler, booking
+- `tests/unit/` — Node 22 unit tests for the e-mail handler, the
+  notification delivery boundary, the workflow definition, booking
   orchestration seam, and patient record helpers.
