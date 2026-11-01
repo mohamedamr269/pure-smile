@@ -1,2 +1,2 @@
-# clinic-connect-website
+# Pure Smile
 
