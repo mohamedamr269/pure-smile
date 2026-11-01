@@ -57,6 +57,12 @@ describe('n8n WhatsApp delivery workflow definition', () => {
     assert.equal(workflow.active, false);
   });
 
+  test('production execution data is not persisted because it contains patient/provider payloads', () => {
+    assert.equal(workflow.settings.saveDataErrorExecution, 'none');
+    assert.equal(workflow.settings.saveDataSuccessExecution, 'none');
+    assert.equal(workflow.settings.saveExecutionProgress, false);
+  });
+
   test('the delivery chain is exactly schedule -> claim -> ... -> report', () => {
     for (let i = 0; i < CHAIN.length - 1; i++) {
       assert.deepEqual(downstream(CHAIN[i]), [CHAIN[i + 1]], `${CHAIN[i]} flows only into ${CHAIN[i + 1]}`);

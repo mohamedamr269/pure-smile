@@ -88,6 +88,15 @@ definition:
 The definition imports **inactive** (`"active": false`) and contains **no
 secrets** — only credential references the operator binds in Step 4.
 
+It also imports with production success and error execution-data saving turned
+off and execution-progress saving disabled. WhatsApp request/response items
+contain patient contact data and provider errors; retaining those payloads in
+n8n's execution history is unnecessary because the database keeps the
+delivery status and safe reason code. Verify these three settings remain
+disabled after import. Completed runs will not retain inspectable node data.
+Use test patients for manual runs; do not run this workflow manually with
+real-patient appointments.
+
 ## Step 4 — Credentials and approved templates inside n8n (operator-supplied)
 
 ### 4a. Approved WhatsApp templates (prerequisite for scheduled sends)
@@ -170,8 +179,8 @@ Never point the workflow at real patients during setup:
    a claim run for an empty schedule answers `{"ok":true,"items":[]}`
    and sends nothing.
 2. Activate the workflow with a test phone number booked in the schedule
-   (self-service or staff-created appointment with the test contact), watch
-   one execution end-to-end, then verify in the staff roster that the
+   (self-service or staff-created appointment with the test contact), observe
+   one live execution, then verify in the staff roster that the
    appointment's tracking rows show one `sent` reminder with a
    `provider_message_id` and a `sent_at` timestamp, and no clinical data
    anywhere in n8n's execution log but the contact fields the patient

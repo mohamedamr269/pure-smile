@@ -3,7 +3,10 @@
   "active": false,
   "settings": {
     "executionOrder": "v1",
-    "timezone": "Africa/Cairo"
+    "timezone": "Africa/Cairo",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveExecutionProgress": false
   },
   "meta": {
     "instanceId": "",
