@@ -39,6 +39,7 @@ import {
   categorizeAppointments,
   clampRosterPage,
   createPatientRecord,
+  emailsMatch,
   fetchStaffRoster,
   linkAppointmentToPatient,
   mergePatientRecords,
@@ -193,14 +194,13 @@ export default function Staff() {
   const [newPatientName, setNewPatientName] = useState('');
   const [newPatientPhone, setNewPatientPhone] = useState('');
   const [newPatientEmail, setNewPatientEmail] = useState('');
-  const [newPatientFallbackMatch, setNewPatientFallbackMatch] = useState<PatientRecord | null>(null);
-  const fetchedNewPatientMatches = usePatientRecordMatches(newPatientName, newPatientPhone);
-  const newPatientMatches = newPatientFallbackMatch && !fetchedNewPatientMatches.some((record) => record.id === newPatientFallbackMatch.id)
-    ? [newPatientFallbackMatch, ...fetchedNewPatientMatches]
-    : fetchedNewPatientMatches;
+  const [newPatientFallbackMatches, setNewPatientFallbackMatches] = useState<PatientRecord[]>([]);
+  const fetchedNewPatientMatches = usePatientRecordMatches(newPatientName, newPatientPhone, true, newPatientEmail);
+  const newPatientMatches = [...new Map([...newPatientFallbackMatches, ...fetchedNewPatientMatches].map((record) => [record.id, record])).values()];
+  const newPatientContactMatches = newPatientMatches.filter((record) => phonesMatch(record.phone, newPatientPhone) || emailsMatch(record.email, newPatientEmail));
   useEffect(() => {
-    setNewPatientFallbackMatch(null);
-  }, [newPatientName, newPatientPhone]);
+    setNewPatientFallbackMatches([]);
+  }, [newPatientName, newPatientPhone, newPatientEmail]);
   const [loadingData, setLoadingData] = useState(false);
   const [appointmentWorkflow, setAppointmentWorkflow] = useState<StaffAppointment | null | false>(false);
 
@@ -520,8 +520,13 @@ export default function Staff() {
 
   const addPatientRecord = async () => {
     const result = await createPatientRecord({ fullName: newPatientName, phone: newPatientPhone, email: newPatientEmail });
+    if (result.code === 'duplicate_contact' && result.matches?.length) {
+      setNewPatientFallbackMatches(result.matches);
+      setBannerMessage({ type: 'error', text: bilingual(language, 'رقم الهاتف أو البريد الإلكتروني مسجل بالفعل. اختر سجلًا موجودًا بدل إنشاء سجل جديد.', 'This phone number or email is already registered. Select an existing record instead of creating another.') });
+      return;
+    }
     if (result.code === 'existing_match' && result.record) {
-      setNewPatientFallbackMatch(result.record);
+      setNewPatientFallbackMatches([result.record]);
       setBannerMessage({
         type: 'error',
         text: bilingual(language, 'يوجد سجل مطابق. اختره صراحةً من القائمة بدل إنشاء سجل مكرر.', 'A matching patient record exists. Select it from the list instead of creating a duplicate.'),
@@ -535,7 +540,7 @@ export default function Staff() {
     setNewPatientName('');
     setNewPatientPhone('');
     setNewPatientEmail('');
-    setNewPatientFallbackMatch(null);
+    setNewPatientFallbackMatches([]);
     await openPatientRecord(result.record);
     setBannerMessage({ type: 'success', text: bilingual(language, 'تم إنشاء سجل المريض.', 'Patient record created.') });
   };
@@ -1668,6 +1673,7 @@ export default function Staff() {
                     records={newPatientMatches}
                     fullName={newPatientName}
                     phone={newPatientPhone}
+                    email={newPatientEmail}
                     language={language}
                     testId="new-patient-matches"
                     className="mt-3 rounded-xl"
@@ -1676,7 +1682,7 @@ export default function Staff() {
                       setNewPatientName('');
                       setNewPatientPhone('');
                       setNewPatientEmail('');
-                      setNewPatientFallbackMatch(null);
+                      setNewPatientFallbackMatches([]);
                       void openPatientRecord(record);
                       setBannerMessage({
                         type: 'success',
@@ -1684,7 +1690,7 @@ export default function Staff() {
                       });
                     }}
                   />
-                  <button type="button" className="btn-primary text-sm mt-3" onClick={() => void addPatientRecord()} disabled={!newPatientName.trim() || !newPatientPhone.trim()}>{bilingual(language, 'إنشاء السجل', 'Create record')}</button>
+                  <button type="button" className="btn-primary text-sm mt-3" onClick={() => void addPatientRecord()} disabled={!newPatientName.trim() || !newPatientPhone.trim() || newPatientContactMatches.length > 0}>{bilingual(language, 'إنشاء السجل', 'Create record')}</button>
                   <p className="text-xs text-neutral-500 mt-2">{bilingual(language, 'تُحفظ بيانات التواصل الخاصة بالحجز فقط.', 'Only booking contact details are stored.')}</p>
                 </details>
 

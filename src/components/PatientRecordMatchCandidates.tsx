@@ -1,10 +1,11 @@
 import { bilingual } from '../lib/language';
-import { findClearPatientMatch, type PatientRecord } from '../lib/patientRecords';
+import { emailsMatch, findClearPatientMatch, phonesMatch, type PatientRecord } from '../lib/patientRecords';
 
 type Props = {
   records: PatientRecord[];
   fullName: string;
   phone: string;
+  email?: string;
   language: 'ar' | 'en';
   onSelect: (record: PatientRecord) => void;
   testId: string;
@@ -16,6 +17,7 @@ export default function PatientRecordMatchCandidates({
   records,
   fullName,
   phone,
+  email = '',
   language,
   onSelect,
   testId,
@@ -23,6 +25,7 @@ export default function PatientRecordMatchCandidates({
   showEmail = false,
 }: Props) {
   const clearMatch = findClearPatientMatch(records, phone, fullName);
+  const contactMatch = records.some((record) => phonesMatch(record.phone, phone) || emailsMatch(record.email, email));
 
   if (records.length === 0) return null;
 
@@ -36,6 +39,7 @@ export default function PatientRecordMatchCandidates({
           {bilingual(language, 'اختر السجل صراحةً لإعادة استخدامه', 'Select a record explicitly to reuse it')}
         </span>
       </div>
+      {contactMatch && <p className="text-xs font-medium text-red-800" role="alert">{bilingual(language, 'الهاتف أو البريد مسجل بالفعل. اختر سجلًا موجودًا؛ لا يمكن إنشاء سجل جديد ببيانات الاتصال نفسها.', 'This phone or email is already registered. Select an existing record; a new profile cannot use the same contact details.')}</p>}
       <ul className="divide-y divide-amber-200 text-xs" aria-label={bilingual(language, 'المطابقات المحتملة', 'Potential patient matches')}>
         {records.map((record) => (
           <li key={record.id} className="py-2 flex items-center justify-between gap-3">

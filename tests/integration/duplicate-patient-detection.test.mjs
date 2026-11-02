@@ -490,7 +490,7 @@ describeHelper('duplicate patient detection and safe reuse (issue #48) on isolat
     assert.equal(appt.data.patient_record_id, existing.data.id, 'appointment links directly to selected patient record');
   });
 
-  test('staff patient-profile creation is serialized and keeps shared-phone reviews atomic', async () => {
+  test('staff patient-profile creation blocks duplicate phone or email contacts atomically', async () => {
     const phone = FIXTURE_PHONE(41);
     const localPhone = STORED_FIXTURE_PHONE(41);
     const name = `Concurrent Profile ${RUN_TAG}`;
@@ -512,29 +512,70 @@ describeHelper('duplicate patient detection and safe reuse (issue #48) on isolat
     assert.deepEqual([first.data.ok, second.data.ok].sort(), [false, true]);
     const selection = first.data.ok ? second.data : first.data;
     const created = first.data.ok ? first.data : second.data;
-    assert.equal(selection.code, 'existing_match');
-    assert.equal(selection.record.id, created.record.id);
+    assert.equal(selection.code, 'duplicate_contact');
+    assert.equal(selection.matches[0].id, created.record.id);
 
     const records = await service.from('patient_records').select('id').eq('phone', localPhone);
     assert.ifError(records.error);
     assert.equal(records.data.length, 1, 'concurrent matching profile requests create only one record');
 
-    const familyMember = await staffClient.rpc('staff_create_patient_record', {
-      p_full_name: `Shared Phone Family Member ${RUN_TAG}`,
-      p_phone: phone,
-      p_email: null,
-    });
-    assert.ifError(familyMember.error);
-    assert.equal(familyMember.data.ok, true);
-    assert.notEqual(familyMember.data.record.id, created.record.id, 'different names sharing a phone remain distinct');
+    const legacyDuplicates = await Promise.all([2, 3].map((n) => service.from('patient_records').insert({
+      full_name: `Legacy Shared Phone ${n} ${RUN_TAG}`,
+      phone: localPhone,
+      email: `legacy-shared-${n}-${RUN_TAG}@clinic-test.local`,
+    }).select('id').single()));
+    for (const duplicate of legacyDuplicates) assert.ifError(duplicate.error);
 
-    const review = await service.from('patient_candidate_reviews')
-      .select('status')
-      .eq('patient_record_id', familyMember.data.record.id)
-      .eq('candidate_patient_record_id', created.record.id)
-      .single();
-    assert.ifError(review.error);
-    assert.equal(review.data.status, 'pending', 'shared phone candidates are linked for staff review in the same transaction');
+    const blockedPhoneDuplicate = await staffClient.rpc('staff_create_patient_record', {
+      p_full_name: `New Person Same Phone ${RUN_TAG}`,
+      p_phone: phone,
+      p_email: `new-phone-${RUN_TAG}@clinic-test.local`,
+    });
+    assert.ifError(blockedPhoneDuplicate.error);
+    assert.equal(blockedPhoneDuplicate.data.ok, false, 'any existing normalized phone blocks direct profile creation');
+    assert.equal(blockedPhoneDuplicate.data.code, 'duplicate_contact');
+    assert.equal(blockedPhoneDuplicate.data.matches.length, 3, 'all existing records sharing the phone are returned for explicit selection');
+    const phoneRows = await service.from('patient_records').select('id').eq('phone', localPhone);
+    assert.ifError(phoneRows.error);
+    assert.equal(phoneRows.data.length, 3, 'a blocked phone duplicate does not create another patient record');
+
+    const sharedEmail = `Shared-Email-${RUN_TAG}@clinic-test.local`;
+    const emailOwner = await staffClient.rpc('staff_create_patient_record', {
+      p_full_name: `Email Owner ${RUN_TAG}`,
+      p_phone: FIXTURE_PHONE(42),
+      p_email: sharedEmail,
+    });
+    assert.ifError(emailOwner.error);
+    assert.equal(emailOwner.data.ok, true);
+    const blockedEmailDuplicate = await staffClient.rpc('staff_create_patient_record', {
+      p_full_name: `New Person Same Email ${RUN_TAG}`,
+      p_phone: FIXTURE_PHONE(43),
+      p_email: sharedEmail.toLowerCase(),
+    });
+    assert.ifError(blockedEmailDuplicate.error);
+    assert.equal(blockedEmailDuplicate.data.ok, false, 'a case-insensitive email match also blocks direct profile creation');
+    assert.equal(blockedEmailDuplicate.data.code, 'duplicate_contact');
+    assert.equal(blockedEmailDuplicate.data.matches[0].id, emailOwner.data.record.id);
+    const emailRows = await service.from('patient_records').select('id').ilike('email', sharedEmail);
+    assert.ifError(emailRows.error);
+    assert.equal(emailRows.data.length, 1, 'a blocked email duplicate does not create another patient record');
+
+    const raceEmail = `profile-race-${RUN_TAG}@clinic-test.local`;
+    const [raceOne, raceTwo] = await Promise.all([44, 45].map((n) => staffClient.rpc('staff_create_patient_record', {
+      p_full_name: `Email Race ${n} ${RUN_TAG}`,
+      p_phone: FIXTURE_PHONE(n),
+      p_email: raceEmail,
+    })));
+    assert.ifError(raceOne.error);
+    assert.ifError(raceTwo.error);
+    assert.deepEqual([raceOne.data.ok, raceTwo.data.ok].sort(), [false, true], 'email advisory locking prevents concurrent duplicate profiles');
+    const raceCreated = raceOne.data.ok ? raceOne.data : raceTwo.data;
+    const raceBlocked = raceOne.data.ok ? raceTwo.data : raceOne.data;
+    assert.equal(raceBlocked.code, 'duplicate_contact');
+    assert.equal(raceBlocked.matches[0].id, raceCreated.record.id);
+    const racedRows = await service.from('patient_records').select('id').ilike('email', raceEmail);
+    assert.ifError(racedRows.error);
+    assert.equal(racedRows.data.length, 1, 'simultaneous requests sharing an email produce exactly one record');
   });
 
   // -------------------------------------------------------------------------
