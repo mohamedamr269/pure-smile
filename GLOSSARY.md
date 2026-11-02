@@ -35,7 +35,7 @@ A staff member whose role covers the shared appointment workflow - the appointme
 A staff member whose role covers everything a receptionist can do plus clinic administration: weekly hours, schedule exceptions, service durations and buffers, and doctor/service eligibility.
 
 **Patient record**:
-A staff-only record containing a patient's booking contact details (full name, phone number, and optional email). Contains no clinical data, diagnoses, treatment plans, or staff notes.
+A staff-only record containing a patient's booking contact details (full name, phone number, and optional email) and optional demographics (date of birth, gender), accompanied by administrative notes and contact logs (issue #46, ADR-0003). Strictly excludes clinical data, diagnoses, observations, or treatment plans.
 
 **Ambiguous match**:
 A situation where a phone number matches existing patient records under a different name or matches multiple records. Ambiguous matches are never auto-merged; they require explicit staff review.

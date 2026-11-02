@@ -20,6 +20,8 @@ import {
   Pencil,
   Eye,
   DollarSign,
+  ClipboardList,
+  Activity,
 } from 'lucide-react';
 import { supabase, isDemoMode } from '../lib/supabase';
 import { useLanguage, bilingual } from '../lib/language';
@@ -27,6 +29,9 @@ import PageHero from '../components/PageHero';
 import StaffAppointmentWorkflow, { type StaffAppointment } from '../components/StaffAppointmentWorkflow';
 import StaffAppointmentDetail from '../components/StaffAppointmentDetail';
 import AdminFinancePanel from '../components/AdminFinancePanel';
+import StaffPatientCrmPanel from '../components/StaffPatientCrmPanel';
+import StaffWaitlistPanel from '../components/StaffWaitlistPanel';
+import AdminAnalyticsPanel from '../components/AdminAnalyticsPanel';
 import {
   cairoToday,
   categorizeAppointments,
@@ -150,7 +155,7 @@ export default function Staff() {
   const [loginError, setLoginError] = useState<string | null>(null);
 
   // Tab navigation
-  const [currentTab, setCurrentTab] = useState<'appointments' | 'patients' | 'doctors' | 'weekly' | 'exceptions' | 'services' | 'finance'>('appointments');
+  const [currentTab, setCurrentTab] = useState<'appointments' | 'patients' | 'waitlist' | 'doctors' | 'weekly' | 'exceptions' | 'services' | 'finance' | 'analytics'>('appointments');
 
   // Shared clinic state
   const [doctors, setDoctors] = useState<DoctorRow[]>([]);
@@ -892,7 +897,7 @@ export default function Staff() {
 
   // Both staff roles share appointment and patient workflows. A receptionist
   // is redirected away from administration tabs even if role state changes.
-  const activeTab: typeof currentTab = isAdmin || currentTab === 'appointments' || currentTab === 'patients' ? currentTab : 'appointments';
+  const activeTab: typeof currentTab = isAdmin || currentTab === 'appointments' || currentTab === 'patients' || currentTab === 'waitlist' ? currentTab : 'appointments';
 
   const rosterTotalPagesLabel = rosterTotalPages(roster.total, STAFF_ROSTER_PAGE_SIZE);
 
@@ -1127,11 +1132,13 @@ export default function Staff() {
               {[
                 { id: 'appointments', labelAr: 'المواعيد والحجوزات', labelEn: 'Appointments', icon: Calendar, adminOnly: false },
                 { id: 'patients', labelAr: 'سجلات المرضى', labelEn: 'Patient Records', icon: UserCheck, adminOnly: false },
+                { id: 'waitlist', labelAr: 'قائمة الانتظار', labelEn: 'Waitlist', icon: ClipboardList, adminOnly: false },
                 { id: 'doctors', labelAr: 'أطباء العيادة', labelEn: 'Doctor Profiles', icon: UserCheck, adminOnly: true },
                 { id: 'weekly', labelAr: 'ساعات العمل الأسبوعية', labelEn: 'Weekly Hours', icon: Clock, adminOnly: true },
                 { id: 'exceptions', labelAr: 'الاستثناءات والإجازات', labelEn: 'Schedule Exceptions', icon: ShieldCheck, adminOnly: true },
                 { id: 'services', labelAr: 'الخدمات والتأهيل والمدد', labelEn: 'Services & Durations', icon: Stethoscope, adminOnly: true },
                 { id: 'finance', labelAr: 'الإيرادات والمصروفات', labelEn: 'Revenue & Expenses', icon: DollarSign, adminOnly: true },
+                { id: 'analytics', labelAr: 'التحليلات والتقارير', labelEn: 'Analytics & Reports', icon: Activity, adminOnly: true },
               ]
                 .filter((tab) => !tab.adminOnly || isAdmin)
                 .map((tab) => {
@@ -1675,10 +1682,13 @@ export default function Staff() {
                       <p className="text-xs text-neutral-500">{bilingual(language, 'لا يتم ربط السجل تلقائياً. راجع الاسم والهاتف ثم أكد الربط صراحةً.', 'Records are never linked automatically. Review the name and phone, then explicitly confirm the link.')}</p>
                       {patientAppointments.filter((appointment) => !appointment.patient_record_id && appointment.full_name.trim().toLowerCase() === selectedPatient.full_name.trim().toLowerCase() && phonesMatch(appointment.phone, selectedPatient.phone)).map((appointment) => <div key={appointment.id} className="flex items-center justify-between gap-3 text-xs border-t border-neutral-100 pt-2"><span>{appointment.full_name} · {appointment.phone} · {appointment.appointment_date}</span><button type="button" className="btn-outline py-1.5 text-xs" onClick={() => { if (window.confirm(bilingual(language, 'هل راجعت بيانات هذا الموعد وتؤكد ربطه بهذا السجل؟', 'Have you reviewed this appointment and confirmed it belongs to this record?'))) void linkLegacyAppointment(appointment.id); }}>{bilingual(language, 'تأكيد الربط', 'Confirm link')}</button></div>)}
                     </div>
+                    <StaffPatientCrmPanel patientId={selectedPatient.id} />
                   </section>
                 )}
               </div>
             )}
+
+            {activeTab === 'waitlist' && <div className="card p-6 rounded-t-none animate-fade-in"><StaffWaitlistPanel /></div>}
 
             {/* TAB: Doctor Profiles (administrator only; RLS enforces
                 doctor management at the database boundary) */}
@@ -2610,6 +2620,7 @@ export default function Staff() {
             )}
 
             {activeTab === 'finance' && isAdmin && <AdminFinancePanel />}
+            {activeTab === 'analytics' && isAdmin && <div className="card p-6 rounded-t-none animate-fade-in"><AdminAnalyticsPanel /></div>}
           </div>
         )}
       </div>

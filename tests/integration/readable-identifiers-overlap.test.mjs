@@ -1,4 +1,4 @@
-// Integration tests for issues #25, #26, #27.
+﻿// Integration tests for issues #25, #26, #27.
 //
 //   * #25 readable staff-facing Patient IDs (patient_code): allocation on
 //     every insert path, DB uniqueness, partial-ID live search, staff-only
@@ -805,11 +805,24 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
   });
 
   test('staff creation and explicit linking refuse overlaps as `conflict`, and succeed disjoint', async () => {
-    const day = addDays(cairoToday(), 27);
-    const { data: listing } = await anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE2, p_day: day });
-    assert.equal(listing.ok, true);
-    assert.ok(listing.slots.length >= 4, 'precondition: enough grid slots');
-    const slotA = listing.slots[0];
+    // Scan the remaining booking horizon to find a day where both doctors have a free four-slot window
+    // (start, +15, +45, +90) regardless of residual fixture appointments from
+    // other tests.  Using .find() on slots already ensures only free slots are
+    // considered; the outer loop handles cross-run fixture contamination on the
+    // default day.
+    let day, listing, otherDoctorListing, slotA;
+    for (let d = 27; d <= 30; d++) {
+      day = addDays(cairoToday(), d);
+      const [{ data: l }, { data: o }] = await Promise.all([
+        anon.rpc('available_slots', { p_doctor: DOCTOR, p_service: SERVICE2, p_day: day }),
+        anon.rpc('available_slots', { p_doctor: DOCTOR2, p_service: SERVICE2, p_day: day }),
+      ]);
+      if (!l?.ok || !o?.ok) continue;
+      const candidate = l.slots.find((c) =>
+        [15, 45, 90].every((offset) => slotAt(l, c.start, offset) && slotAt(o, c.start, offset)));
+      if (candidate) { listing = l; otherDoctorListing = o; slotA = candidate; break; }
+    }
+    assert.ok(slotA, 'both doctors have a free four-slot comparison window');
     const slotB = slotAt(listing, slotA.start, 15);
     const slotC = slotAt(listing, slotA.start, 45);
     const slotD = slotAt(listing, slotA.start, 90);

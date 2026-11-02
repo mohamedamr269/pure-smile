@@ -31,6 +31,7 @@ import {
   type SlotDay,
 } from '../lib/onlineBooking';
 import { attemptBooking } from '../lib/bookingFlow';
+import { submitPublicWaitlistRequest } from '../lib/clinicOperations';
 
 type FormData = {
   doctor_slug: string;
@@ -77,6 +78,8 @@ export default function Booking() {
   const [referenceCopied, setReferenceCopied] = useState(false);
   const [emailDelivered, setEmailDelivered] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [waitlistSubmitting, setWaitlistSubmitting] = useState(false);
+  const [waitlistNotice, setWaitlistNotice] = useState<string | null>(null);
 
   // Available slots
   const [slotsLoading, setSlotsLoading] = useState(false);
@@ -155,6 +158,34 @@ export default function Booking() {
   const update = (field: keyof FormData, value: string | string[] | number) => {
     setForm((prev) => ({ ...prev, [field]: value }));
     setError(null);
+  };
+
+  const requestWaitlist = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!form.doctor_slug || !form.service_slugs.length || !form.appointment_date) return;
+    const waitlistForm = event.currentTarget;
+    const elements = waitlistForm.elements;
+    const nameInput = elements.namedItem('waitlistName');
+    const phoneInput = elements.namedItem('waitlistPhone');
+    const emailInput = elements.namedItem('waitlistEmail');
+    setWaitlistSubmitting(true);
+    setWaitlistNotice(null);
+    const result = await submitPublicWaitlistRequest({
+      doctor: form.doctor_slug,
+      services: form.service_slugs,
+      fullName: (nameInput && 'value' in nameInput) ? String(nameInput.value).trim() : '',
+      phone: (phoneInput && 'value' in phoneInput) ? String(phoneInput.value).trim() : '',
+      email: (emailInput && 'value' in emailInput && emailInput.value) ? String(emailInput.value).trim() : null,
+      dateStart: form.appointment_date,
+      dateEnd: form.appointment_date,
+    });
+    setWaitlistSubmitting(false);
+    if (!result.ok) {
+      setWaitlistNotice(bilingual(language, 'تعذر إضافة طلب الانتظار. راجع الاسم ورقم الهاتف وحاول مرة أخرى.', 'Could not submit the waitlist request. Check the name and phone, then try again.'));
+      return;
+    }
+    setWaitlistNotice(bilingual(language, 'تم تسجيل طلبك لهذا التاريخ. هذا ليس حجزًا مؤكدًا؛ ستتواصل العيادة يدويًا إذا توفر موعد.', 'Your request was recorded for this date. It is not a confirmed booking; the clinic will contact you manually if a time opens.'));
+    waitlistForm.reset();
   };
 
   // Fetch slots whenever date or selection changes
@@ -730,6 +761,17 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                         <MessageCircle className="w-4 h-4" />
                         {bilingual(language, 'تواصل مع العيادة لتأكيد موعد بديل', 'Contact clinic for alternative times')}
                       </a>
+                      {slotsResult?.code && ['no_slots', 'closed', 'not_published'].includes(slotsResult.code) && <form onSubmit={(event) => void requestWaitlist(event)} className="mt-3 rounded-xl border border-amber-300 bg-white p-4 text-left rtl:text-right space-y-3" data-testid="public-waitlist-form">
+                        <p className="font-semibold">{bilingual(language, 'اطلب الانضمام لقائمة الانتظار', 'Join the waitlist')}</p>
+                        <p className="text-xs text-neutral-600">{bilingual(language, 'هذا طلب فقط ولا ينشئ حجزًا أو يضمن توفر موعد. ستتواصل العيادة يدويًا عند توفر وقت مناسب.', 'This request does not create a booking or guarantee a slot. The clinic will contact you manually if a suitable time opens.')}</p>
+                        {waitlistNotice && <p role="status" className="text-xs text-emerald-700">{waitlistNotice}</p>}
+                        <div className="grid sm:grid-cols-3 gap-2">
+                          <label className="text-xs">{bilingual(language, 'الاسم الكامل', 'Full name')}<input name="waitlistName" className="input-field mt-1" minLength={2} required /></label>
+                          <label className="text-xs">{bilingual(language, 'رقم الهاتف', 'Phone number')}<input name="waitlistPhone" className="input-field mt-1" type="tel" minLength={6} required /></label>
+                          <label className="text-xs">{bilingual(language, 'البريد الإلكتروني (اختياري)', 'Email (optional)')}<input name="waitlistEmail" className="input-field mt-1" type="email" /></label>
+                        </div>
+                        <button type="submit" className="btn-primary text-xs" disabled={waitlistSubmitting}>{waitlistSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : null}{bilingual(language, 'تسجيل طلب انتظار', 'Submit waitlist request')}</button>
+                      </form>}
                     </div>
                   ) : (
                     <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 max-h-64 overflow-y-auto p-1">

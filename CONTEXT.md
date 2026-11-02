@@ -31,7 +31,9 @@ and settled decisions below; the glossary holds the complete term list.
   24-hour cutoff is retired). Cancellation (public or staff) deletes
   the token rows, making the link single-use.
 - **Patient record** — a staff-only record containing a patient's booking
-  contact details (name, phone, email); contains no clinical data.
+  contact details (name, phone, email) and optional demographics (date of
+  birth, gender), accompanied by append-only administrative notes and contact
+  logs (issue #46, ADR-0003); contains no clinical data.
 - **Multi-service appointment** — one visit may include multiple services
   offered by the selected doctor. It reserves one contiguous interval equal to
   the sum of each configured service duration and buffer; itemized snapshots
@@ -66,8 +68,8 @@ and settled decisions below; the glossary holds the complete term list.
   self-registration into staff access and no role self-assignment; existing
   rows are backfilled as administrator once, while every future row must set
   its role explicitly.
-- **Issue #15 (reusable patient records)** — [ADR-0003](docs/adr/0003-reusable-patient-records.md):
-  staff-only reusable patient records with booking contact details only (name,
+- **Issue #15 (reusable patient records, historical)** — [ADR-0003](docs/adr/0003-reusable-patient-records.md):
+  initial staff-only reusable patient records with booking contact details only (name,
   phone, email) guarded by RLS (`is_staff()`); phone as the primary search
   clue; explicit staff selection for ambiguous matches (never auto-merged);
   legacy appointments remain unmerged until staff reviews/confirms a match;
@@ -75,6 +77,14 @@ and settled decisions below; the glossary holds the complete term list.
   surfaces a candidate review; anonymous visitors denied all read access.
   Phone formats are normalized on patient-record writes and before matching;
   booking transactions recheck identity under a per-phone lock (issue #48).
+- **Issue #46 (patient CRM, waitlist & analytics)** — supersedes the contact-only
+  scope of Issue #15 ([ADR-0003](docs/adr/0003-reusable-patient-records.md)):
+  expands staff patient profiles with optional demographic fields (date of birth,
+  gender), append-only administrative notes, and contact logs with audited staff
+  authors, while strictly excluding clinical data. Adds a staff waitlist
+  with preference filtering and manual contact workflows, and administrator-only
+  clinic analytics covering appointment volumes and audited financial ledger
+  totals.
 - **Issue #47 (multiple services per appointment)** — every selected service
   must be active, configured with duration and buffer, and offered by the same
   doctor. The booking stores an ordered service snapshot, but reserves one
@@ -141,6 +151,16 @@ and settled decisions below; the glossary holds the complete term list.
   (appointment + linked patient profile, existing staff actions reused).
 - `src/components/AdminFinancePanel.tsx` — administrator-only revenue and
   expense ledger UI backed by the RLS-protected `clinic_finance_entries` table.
+- `src/components/StaffPatientCrmPanel.tsx` — staff CRM panel (demographics,
+  administrative notes, contact log, multi-service appointment history).
+- `src/components/StaffWaitlistPanel.tsx` — staff waitlist management (preferences,
+  slot offers, booking confirmation).
+- `src/components/AdminAnalyticsPanel.tsx` — administrator-only analytics and
+  reports with PDF and XLSX export.
+- `src/lib/clinicOperations.ts` — typed RPC bindings for CRM, waitlist, and
+  analytics operations.
+- `src/lib/clinicAnalyticsExport.ts` — deterministic export generation for PDF
+  and spreadsheet reporting.
 - `supabase/demo/setup-demo-clinic.mjs` — guarded operator provisioning of
   the showcase clinic, including the two showcase role accounts.
 - `supabase/migrations/` — server-authoritative schema, RPCs, RLS, grants.

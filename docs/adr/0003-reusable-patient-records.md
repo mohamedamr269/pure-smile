@@ -6,12 +6,16 @@ Staff (receptionists and clinic administrators) require reusable patient records
 
 ## Scope Boundary
 
-Patient records store booking contact details only:
+Patient records store booking contact details and optional demographics:
 - Full name
 - Phone number
 - Email address (optional)
+- Date of birth (optional; age is derived for display)
+- Gender (optional)
 
-Clinical history, diagnoses, treatment plans, and staff notes are strictly excluded from this scheduling system.
+Staff may keep a separate, append-only administrative note and contact log for scheduling operations. Each entry records its staff author and timestamp. These are not clinical records.
+
+Clinical history, diagnoses, treatment plans, clinical observations, and medical history are strictly excluded from this scheduling system. Only authorized clinic staff can read patient profiles, administrative notes, contact logs, and linked appointment history; patients cannot access CRM records.
 
 ## Decisions
 
