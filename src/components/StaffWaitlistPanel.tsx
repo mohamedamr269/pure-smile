@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, RefreshCw } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language';
 import { fetchBookingCatalog, searchPatientRecords, type Catalog, type PatientRecord } from '../lib/onlineBooking';
@@ -14,6 +14,8 @@ export default function StaffWaitlistPanel() {
   const [total, setTotal] = useState(0);
   const [status, setStatus] = useState<WaitlistStatus | 'all'>('waiting');
   const [query, setQuery] = useState('');
+  const [filterDoctor, setFilterDoctor] = useState('');
+  const [filterService, setFilterService] = useState('');
   const [page, setPage] = useState(0);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [patientQuery, setPatientQuery] = useState('');
@@ -29,15 +31,25 @@ export default function StaffWaitlistPanel() {
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
+  // Monotonic request sequence: filtering, status, and search changes can
+  // start overlapping fetches. Only the response of the LATEST request may
+  // touch rows/total/error/busy, and unmounting invalidates everything
+  // still in flight, so a slower response for a previous filter can never
+  // overwrite the current selection.
+  const listRequests = useRef(0);
+
   const load = useCallback(async () => {
+    const requestId = ++listRequests.current;
     setBusy(true);
-    const result = await fetchStaffWaitlist({ status, doctor: '', service: '', query, page, pageSize: 20 });
+    const result = await fetchStaffWaitlist({ status, doctor: filterDoctor, service: filterService, query, page, pageSize: 20 });
+    if (listRequests.current !== requestId) return;
     if (result.ok) { setRows(result.value.rows); setTotal(result.value.total); setError(''); }
     else setError(bilingual(language, 'تعذر تحميل قائمة الانتظار.', 'Could not load the waitlist.'));
     setBusy(false);
-  }, [language, page, query, status]);
+  }, [language, page, query, status, filterDoctor, filterService]);
 
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => () => { listRequests.current += 1; }, []);
   useEffect(() => { void fetchBookingCatalog().then(setCatalog); }, []);
   useEffect(() => {
     let active = true;
@@ -115,11 +127,13 @@ export default function StaffWaitlistPanel() {
     </form>
     <div className="flex flex-wrap items-end gap-3">
       <label className="text-xs">{bilingual(language, 'الحالة', 'Status')}<select className="input-field mt-1" value={status} onChange={(event) => { setStatus(event.target.value as typeof status); setPage(0); }}>{statuses.map((value) => <option key={value} value={value}>{statusLabel(value)}</option>)}</select></label>
+      <label className="text-xs">{bilingual(language, 'الطبيب', 'Doctor')}<select className="input-field mt-1" value={filterDoctor} onChange={(event) => { setFilterDoctor(event.target.value); setFilterService(''); setPage(0); }}><option value="">{bilingual(language, 'كل الأطباء', 'All doctors')}</option>{catalog?.doctors.map((item) => <option key={item.slug} value={item.slug}>{language === 'ar' ? item.name_ar : item.name_en}</option>)}</select></label>
+      <label className="text-xs">{bilingual(language, 'الخدمة', 'Service')}<select className="input-field mt-1" value={filterService} onChange={(event) => { setFilterService(event.target.value); setPage(0); }}><option value="">{bilingual(language, 'كل الخدمات', 'All services')}</option>{catalog?.services.filter((item) => !filterDoctor || catalog.eligibility.services_by_doctor[filterDoctor]?.includes(item.slug)).map((item) => <option key={item.slug} value={item.slug}>{language === 'ar' ? item.name_ar : item.name_en}</option>)}</select></label>
       <label className="text-xs flex-1 min-w-48">{bilingual(language, 'بحث بالاسم أو الهاتف أو رقم المريض/الطلب', 'Search name, phone, patient/request ID')}<input className="input-field mt-1" value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} /></label>
       <button className="btn-outline text-xs" onClick={() => void load()}><RefreshCw className="w-4 h-4" />{bilingual(language, 'تحديث', 'Refresh')}</button>
     </div>
     {busy ? <p className="text-sm text-neutral-500 flex gap-2"><Loader2 className="w-4 h-4 animate-spin" />{bilingual(language, 'جارٍ التحميل...', 'Loading...')}</p> : rows.length === 0 ? <p className="text-sm text-neutral-500">{bilingual(language, 'لا توجد طلبات مطابقة.', 'No matching requests.')}</p> : <div className="space-y-3">{rows.map((row) => <article key={row.id} className="border border-neutral-200 rounded-xl p-4 space-y-2" data-testid="waitlist-row">
-      <div className="flex flex-wrap justify-between gap-2"><div><strong>{row.patient_name}</strong> · {row.patient_code} · {row.phone}<div className="text-xs text-neutral-600">{doctorLabel(row.doctor_slug)} · {(language === 'ar' ? row.service_names_ar : row.service_names_en).join('، ')} · {statusLabel(row.status)}</div><div className="text-xs text-neutral-500">{row.preferred_date_start ?? '—'} – {row.preferred_date_end ?? '—'} · {row.preferred_time_of_day}</div>{row.offered_slot && <div className="text-xs">{bilingual(language, 'الموعد المعروض', 'Offered')}: {new Intl.DateTimeFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { timeZone: 'Africa/Cairo', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(row.offered_slot))}</div>}</div><code className="text-xs">{row.id.slice(0, 8).toUpperCase()}</code></div>
+      <div className="flex flex-wrap justify-between gap-2"><div><strong>{row.patient_name}</strong> · {row.patient_code} · {row.phone}<div className="text-xs text-neutral-600">{doctorLabel(row.doctor_slug)} · {(language === 'ar' ? row.service_names_ar : row.service_names_en).join('، ')} · {statusLabel(row.status)}</div><div className="text-xs text-neutral-500">{row.preferred_date_start ?? '—'} – {row.preferred_date_end ?? '—'} · {row.preferred_time_of_day}</div>{['offered', 'booked'].includes(row.status) && row.offered_slot && <div className="text-xs">{bilingual(language, 'الموعد المعروض', 'Offered')}: {new Intl.DateTimeFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { timeZone: 'Africa/Cairo', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(row.offered_slot))}</div>}</div><code className="text-xs">{row.id.slice(0, 8).toUpperCase()}</code></div>
       <div className="flex flex-wrap gap-2">{['waiting', 'offered'].includes(row.status) && <><button className="btn-primary text-xs" disabled={busy} onClick={() => void offer(row)}>{bilingual(language, 'عرض موعد متاح', 'Offer available time')}</button><button className="btn-outline text-xs" disabled={busy} onClick={() => void transition(row, 'withdrawn')}>{bilingual(language, 'سحب الطلب', 'Withdraw')}</button><button className="btn-outline text-xs" disabled={busy} onClick={() => void transition(row, 'expired')}>{bilingual(language, 'إنهاء الطلب', 'Expire request')}</button></>}{row.status === 'offered' && <button className="btn-outline text-xs" disabled={busy} onClick={() => void markBooked(row)}>{bilingual(language, 'تأكيد الحجز برقم الحجز', 'Confirm using booking ID')}</button>}{row.status === 'offered' && <button className="btn-outline text-xs" disabled={busy} onClick={() => void transition(row, 'waiting')}>{bilingual(language, 'إعادة للانتظار', 'Return to waiting')}</button>}</div>
     </article>)}<div className="flex items-center justify-between text-xs"><span>{total} {bilingual(language, 'طلب', 'requests')}</span><div className="flex gap-2"><button className="btn-outline py-1" disabled={page === 0 || busy} onClick={() => setPage(page - 1)}>{bilingual(language, 'السابق', 'Previous')}</button><button className="btn-outline py-1" disabled={(page + 1) * 20 >= total || busy} onClick={() => setPage(page + 1)}>{bilingual(language, 'التالي', 'Next')}</button></div></div></div>}
   </div>;

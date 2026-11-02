@@ -25,6 +25,9 @@ The amount of time reserved for a service during an appointment. A service witho
 **Appointment buffer**:
 The configurable time reserved after a service before the doctor can accept another appointment.
 
+**Waitlist request**:
+A staff-or-patient request recorded when no suitable appointment time is available. It references a patient record, a requested doctor, one or more eligible services, and preferred dates and times, and never creates an appointment or reserves capacity. Staff move it through waiting, offered, booked, withdrawn, or expired; an **offered time is not a reservation** - contact is manual and the final visit is booked only through the normal atomic appointment path.
+
 **Staff role**:
 The server-authoritative capability level recorded on a staff member's roster row: `receptionist` or `administrator`. Decided only by an operator at provisioning; never self-registered or self-assigned.
 

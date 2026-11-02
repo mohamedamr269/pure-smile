@@ -2061,6 +2061,15 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.ifError(stillOpen.error);
     assert.ok(stillOpen.data.slots.some((slot) => slot.start === offeredStart), 'offering a slot does not reserve it');
 
+    // The manual offer contact is appended to the patient CRM log with the
+    // signed-in receptionist as the audited author (issue #51).
+    const offerHistory = await receptionist.rpc('get_patient_profile', { p_patient_id: patientInsert.data.id });
+    assert.ifError(offerHistory.error);
+    const offerLog = offerHistory.data.contact_logs.find((entry) => entry.summary.includes(`Offered by phone ${RUN_TAG}`));
+    assert.ok(offerLog, 'staff offering a slot appends the manual contact to the CRM history');
+    assert.equal(offerLog.direction, 'outbound');
+    assert.equal(offerLog.staff_id, recepLogin.data.user.id, 'the offer contact is audited from the signed-in staff identity');
+
     const booking = await receptionist.rpc('staff_create_appointment', {
       p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_start: offeredStart,
       p_patient_record_id: patientInsert.data.id, p_full_name: null, p_phone: null, p_email: null,
@@ -2085,6 +2094,129 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     })));
     assert.equal(confirmedRace.filter((result) => result.data?.ok).length, 0, 'a booked request cannot be consumed twice');
 
+    // Slot race (issue #51): an offer reserves nothing. When a competing
+    // booking takes the offered time first, the waitlist patient's booking
+    // attempt fails safely on the normal atomic path, the request itself is
+    // untouched (stays offered), confirming the competitor's booking is
+    // refused as a mismatch, and staff can only complete a fresh re-offer of
+    // another real available time.
+    const raceRequest = await receptionist.rpc('staff_create_waitlist_request', {
+      p_patient_record_id: patientInsert.data.id,
+      p_doctor: DOCTOR,
+      p_services: [SERVICE, ALTERNATE_SERVICE],
+      p_preferred_date_start: offerDay,
+      p_preferred_date_end: offerDay,
+      p_preferred_time_of_day: 'any',
+      p_notes: `Slot race ${RUN_TAG}`,
+    });
+    assert.ifError(raceRequest.error);
+    assert.equal(raceRequest.data.ok, true);
+    // Fresh availability AFTER the confirmed booking: neighbouring starts of
+    // the confirmed visit are no longer bookable.
+    const { data: freshRaceSlots, error: freshRaceSlotsError } = await receptionist.rpc('staff_available_slots', {
+      p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_day: offerDay, p_exclude_appointment_id: null,
+    });
+    assert.ifError(freshRaceSlotsError);
+    const raceSlots = freshRaceSlots.slots.map((slot) => slot.start);
+    assert.ok(raceSlots.length >= 2, 'the fixture schedule keeps spare openings for the race');
+    const raceOffer = await receptionist.rpc('staff_update_waitlist_status', {
+      p_waitlist_id: raceRequest.data.id, p_status: 'offered', p_offered_slot: raceSlots[0],
+      p_contact_channel: 'phone', p_contact_summary: `Race offer ${RUN_TAG}`,
+    });
+    assert.ifError(raceOffer.error);
+    assert.equal(raceOffer.data.ok, true, 'staff offer a real opening for the raced request');
+
+    // The offer reserves nothing, so the competitor and the waitlist patient
+    // may reach the same offered time at the same moment. Both fire the normal
+    // atomic multi-service booking path CONCURRENTLY: the doctor-row lock and
+    // the appointment overlap check make exactly one win; the loser is refused
+    // with 'conflict' and both appointments stay internally consistent.
+    const [competitorBooking, waitlistBooking] = await Promise.all([
+      receptionist.rpc('staff_create_appointment', {
+        p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_start: raceSlots[0],
+        p_full_name: `Issue 51 Competing Race ${RUN_TAG}`, p_phone: FIXTURE_PHONE(97),
+      }),
+      receptionist.rpc('staff_create_appointment', {
+        p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_start: raceSlots[0],
+        p_patient_record_id: patientInsert.data.id, p_full_name: null, p_phone: null, p_email: null,
+      }),
+    ]);
+    assert.ifError(competitorBooking.error);
+    assert.ifError(waitlistBooking.error);
+    const competitorWon = competitorBooking.data?.ok === true;
+    assert.notEqual(competitorWon, waitlistBooking.data?.ok === true, 'exactly one concurrent booking wins the offered slot');
+    const lostBooking = competitorWon ? waitlistBooking : competitorBooking;
+    const winningBooking = competitorWon ? competitorBooking : waitlistBooking;
+    assert.equal(lostBooking.data.code, 'conflict', 'the concurrent booking loser is refused as a conflicting reservation');
+    assert.ok(winningBooking.data.id, 'the winning booking keeps its own atomic reservation');
+
+    // An unrelated competitor (a different patient) can never satisfy the
+    // offered waitlist request: confirming their booking reference is refused
+    // and the request itself is untouched. When the waitlist patient won the
+    // slot, the competitor books an unrelated opening to obtain a reference.
+    if (!competitorWon) {
+      const unrelated = await receptionist.rpc('staff_available_slots', {
+        p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_day: offerDay, p_exclude_appointment_id: null,
+      });
+      assert.ifError(unrelated.error);
+      assert.equal(unrelated.data.ok, true);
+      const unrelatedStart = unrelated.data.slots.find((slot) => slot.start !== raceSlots[0])?.start;
+      assert.ok(unrelatedStart, 'an unrelated opening exists for the competitor after a won race');
+      const unrelatedBooking = await receptionist.rpc('staff_create_appointment', {
+        p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_start: unrelatedStart,
+        p_full_name: `Issue 51 Unrelated Competitor ${RUN_TAG}`, p_phone: FIXTURE_PHONE(97),
+      });
+      assert.ifError(unrelatedBooking.error);
+      assert.equal(unrelatedBooking.data.ok, true);
+      competitorBooking.data = unrelatedBooking.data;
+    }
+    const competitorConfirm = await receptionist.rpc('staff_confirm_waitlist_booking', {
+      p_waitlist_id: raceRequest.data.id, p_booking_reference: competitorBooking.data.booking_reference,
+    });
+    assert.ifError(competitorConfirm.error);
+    assert.equal(competitorConfirm.data.ok, false, 'the competitor booking can never satisfy the offered request');
+    assert.equal(competitorConfirm.data.code, 'booking_mismatch', 'confirming against another patient fails as a mismatch');
+
+    const raceStatusAfterRace = await service.from('waitlist_requests').select('status, offered_slot')
+      .eq('id', raceRequest.data.id).single();
+    assert.ifError(raceStatusAfterRace.error);
+    assert.equal(raceStatusAfterRace.data.status, 'offered', 'the request stays offered after the race');
+    assert.equal(new Date(raceStatusAfterRace.data.offered_slot).toISOString(), new Date(raceSlots[0]).toISOString());
+
+    // The request may end booked ONLY through the waitlist patient's own
+    // confirmed appointment: with the competitor winning the slot, staff
+    // re-offer another real available time first.
+    let raceConfirmReference = waitlistBooking.data.booking_reference;
+    if (competitorWon) {
+      const reofferSlots = await receptionist.rpc('staff_available_slots', {
+        p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_day: offerDay, p_exclude_appointment_id: null,
+      });
+      assert.ifError(reofferSlots.error);
+      const reofferStart = reofferSlots.data.slots.find((slot) => slot.start !== raceSlots[0])?.start;
+      assert.ok(reofferStart, 'another opening exists to re-offer after the competitor won the race');
+      const reoffer = await receptionist.rpc('staff_update_waitlist_status', {
+        p_waitlist_id: raceRequest.data.id, p_status: 'offered', p_offered_slot: reofferStart,
+        p_contact_channel: 'phone', p_contact_summary: `Race re-offer ${RUN_TAG}`,
+      });
+      assert.ifError(reoffer.error);
+      assert.equal(reoffer.data.ok, true, 'staff re-offer another real available time');
+      const raceBooking = await receptionist.rpc('staff_create_appointment', {
+        p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_start: reofferStart,
+        p_patient_record_id: patientInsert.data.id, p_full_name: null, p_phone: null, p_email: null,
+      });
+      assert.ifError(raceBooking.error);
+      assert.equal(raceBooking.data.ok, true, 'the re-offered time books through the normal atomic path');
+      raceConfirmReference = raceBooking.data.booking_reference;
+    }
+    const raceConfirm = await receptionist.rpc('staff_confirm_waitlist_booking', {
+      p_waitlist_id: raceRequest.data.id, p_booking_reference: raceConfirmReference,
+    });
+    assert.ifError(raceConfirm.error);
+    assert.equal(raceConfirm.data.ok, true, 'the waitlist confirmation completes with the patient’s own confirmed booking');
+    const raceBookedStatus = await service.from('waitlist_requests').select('status').eq('id', raceRequest.data.id).single();
+    assert.ifError(raceBookedStatus.error);
+    assert.equal(raceBookedStatus.data.status, 'booked', 'the raced request ends booked only through a real confirmed appointment');
+
     // Clinic-wide analytics are admin-only; ledgers remain date-scoped and use recorded entries.
     const analytics = await admin.rpc('admin_clinic_analytics', {
       p_from_date: cairoToday(), p_to_date: offerDay,
@@ -2108,6 +2240,93 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     });
     assert.ifError(receptionAnalytics.error);
     assert.equal(receptionAnalytics.data.code, 'forbidden', 'clinic analytics are administrator-only at the RPC boundary');
+  });
+
+  test('rapid waitlist filter changes render only the newest fetched page (issue #51 stale-response race)', async () => {
+    // Distinct doctor per fixture request: each filtered page renders a row
+    // with a visibly different doctor label, so a stale response from the
+    // previous filter could not hide itself. Phone (96) cascades all
+    // waitlist/contact rows with the suite's patient cleanup.
+    const racePatient = await service.from('patient_records').insert({
+      full_name: `Issue 51 Filter Race ${RUN_TAG}`, phone: FIXTURE_PHONE(96),
+      email: `issue51-filter-${RUN_TAG}@clinic-test.local`,
+    }).select('id').single();
+    assert.ifError(racePatient.error);
+    const staffClient = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { error: signInErr } = await staffClient.auth.signInWithPassword({ email: RECEPTION_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(signInErr);
+    const createRaceRequest = (p_doctor, day) => staffClient.rpc('staff_create_waitlist_request', {
+      p_patient_record_id: racePatient.data.id, p_doctor,
+      p_services: [ALTERNATE_SERVICE], p_preferred_date_start: day, p_preferred_date_end: day,
+      p_preferred_time_of_day: 'any', p_notes: `Filter race ${RUN_TAG}`,
+    });
+    const doctorOneRequest = await createRaceRequest(DOCTOR, addDays(targetDay, 22));
+    assert.ifError(doctorOneRequest.error);
+    assert.equal(doctorOneRequest.data.ok, true);
+    const doctorTwoRequest = await createRaceRequest(ALTERNATE_DOCTOR, addDays(targetDay, 23));
+    assert.ifError(doctorTwoRequest.error);
+    assert.equal(doctorTwoRequest.data.ok, true);
+
+    press(recepBrowser, 'Waitlist', 'open the waitlist panel for the filter race');
+    await waitForText(recepBrowser, 'Appointment waitlist');
+    const selects = [...recepBrowser.window.document.querySelectorAll('select')];
+    const doctorFilter = selects.find((select) =>
+      [...select.options].some((option) => option.value === '' && option.textContent.includes('All doctors')));
+    const statusFilter = selects.find((select) =>
+      [...select.options].some((option) => option.value === 'all'));
+    assert.ok(doctorFilter, 'the doctor filter select is rendered');
+    assert.ok(statusFilter, 'the status filter select is rendered');
+    setValue(recepBrowser, statusFilter, 'all');
+
+    // Article-scoped waits: the create form's doctor <select> carries the
+    // same labels in its invisible options, so only a rendered waitlist row
+    // can prove a page result.
+    const waitForArticleText = async (needle, timeout = 10_000) => {
+      const deadline = Date.now() + timeout;
+      for (;;) {
+        const articles = [...recepBrowser.window.document.querySelectorAll('[data-testid="waitlist-row"]')];
+        if (articles.some((article) => article.textContent.includes(needle))) return;
+        if (Date.now() > deadline) {
+          throw new Error(`waitlist row with "${needle}" never rendered`);
+        }
+        await tick(30);
+      }
+    };
+    await waitForArticleText(`Dr. Test Eleven ${RUN_TAG}`);
+
+    // Delay ONLY the next staff-list fetch (the first doctor flip) so its
+    // response resolves after the second flip's. Only the newest request may
+    // update rows/total/error/busy; a stale response would repaint the first
+    // doctor's rows after the flip.
+    let delayedNextListCall = false;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = String((input && input.url) ?? input);
+      if (delayedNextListCall && url.includes('staff_list_waitlist_requests')) {
+        delayedNextListCall = false;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      return realFetch(input, init);
+    };
+    try {
+      delayedNextListCall = true;
+      setValue(recepBrowser, doctorFilter, DOCTOR);
+      setValue(recepBrowser, doctorFilter, ALTERNATE_DOCTOR);
+
+      await waitForArticleText(`Dr. Issue 16 Alternate ${RUN_TAG}`);
+      // Settle past the delayed first response: without the guard it would
+      // overwrite the newest rows right about here.
+      await tick(900);
+      const articles = [...recepBrowser.window.document.querySelectorAll('[data-testid="waitlist-row"]')];
+      assert.ok(articles.length > 0, 'the newest filter still renders its rows');
+      for (const article of articles) {
+        assert.ok(!article.textContent.includes(`Dr. Test Eleven ${RUN_TAG}`), 'a stale response for the previous doctor filter was discarded');
+      }
+      await waitForArticleText(`Dr. Issue 16 Alternate ${RUN_TAG}`, 3_000);
+      await waitForText(recepBrowser, 'Loading...', { absent: true, timeout: 5_000 });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 
   test('anonymous visitors cannot read patient, staff, or schedule data and cannot self-provision', async () => {
