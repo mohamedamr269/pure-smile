@@ -32,6 +32,8 @@ import AdminFinancePanel from '../components/AdminFinancePanel';
 import StaffPatientCrmPanel from '../components/StaffPatientCrmPanel';
 import StaffWaitlistPanel from '../components/StaffWaitlistPanel';
 import AdminAnalyticsPanel from '../components/AdminAnalyticsPanel';
+import PatientRecordMatchCandidates from '../components/PatientRecordMatchCandidates';
+import { usePatientRecordMatches } from '../hooks/usePatientRecordMatches';
 import {
   cairoToday,
   categorizeAppointments,
@@ -191,6 +193,14 @@ export default function Staff() {
   const [newPatientName, setNewPatientName] = useState('');
   const [newPatientPhone, setNewPatientPhone] = useState('');
   const [newPatientEmail, setNewPatientEmail] = useState('');
+  const [newPatientFallbackMatch, setNewPatientFallbackMatch] = useState<PatientRecord | null>(null);
+  const fetchedNewPatientMatches = usePatientRecordMatches(newPatientName, newPatientPhone);
+  const newPatientMatches = newPatientFallbackMatch && !fetchedNewPatientMatches.some((record) => record.id === newPatientFallbackMatch.id)
+    ? [newPatientFallbackMatch, ...fetchedNewPatientMatches]
+    : fetchedNewPatientMatches;
+  useEffect(() => {
+    setNewPatientFallbackMatch(null);
+  }, [newPatientName, newPatientPhone]);
   const [loadingData, setLoadingData] = useState(false);
   const [appointmentWorkflow, setAppointmentWorkflow] = useState<StaffAppointment | null | false>(false);
 
@@ -510,6 +520,14 @@ export default function Staff() {
 
   const addPatientRecord = async () => {
     const result = await createPatientRecord({ fullName: newPatientName, phone: newPatientPhone, email: newPatientEmail });
+    if (result.code === 'existing_match' && result.record) {
+      setNewPatientFallbackMatch(result.record);
+      setBannerMessage({
+        type: 'error',
+        text: bilingual(language, 'يوجد سجل مطابق. اختره صراحةً من القائمة بدل إنشاء سجل مكرر.', 'A matching patient record exists. Select it from the list instead of creating a duplicate.'),
+      });
+      return;
+    }
     if (!result.ok || !result.record) {
       setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر إنشاء سجل المريض. تحقق من الاسم والهاتف والبريد.', 'Could not create the patient record. Check the name, phone, and email.') });
       return;
@@ -517,6 +535,7 @@ export default function Staff() {
     setNewPatientName('');
     setNewPatientPhone('');
     setNewPatientEmail('');
+    setNewPatientFallbackMatch(null);
     await openPatientRecord(result.record);
     setBannerMessage({ type: 'success', text: bilingual(language, 'تم إنشاء سجل المريض.', 'Patient record created.') });
   };
@@ -1645,6 +1664,26 @@ export default function Staff() {
                     <label className="text-xs text-neutral-600">{bilingual(language, 'رقم الهاتف', 'Phone number')}<input className="input-field mt-1" type="tel" value={newPatientPhone} onChange={(e) => setNewPatientPhone(e.target.value)} /></label>
                     <label className="text-xs text-neutral-600">{bilingual(language, 'البريد الإلكتروني (اختياري)', 'Email (optional)')}<input className="input-field mt-1" type="email" value={newPatientEmail} onChange={(e) => setNewPatientEmail(e.target.value)} /></label>
                   </div>
+                  <PatientRecordMatchCandidates
+                    records={newPatientMatches}
+                    fullName={newPatientName}
+                    phone={newPatientPhone}
+                    language={language}
+                    testId="new-patient-matches"
+                    className="mt-3 rounded-xl"
+                    showEmail
+                    onSelect={(record) => {
+                      setNewPatientName('');
+                      setNewPatientPhone('');
+                      setNewPatientEmail('');
+                      setNewPatientFallbackMatch(null);
+                      void openPatientRecord(record);
+                      setBannerMessage({
+                        type: 'success',
+                        text: bilingual(language, 'تم اختيار سجل المريض الحالي وتجنب التكرار.', 'Selected existing patient record; duplicate avoided.'),
+                      });
+                    }}
+                  />
                   <button type="button" className="btn-primary text-sm mt-3" onClick={() => void addPatientRecord()} disabled={!newPatientName.trim() || !newPatientPhone.trim()}>{bilingual(language, 'إنشاء السجل', 'Create record')}</button>
                   <p className="text-xs text-neutral-500 mt-2">{bilingual(language, 'تُحفظ بيانات التواصل الخاصة بالحجز فقط.', 'Only booking contact details are stored.')}</p>
                 </details>

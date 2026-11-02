@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   normalizePhone,
   phonesMatch,
+  findClearPatientMatch,
   validatePatientContact,
   isAmbiguousMatch,
   categorizeAppointments,
@@ -72,6 +73,76 @@ describe('patient records unit tests (issue #15)', () => {
       assert.equal('clinical_history' in record, false);
       assert.equal('treatment_plan' in record, false);
       assert.equal('notes' in record, false);
+    });
+  });
+
+  describe('duplicate patient detection and safe reuse unit tests (issue #48)', () => {
+    test('normalizes diverse Egyptian phone number representations to canonical format', () => {
+      const canonical = '01012345678';
+      const variants = [
+        '+20 10 1234 5678',
+        '+201012345678',
+        '201012345678',
+        '010-1234-5678',
+        '010 1234 5678',
+        '+20 (10) 1234-5678',
+        '01012345678',
+      ];
+      for (const variant of variants) {
+        assert.equal(
+          normalizePhone(variant),
+          canonical,
+          `variant ${variant} must normalize to canonical ${canonical}`,
+        );
+      }
+      for (let i = 0; i < variants.length; i++) {
+        for (let j = 0; j < variants.length; j++) {
+          assert.equal(
+            phonesMatch(variants[i], variants[j]),
+            true,
+            `${variants[i]} and ${variants[j]} must match as identical identities`,
+          );
+        }
+      }
+    });
+
+    test('isAmbiguousMatch identifies clear same-person matches across phone variants', () => {
+      const records = [
+        {
+          id: 'p-1',
+          full_name: 'Layla Mourad',
+          phone: '+20 10 1234 5678',
+          email: 'layla@example.com',
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        },
+      ];
+      const match1 = isAmbiguousMatch(records, '01012345678', 'Layla Mourad');
+      assert.equal(match1.isUnambiguous, true);
+      assert.equal(match1.isAmbiguous, false);
+      assert.equal(match1.isNew, false);
+
+      const match2 = isAmbiguousMatch(records, '201012345678', 'layla mourad');
+      assert.equal(match2.isUnambiguous, true);
+
+      // Differing name with matching phone variant -> ambiguous
+      const match3 = isAmbiguousMatch(records, '010-1234-5678', 'Farid Al-Atrash');
+      assert.equal(match3.isAmbiguous, true);
+      assert.equal(match3.isUnambiguous, false);
+    });
+
+    test('clear reuse requires one normalized-phone match and the same name', () => {
+      const first = {
+        id: 'p-1',
+        full_name: 'Layla Mourad',
+        phone: '+20 10 1234 5678',
+        email: 'layla@example.com',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      };
+      assert.equal(findClearPatientMatch([first], '01012345678', ' layla mourad '), first);
+      assert.equal(findClearPatientMatch([first], '01012345678', 'Someone Else'), null);
+      assert.equal(findClearPatientMatch([first, { ...first, id: 'p-2' }], '01012345678', 'Layla Mourad'), null);
     });
   });
 

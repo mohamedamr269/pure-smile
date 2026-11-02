@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
+import PatientRecordMatchCandidates from './PatientRecordMatchCandidates';
+import { usePatientRecordMatches } from '../hooks/usePatientRecordMatches';
 import { bilingual, useLanguage } from '../lib/language';
 import {
   addCairoDays,
@@ -14,7 +16,7 @@ import {
   type SelectedServiceInfo,
   type SlotDay,
 } from '../lib/onlineBooking';
-import type { PatientRecord } from '../lib/patientRecords';
+import { findClearPatientMatch, type PatientRecord } from '../lib/patientRecords';
 
 export type StaffAppointment = {
   id: string;
@@ -62,6 +64,7 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
   const [fullName, setFullName] = useState(appointment?.full_name ?? '');
   const [phone, setPhone] = useState(appointment?.phone ?? '');
   const [email, setEmail] = useState(appointment?.email ?? '');
+  const newPatientMatches = usePatientRecordMatches(fullName, phone, patientMode === 'new');
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -137,6 +140,12 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
     if (!appointment && patientMode === 'new' && (!fullName.trim() || !phone.trim())) {
       setMessage(bilingual(language, 'أدخل اسم المريض ورقم الهاتف.', 'Enter the patient name and phone number.'));
       return;
+    }
+    if (!appointment && patientMode === 'new') {
+      if (findClearPatientMatch(newPatientMatches, phone, fullName)) {
+        setMessage(bookingCodeMessage('patient_selection_required', language));
+        return;
+      }
     }
 
     const changedSchedule = Boolean(appointment && (
@@ -227,6 +236,18 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
                 <label className="text-xs font-medium text-neutral-700">{bilingual(language, 'اسم المريض', 'Patient name')}<input className="input-field mt-1 text-sm" value={fullName} onChange={(event) => setFullName(event.target.value)} required /></label>
                 <label className="text-xs font-medium text-neutral-700">{bilingual(language, 'رقم الهاتف', 'Phone')}<input className="input-field mt-1 text-sm" type="tel" value={phone} onChange={(event) => setPhone(event.target.value)} required /></label>
                 <label className="text-xs font-medium text-neutral-700 sm:col-span-2">{bilingual(language, 'البريد الإلكتروني (اختياري)', 'E-mail (optional)')}<input className="input-field mt-1 text-sm" type="email" value={email} onChange={(event) => setEmail(event.target.value)} /></label>
+                <PatientRecordMatchCandidates
+                  records={newPatientMatches}
+                  fullName={fullName}
+                  phone={phone}
+                  language={language}
+                  testId="workflow-new-patient-matches"
+                  className="sm:col-span-2"
+                  onSelect={(patient) => {
+                    setSelectedPatient(patient);
+                    setPatientMode('existing');
+                  }}
+                />
               </div>
             )}
           </section>
