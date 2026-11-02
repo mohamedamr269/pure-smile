@@ -1,4 +1,4 @@
-// Rendered role-workflow integration test for issue #11, extended for issue #15:
+﻿// Rendered role-workflow integration test for issue #11, extended for issue #15:
 // "Provision showcase roles and add reusable patient records".
 //
 // THE SEAM UNDER TEST IS THE RENDERED STAFF PANEL plus the exact API calls
@@ -66,6 +66,7 @@ import path from 'node:path';
 import { JSDOM } from 'jsdom';
 import React from 'react';
 import { createServer as createViteServer } from 'vite';
+import { clinicAnalyticsExportRows } from '../../src/lib/clinicAnalyticsExport.ts';
 
 const STACK_URL = process.env.SUPABASE_TEST_URL;
 const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
@@ -332,8 +333,11 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     return inputs[n];
   };
 
-  const patientRecordSearch = (browser) => {
-    const input = browser.window.document.querySelector('input[aria-label="Search by phone, patient ID, name, or email"]');
+  const patientRecordSearch = (browser, language = 'en') => {
+    const ariaLabel = language === 'ar'
+      ? 'بحث برقم الهاتف أو معرّف المريض أو الاسم أو البريد الإلكتروني'
+      : 'Search by phone, patient ID, name, or email';
+    const input = browser.window.document.querySelector(`input[aria-label="${ariaLabel}"]`);
     assert.ok(input, 'patient-record search input is rendered');
     return input;
   };
@@ -401,7 +405,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     [...browser.window.document.querySelectorAll('button')]
       .map((b) => b.textContent.replace(/\s+/g, ' ').trim())
       .filter((t) =>
-        ['Appointments', 'Patient Records', 'Doctor Profiles', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations', 'Revenue & Expenses'].some((label) => t.includes(label)));
+      ['Appointments', 'Patient Records', 'Waitlist', 'Doctor Profiles', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations', 'Revenue & Expenses', 'Analytics & Reports'].some((label) => t.includes(label)));
 
   const renderSignedIn = async (browser, email, password, roleTextFragment) => {
     await browser.render('/src/pages/Staff.tsx');
@@ -674,7 +678,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     await renderSignedIn(adminBrowser, ADMIN_EMAIL, STAFF_PASSWORD, 'Authorized Staff Member · Clinic Administrator');
 
     const tabs = visibleTabs(adminBrowser);
-    for (const expected of ['Appointments', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations']) {
+    for (const expected of ['Appointments', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations', 'Analytics & Reports']) {
       assert.ok(tabs.some((t) => t.includes(expected)), `the administrator renders the ${expected} tab`);
     }
   });
@@ -870,13 +874,15 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.equal(invalidDoctor.data.code, 'not_offered', 'a doctor must be eligible for every selected service');
   });
 
-  test('rendered receptionist sees ONLY the shared appointment workflow', async () => {
+  test('rendered receptionist sees the shared appointment, patient, and waitlist workflows', async () => {
     await renderSignedIn(recepBrowser, RECEPTION_EMAIL, STAFF_PASSWORD, 'Authorized Staff Member · Receptionist');
 
     const tabs = visibleTabs(recepBrowser);
-    assert.equal(tabs.length, 2, 'the receptionist renders appointment and patient-record tabs');
+    assert.equal(tabs.length, 3, 'the receptionist renders appointment, patient-record, and waitlist tabs');
     assert.ok(tabs.some((tab) => tab.includes('Appointments')), 'the receptionist has the appointment workflow');
     assert.ok(tabs.some((tab) => tab.includes('Patient Records')), 'the receptionist can open reusable patient records');
+    assert.ok(tabs.some((tab) => tab.includes('Waitlist')), 'the receptionist can manage the waitlist');
+    assert.ok(!tabs.some((tab) => tab.includes('Analytics & Reports')), 'clinic-wide reports remain administrator-only');
     for (const forbidden of ['Doctor Profiles', 'Weekly Hours', 'Schedule Exceptions', 'Services & Durations']) {
       assert.ok(!tabs.some((t) => t.includes(forbidden)), `${forbidden} does not render for the receptionist`);
     }
@@ -1808,6 +1814,300 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.ok(anonInsert.error, 'anonymous callers cannot insert ledger rows');
     const deleteAttempt = await adminClient.from('clinic_finance_entries').delete().eq('id', created.data.id);
     assert.ok(deleteAttempt.error, 'even an administrator corrects entries instead of deleting the audit record');
+  });
+
+  test('CRM, staff waitlist, and admin analytics stay behind their role boundaries (issues #50–#52)', async () => {
+    const admin = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const receptionist = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const anonymous = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const adminLogin = await admin.auth.signInWithPassword({ email: ADMIN_EMAIL, password: STAFF_PASSWORD });
+    const recepLogin = await receptionist.auth.signInWithPassword({ email: RECEPTION_EMAIL, password: STAFF_PASSWORD });
+    assert.ifError(adminLogin.error);
+    assert.ifError(recepLogin.error);
+
+    const phone = STORED_FIXTURE_PHONE(90);
+    const patientInsert = await service.from('patient_records').insert({
+      full_name: `Issue 46 CRM Patient ${RUN_TAG}`,
+      phone,
+      email: `issue46-crm-${RUN_TAG}@clinic-test.local`,
+    }).select('id, patient_code').single();
+    assert.ifError(patientInsert.error);
+
+    // Rendered staff workspaces surface the new role-appropriate panels.
+    press(recepBrowser, 'Waitlist', 'open receptionist waitlist');
+    await waitForText(recepBrowser, 'Appointment waitlist');
+    assert.ok(recepBrowser.window.document.querySelector('[data-testid="staff-waitlist-panel"]'));
+    press(adminBrowser, 'Analytics & Reports', 'open administrator analytics');
+    await waitForText(adminBrowser, 'Clinic analytics and reports');
+    assert.ok(adminBrowser.window.document.querySelector('[data-testid="admin-analytics-panel"]'));
+
+    // Reusable CRM profile, staff audit authors, and restricted table access.
+    const update = await receptionist.rpc('update_patient_profile', {
+      p_patient_id: patientInsert.data.id,
+      p_full_name: `Issue 46 CRM Patient ${RUN_TAG}`,
+      p_phone: phone,
+      p_email: `issue46-crm-${RUN_TAG}@clinic-test.local`,
+      p_date_of_birth: '1992-04-11',
+      p_gender: 'female',
+    });
+    assert.ifError(update.error);
+    assert.equal(update.data.ok, true, 'reception may update optional demographics through the shared RPC');
+    const note = await receptionist.rpc('add_patient_admin_note', {
+      p_patient_record_id: patientInsert.data.id, p_note: `Scheduling note ${RUN_TAG}`,
+    });
+    assert.ifError(note.error);
+    assert.equal(note.data.ok, true);
+    const contact = await receptionist.rpc('add_patient_contact_log', {
+      p_patient_record_id: patientInsert.data.id,
+      p_channel: 'phone', p_direction: 'outbound', p_summary: `Manual call ${RUN_TAG}`,
+    });
+    assert.ifError(contact.error);
+    assert.equal(contact.data.ok, true);
+    const profile = await admin.rpc('get_patient_profile', { p_patient_id: patientInsert.data.id });
+    assert.ifError(profile.error);
+    assert.equal(profile.data.patient.date_of_birth, '1992-04-11');
+    assert.equal(profile.data.patient.gender, 'female');
+    assert.equal(profile.data.appointments.length, 0, 'CRM starts without fabricated visit history');
+    assert.equal(profile.data.notes[0].note, `Scheduling note ${RUN_TAG}`);
+    assert.equal(profile.data.notes[0].staff_id, recepLogin.data.user.id, 'note author is taken from the signed-in staff identity');
+    assert.equal(profile.data.contact_logs[0].staff_id, recepLogin.data.user.id, 'contact author is audited from the signed-in staff identity');
+    assert.ok(profile.data.notes[0].created_at);
+    assert.ok(profile.data.contact_logs[0].contact_time);
+    const [directCrm, anonymousProfile, unauthorizedEdit] = await Promise.all([
+      receptionist.from('patient_contact_logs').select('id').eq('patient_record_id', patientInsert.data.id),
+      anonymous.rpc('get_patient_profile', { p_patient_id: patientInsert.data.id }),
+      receptionist.from('patient_records').update({ full_name: 'bypass' }).eq('id', patientInsert.data.id),
+    ]);
+    assert.ok(directCrm.error, 'CRM rows cannot be read by direct table access');
+    assert.ok(anonymousProfile.error || anonymousProfile.data?.ok === false, 'anonymous users cannot load a patient profile');
+    assert.ok(unauthorizedEdit.error, 'demographic edits must pass through the validating RPC');
+
+    press(recepBrowser, 'Patient Records', 'open patient records for CRM');
+    await waitForText(recepBrowser, 'Search patient records');
+    setValue(recepBrowser, patientRecordSearch(recepBrowser), phone);
+    const patientButton = await waitForButton(recepBrowser, (button) => button.textContent.includes(`Issue 46 CRM Patient ${RUN_TAG}`), 'find CRM test record');
+    patientButton.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(recepBrowser, `Scheduling note ${RUN_TAG}`);
+    assert.ok(recepBrowser.window.document.querySelector('[data-testid="patient-crm-profile"]'), 'reception sees the editable contact profile and CRM history');
+
+    // Bilingual CRM UI: switch to Arabic and verify key section headings render
+    // in Arabic using the existing language harness (localStorage key).  This
+    // covers the missing bilingual CRM UI state identified in the spec review.
+    recepBrowser.window.localStorage.setItem('clinic-language', 'ar');
+    await recepBrowser.render('/src/pages/Staff.tsx');
+    press(recepBrowser, 'سجلات المرضى', 'open patient records – Arabic CRM check');
+    await waitForText(recepBrowser, 'بحث سجلات المرضى');
+    setValue(recepBrowser, patientRecordSearch(recepBrowser, 'ar'), phone);
+    const arPatientButton = await waitForButton(recepBrowser, (button) => button.textContent.includes(`Issue 46 CRM Patient ${RUN_TAG}`), 'find CRM record for Arabic render');
+    arPatientButton.dispatchEvent(new recepBrowser.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await waitForText(recepBrowser, `Scheduling note ${RUN_TAG}`);
+    const crmArText = (recepBrowser.window.document.body?.textContent ?? '').replace(/\s+/g, ' ');
+    assert.ok(crmArText.includes('\u0633\u062C\u0644 \u0627\u0644\u062A\u0648\u0627\u0635\u0644'), 'CRM renders contact-log heading in Arabic');
+    assert.ok(crmArText.includes('\u0645\u0644\u0627\u062D\u0638\u0627\u062A \u0625\u062F\u0627\u0631\u064A\u0629'), 'CRM renders notes heading in Arabic');
+    // Restore English so subsequent assertions match English visible text.
+    recepBrowser.window.localStorage.setItem('clinic-language', 'en');
+    await recepBrowser.render('/src/pages/Staff.tsx');
+
+    // Public request accepts contact details but creates no appointment.
+    const publicPhone = STORED_FIXTURE_PHONE(91);
+    const publicRequest = await anonymous.rpc('submit_waitlist_request', {
+      p_doctor: DOCTOR,
+      p_services: [ALTERNATE_SERVICE],
+      p_full_name: `Issue 46 Public Waitlist ${RUN_TAG}`,
+      p_phone: publicPhone,
+      p_email: null,
+      p_preferred_date_start: targetDay,
+      p_preferred_date_end: targetDay,
+      p_preferred_time_of_day: 'any',
+      p_notes: null,
+    });
+    assert.ifError(publicRequest.error);
+    assert.equal(publicRequest.data.ok, true);
+    const publicAppointments = await service.from('appointments').select('id').eq('phone', publicPhone);
+    assert.ifError(publicAppointments.error);
+    assert.equal(publicAppointments.data.length, 0, 'waitlist submission does not create an appointment');
+    const publicTableRead = await anonymous.from('waitlist_requests').select('id');
+    assert.ok(publicTableRead.error, 'waitlist rows are never public-readable');
+
+    // Drive the actual public no-availability form against a synthetic
+    // closed date, while keeping all patient identity and request data unique.
+    const closedDate = addDays(targetDay, 2);
+    const closedDay = await service.from('schedule_exceptions').insert({
+      doctor_slug: DOCTOR, exception_date: closedDate, kind: 'closed',
+      reason_ar: 'اختبار قائمة الانتظار', reason_en: `Issue 46 waitlist test ${RUN_TAG}`,
+    }).select('id').single();
+    assert.ifError(closedDay.error);
+    const publicBrowser = makeBrowser(adminServer, 'http://localhost:3000/issue46-public-booking');
+    try {
+      await publicBrowser.render('/src/pages/Booking.tsx');
+      await waitForText(publicBrowser, 'Select a Doctor First');
+      await waitForText(publicBrowser, DOCTOR_NAME);
+      press(publicBrowser, DOCTOR_NAME, 'select doctor for no-slot waitlist test');
+      await waitForText(publicBrowser, ALTERNATE_SERVICE_NAME);
+      press(publicBrowser, ALTERNATE_SERVICE_NAME, 'select service for no-slot waitlist test');
+      const continueToDate = expectButton(publicBrowser, 'Continue to Date & Time', 'continue after selecting a waitlist service');
+      const continueDeadline = Date.now() + 2_000;
+      while (continueToDate.disabled && Date.now() < continueDeadline) await tick(20);
+      assert.ok(!continueToDate.disabled, 'selecting a service enables the date step');
+      press(publicBrowser, 'Continue to Date & Time', 'continue to the no-slot date');
+      await waitForText(publicBrowser, 'Select Date (Next 30 Days)');
+      setValue(publicBrowser, inputByType(publicBrowser, 'date'), closedDate);
+      await waitForText(publicBrowser, 'Join the waitlist');
+      setValue(publicBrowser, publicBrowser.window.document.querySelector('input[name="waitlistName"]'), `Issue 46 UI Waitlist ${RUN_TAG}`);
+      const uiPhone = STORED_FIXTURE_PHONE(92);
+      setValue(publicBrowser, publicBrowser.window.document.querySelector('input[name="waitlistPhone"]'), uiPhone);
+      press(publicBrowser, 'Submit waitlist request', 'submit the public waitlist form');
+      await waitForText(publicBrowser, 'Your request was recorded for this date. It is not a confirmed booking');
+      const uiPatient = await service.from('patient_records').select('id').eq('phone', uiPhone).single();
+      assert.ifError(uiPatient.error);
+      const uiRequests = await service.from('waitlist_requests').select('id').eq('patient_record_id', uiPatient.data.id);
+      assert.ifError(uiRequests.error);
+      assert.equal(uiRequests.data.length, 1, 'the rendered public form persisted one request');
+      const uiAppointments = await service.from('appointments').select('id').eq('phone', uiPhone);
+      assert.ifError(uiAppointments.error);
+      assert.equal(uiAppointments.data.length, 0, 'the public form did not book the closed date');
+    } finally {
+      publicBrowser.close();
+      const exceptionCleanup = await service.from('schedule_exceptions').delete().eq('id', closedDay.data.id);
+      assert.ifError(exceptionCleanup.error);
+    }
+
+    const staffRequest = await receptionist.rpc('staff_create_waitlist_request', {
+      p_patient_record_id: patientInsert.data.id,
+      p_doctor: DOCTOR,
+      p_services: [SERVICE, ALTERNATE_SERVICE],
+      p_preferred_date_start: addDays(targetDay, 7),
+      p_preferred_date_end: addDays(targetDay, 7),
+      p_preferred_time_of_day: 'any',
+      p_notes: `Waitlist note ${RUN_TAG}`,
+    });
+    assert.ifError(staffRequest.error);
+    assert.equal(staffRequest.data.ok, true);
+    const noAppointmentYet = await service.from('appointments').select('id').eq('patient_record_id', patientInsert.data.id);
+    assert.ifError(noAppointmentYet.error);
+    assert.equal(noAppointmentYet.data.length, 0, 'staff request also does not create a booking');
+    const listed = await receptionist.rpc('staff_list_waitlist_requests', {
+      p_status: 'waiting', p_doctor: DOCTOR, p_service: ALTERNATE_SERVICE,
+      p_query: patientInsert.data.patient_code, p_limit: 20, p_offset: 0,
+    });
+    assert.ifError(listed.error);
+    assert.equal(listed.data.total, 1, 'staff filters are applied server-side');
+    assert.equal(listed.data.rows[0].id, staffRequest.data.id);
+    const withdrawnRequest = await receptionist.rpc('staff_create_waitlist_request', {
+      p_patient_record_id: patientInsert.data.id,
+      p_doctor: DOCTOR,
+      p_services: [ALTERNATE_SERVICE],
+      p_preferred_date_start: addDays(targetDay, 8),
+      p_preferred_date_end: addDays(targetDay, 8),
+      p_preferred_time_of_day: 'any',
+      p_notes: `Withdrawn waitlist ${RUN_TAG}`,
+    });
+    assert.ifError(withdrawnRequest.error);
+    const withdrawn = await receptionist.rpc('staff_update_waitlist_status', {
+      p_waitlist_id: withdrawnRequest.data.id, p_status: 'withdrawn',
+    });
+    assert.ifError(withdrawn.error);
+    assert.equal(withdrawn.data.ok, true, 'staff can withdraw a waiting request');
+    const withdrawnFilter = await receptionist.rpc('staff_list_waitlist_requests', {
+      p_status: 'withdrawn', p_doctor: DOCTOR, p_limit: 20, p_offset: 0,
+    });
+    assert.ifError(withdrawnFilter.error);
+    assert.ok(withdrawnFilter.data.rows.some((row) => row.id === withdrawnRequest.data.id), 'status filters include withdrawn requests');
+
+    const expiredRequest = await receptionist.rpc('staff_create_waitlist_request', {
+      p_patient_record_id: patientInsert.data.id,
+      p_doctor: DOCTOR,
+      p_services: [ALTERNATE_SERVICE],
+      p_preferred_date_start: addDays(targetDay, 9),
+      p_preferred_date_end: addDays(targetDay, 9),
+      p_preferred_time_of_day: 'any',
+      p_notes: `Expired waitlist ${RUN_TAG}`,
+    });
+    assert.ifError(expiredRequest.error);
+    const expired = await receptionist.rpc('staff_update_waitlist_status', {
+      p_waitlist_id: expiredRequest.data.id, p_status: 'expired',
+    });
+    assert.ifError(expired.error);
+    assert.equal(expired.data.ok, true, 'staff can expire a waiting request');
+    const expiredFilter = await receptionist.rpc('staff_list_waitlist_requests', {
+      p_status: 'expired', p_doctor: DOCTOR, p_limit: 20, p_offset: 0,
+    });
+    assert.ifError(expiredFilter.error);
+    assert.ok(expiredFilter.data.rows.some((row) => row.id === expiredRequest.data.id), 'status filters include expired requests');
+    const terminalExpired = await receptionist.rpc('staff_update_waitlist_status', {
+      p_waitlist_id: expiredRequest.data.id, p_status: 'waiting',
+    });
+    assert.ifError(terminalExpired.error);
+    assert.equal(terminalExpired.data.code, 'terminal_status', 'an expired request cannot be reopened');
+    const anonymousList = await anonymous.rpc('staff_list_waitlist_requests', { p_limit: 20, p_offset: 0 });
+    assert.ok(anonymousList.error, 'anonymous callers cannot invoke the staff list endpoint');
+
+    const offerDay = addDays(targetDay, 7);
+    const offeredSlotResult = await receptionist.rpc('staff_available_slots', {
+      p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_day: offerDay, p_exclude_appointment_id: null,
+    });
+    assert.ifError(offeredSlotResult.error);
+    assert.ok(offeredSlotResult.data.ok && offeredSlotResult.data.slots.length > 0, 'fixture schedule has a valid opening');
+    const offeredStart = offeredSlotResult.data.slots[0].start;
+    const offer = await receptionist.rpc('staff_update_waitlist_status', {
+      p_waitlist_id: staffRequest.data.id, p_status: 'offered', p_offered_slot: offeredStart,
+      p_contact_channel: 'phone', p_contact_summary: `Offered by phone ${RUN_TAG}`,
+    });
+    assert.ifError(offer.error);
+    assert.equal(offer.data.ok, true);
+    const stillOpen = await receptionist.rpc('staff_available_slots', {
+      p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_day: offerDay, p_exclude_appointment_id: null,
+    });
+    assert.ifError(stillOpen.error);
+    assert.ok(stillOpen.data.slots.some((slot) => slot.start === offeredStart), 'offering a slot does not reserve it');
+
+    const booking = await receptionist.rpc('staff_create_appointment', {
+      p_doctor: DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_start: offeredStart,
+      p_patient_record_id: patientInsert.data.id, p_full_name: null, p_phone: null, p_email: null,
+    });
+    assert.ifError(booking.error);
+    assert.equal(booking.data.ok, true, 'final waitlist booking uses the normal atomic appointment path');
+    const booked = await receptionist.rpc('staff_confirm_waitlist_booking', {
+      p_waitlist_id: staffRequest.data.id, p_booking_reference: booking.data.booking_reference,
+    });
+    assert.ifError(booked.error);
+    assert.equal(booked.data.ok, true);
+    const bookedPatientProfile = await receptionist.rpc('get_patient_profile', { p_patient_id: patientInsert.data.id });
+    assert.ifError(bookedPatientProfile.error);
+    assert.equal(bookedPatientProfile.data.appointments.length, 1, 'CRM history includes the newly booked visit');
+    assert.deepEqual(
+      bookedPatientProfile.data.appointments[0].services.map((serviceItem) => serviceItem.service),
+      [SERVICE, ALTERNATE_SERVICE],
+      'CRM retains the ordered multi-service appointment history',
+    );
+    const confirmedRace = await Promise.all([1, 2].map(() => receptionist.rpc('staff_confirm_waitlist_booking', {
+      p_waitlist_id: staffRequest.data.id, p_booking_reference: booking.data.booking_reference,
+    })));
+    assert.equal(confirmedRace.filter((result) => result.data?.ok).length, 0, 'a booked request cannot be consumed twice');
+
+    // Clinic-wide analytics are admin-only; ledgers remain date-scoped and use recorded entries.
+    const analytics = await admin.rpc('admin_clinic_analytics', {
+      p_from_date: cairoToday(), p_to_date: offerDay,
+      p_doctor: DOCTOR, p_service: ALTERNATE_SERVICE, p_status: 'confirmed',
+    });
+    assert.ifError(analytics.error);
+    assert.equal(analytics.data.ok, true);
+    assert.equal(analytics.data.filters.doctor, DOCTOR);
+    assert.equal(analytics.data.filters.service, ALTERNATE_SERVICE);
+    assert.equal(analytics.data.finance.currency, 'EGP');
+    assert.match(analytics.data.finance.filter_note, /date range only/i);
+    const filteredExportRows = clinicAnalyticsExportRows(analytics.data, 'en');
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Doctor' && row[1] === DOCTOR));
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Service' && row[1] === ALTERNATE_SERVICE));
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Appointment status' && row[1] === 'confirmed'));
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Appointments' && row[1] === analytics.data.summary.total_appointments), 'export totals match the server-filtered dashboard result');
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Recorded revenue' && row[1] === analytics.data.finance.total_revenue));
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Recorded expenses' && row[1] === analytics.data.finance.total_expenses));
+    const receptionAnalytics = await receptionist.rpc('admin_clinic_analytics', {
+      p_from_date: cairoToday(), p_to_date: offerDay,
+    });
+    assert.ifError(receptionAnalytics.error);
+    assert.equal(receptionAnalytics.data.code, 'forbidden', 'clinic analytics are administrator-only at the RPC boundary');
   });
 
   test('anonymous visitors cannot read patient, staff, or schedule data and cannot self-provision', async () => {
