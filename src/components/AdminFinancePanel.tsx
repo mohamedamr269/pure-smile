@@ -1,23 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2, Pencil, Plus, Save, X } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language';
-import { supabase } from '../lib/supabase';
-
-type FinanceEntry = {
-  id: string;
-  kind: 'revenue' | 'expense';
-  amount: number;
-  currency: 'EGP';
-  entry_date: string;
-  category: string;
-  description: string;
-  appointment_id: string | null;
-  created_at: string;
-  updated_at: string;
-};
+import { fetchClinicFinanceEntries, saveClinicFinanceEntry, type ClinicFinanceEntry } from '../lib/clinicOperations';
 
 type Draft = {
-  kind: FinanceEntry['kind'];
+  kind: ClinicFinanceEntry['kind'];
   amount: string;
   entry_date: string;
   category: string;
@@ -35,7 +22,7 @@ const newDraft = (): Draft => ({
 
 export default function AdminFinancePanel() {
   const { language } = useLanguage();
-  const [entries, setEntries] = useState<FinanceEntry[]>([]);
+  const [entries, setEntries] = useState<ClinicFinanceEntry[]>([]);
   const [draft, setDraft] = useState<Draft>(newDraft);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -44,23 +31,13 @@ export default function AdminFinancePanel() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadEntries = useCallback(async () => {
-    if (!supabase) {
-      setError(bilingual(language, 'قاعدة البيانات غير متاحة.', 'Database is unavailable.'));
-      setLoading(false);
-      return;
-    }
     setLoading(true);
-    const { data, error: queryError } = await supabase
-      .from('clinic_finance_entries')
-      .select('id, kind, amount, currency, entry_date, category, description, appointment_id, created_at, updated_at')
-      .order('entry_date', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(250);
-    if (queryError) {
+    const result = await fetchClinicFinanceEntries();
+    if (!result.ok) {
       setError(bilingual(language, 'تعذر تحميل السجل المالي.', 'Could not load the financial ledger.'));
       setEntries([]);
     } else {
-      setEntries((data ?? []) as FinanceEntry[]);
+      setEntries(result.value);
       setError(null);
     }
     setLoading(false);
@@ -88,22 +65,19 @@ export default function AdminFinancePanel() {
       setError(bilingual(language, 'يمكن ربط الإيراد بموعد فقط.', 'Only revenue can be linked to an appointment.'));
       return;
     }
-    if (!supabase) return;
     setSaving(true);
     const values = {
       kind: draft.kind,
       amount,
-      currency: 'EGP',
+      currency: 'EGP' as const,
       entry_date: draft.entry_date,
       category: draft.category.trim(),
       description: draft.description.trim(),
       appointment_id: draft.kind === 'revenue' && draft.appointment_id.trim() ? draft.appointment_id.trim() : null,
     };
-    const result = editingId
-      ? await supabase.from('clinic_finance_entries').update(values).eq('id', editingId)
-      : await supabase.from('clinic_finance_entries').insert(values);
+    const result = await saveClinicFinanceEntry({ ...values, ...(editingId ? { id: editingId } : {}) });
     setSaving(false);
-    if (result.error) {
+    if (!result.ok) {
       setError(bilingual(language, 'تعذر حفظ السجل. تحقق من صلاحية المدير والبيانات.', 'Could not save the entry. Check administrator access and the values.'));
       return;
     }
@@ -115,7 +89,7 @@ export default function AdminFinancePanel() {
     await loadEntries();
   };
 
-  const edit = (entry: FinanceEntry) => {
+  const edit = (entry: ClinicFinanceEntry) => {
     setEditingId(entry.id);
     setDraft({
       kind: entry.kind,
