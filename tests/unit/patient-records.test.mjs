@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   normalizePhone,
   phonesMatch,
+  emailsMatch,
   findClearPatientMatch,
   validatePatientContact,
   isAmbiguousMatch,
@@ -30,6 +31,12 @@ describe('patient records unit tests (issue #15)', () => {
         phone: '01001234567',
       });
       assert.equal(res.valid, true);
+    });
+
+    test('email matching ignores case and surrounding whitespace but not empty values', () => {
+      assert.equal(emailsMatch(' Patient@Example.com ', 'patient@example.COM'), true);
+      assert.equal(emailsMatch(null, ''), false);
+      assert.equal(emailsMatch('one@example.com', 'two@example.com'), false);
     });
 
     test('rejects full names shorter than 2 characters', () => {

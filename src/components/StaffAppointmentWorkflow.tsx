@@ -64,7 +64,7 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
   const [fullName, setFullName] = useState(appointment?.full_name ?? '');
   const [phone, setPhone] = useState(appointment?.phone ?? '');
   const [email, setEmail] = useState(appointment?.email ?? '');
-  const newPatientMatches = usePatientRecordMatches(fullName, phone, patientMode === 'new');
+  const newPatientMatches = usePatientRecordMatches(fullName, phone, patientMode === 'new', email);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -240,6 +240,7 @@ export default function StaffAppointmentWorkflow({ appointment, onCancel, onSave
                   records={newPatientMatches}
                   fullName={fullName}
                   phone={phone}
+                  email={email}
                   language={language}
                   testId="workflow-new-patient-matches"
                   className="sm:col-span-2"

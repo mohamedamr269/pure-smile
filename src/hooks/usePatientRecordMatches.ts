@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { searchPatientRecords } from '../lib/onlineBooking';
 import type { PatientRecord } from '../lib/patientRecords';
 
-export function usePatientRecordMatches(fullName: string, phone: string, enabled = true): PatientRecord[] {
+export function usePatientRecordMatches(fullName: string, phone: string, enabled = true, email = ''): PatientRecord[] {
   const [records, setRecords] = useState<PatientRecord[]>([]);
 
   useEffect(() => {
@@ -12,9 +12,14 @@ export function usePatientRecordMatches(fullName: string, phone: string, enabled
     }
 
     const phoneQuery = phone.trim();
+    const emailQuery = email.trim();
     const nameQuery = fullName.trim();
-    const query = phoneQuery.length >= 6 ? phoneQuery : nameQuery.length >= 2 ? nameQuery : '';
-    if (!query) {
+    const queries = [
+      ...(phoneQuery.length >= 6 ? [phoneQuery] : []),
+      ...(emailQuery.includes('@') ? [emailQuery] : []),
+      ...(!phoneQuery && !emailQuery && nameQuery.length >= 2 ? [nameQuery] : []),
+    ];
+    if (queries.length === 0) {
       setRecords([]);
       return;
     }
@@ -22,8 +27,12 @@ export function usePatientRecordMatches(fullName: string, phone: string, enabled
     setRecords([]);
     let active = true;
     const timer = setTimeout(() => {
-      void searchPatientRecords(query).then((result) => {
-        if (active) setRecords(result.ok ? result.records : []);
+      void Promise.all(queries.map((query) => searchPatientRecords(query))).then((results) => {
+        if (active) {
+          const byId = new Map<string, PatientRecord>();
+          for (const result of results) if (result.ok) for (const record of result.records) byId.set(record.id, record);
+          setRecords([...byId.values()]);
+        }
       }).catch(() => {
         if (active) setRecords([]);
       });
@@ -33,7 +42,7 @@ export function usePatientRecordMatches(fullName: string, phone: string, enabled
       active = false;
       clearTimeout(timer);
     };
-  }, [enabled, fullName, phone]);
+  }, [enabled, fullName, phone, email]);
 
   return records;
 }

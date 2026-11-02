@@ -8,7 +8,7 @@ import { supabase } from './supabase';
 import { validatePatientContact, STAFF_ROSTER_PAGE_SIZE } from './patientRecords';
 import type { PatientRecord } from './patientRecords';
 
-export { appointmentMatchesContactQuery, categorizeAppointments, isAmbiguousMatch, normalizePhone, phonesMatch, validatePatientContact } from './patientRecords';
+export { appointmentMatchesContactQuery, categorizeAppointments, emailsMatch, isAmbiguousMatch, normalizePhone, phonesMatch, validatePatientContact } from './patientRecords';
 export type { PatientCandidateReview, PatientRecord } from './patientRecords';
 export { clampRosterPage, isPatientIdCandidate, normalizeReadableIdQuery, rosterTotalPages, STAFF_ROSTER_PAGE_SIZE } from './patientRecords';
 
@@ -569,7 +569,7 @@ export async function createPatientRecord(input: {
   fullName: string;
   phone: string;
   email?: string | null;
-}): Promise<{ ok: boolean; code?: string; record?: PatientRecord }> {
+}): Promise<{ ok: boolean; code?: string; record?: PatientRecord; matches?: PatientRecord[] }> {
   const validation = validatePatientContact(input);
   if (!validation.valid) {
     return { ok: false, code: validation.code };
@@ -585,8 +585,8 @@ export async function createPatientRecord(input: {
     return { ok: false, code: 'error' };
   }
 
-  const result = data as { ok: boolean; code?: string; record?: PatientRecord };
-  return { ok: Boolean(result.ok), code: result.code, record: result.record };
+  const result = data as { ok: boolean; code?: string; record?: PatientRecord; matches?: PatientRecord[] };
+  return { ok: Boolean(result.ok), code: result.code, record: result.record, matches: result.matches };
 }
 
 export async function searchPatientRecords(query: string): Promise<{ ok: boolean; records: PatientRecord[] }> {

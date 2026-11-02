@@ -41,6 +41,12 @@ export function phonesMatch(leftPhone: string, rightPhone: string): boolean {
   return normalizedLeft !== '' && normalizedLeft === normalizePhone(rightPhone);
 }
 
+/** Emails identify one contact for staff profile creation, regardless of case or surrounding whitespace. */
+export function emailsMatch(leftEmail: string | null | undefined, rightEmail: string | null | undefined): boolean {
+  const normalizedLeft = (leftEmail ?? '').trim().toLowerCase();
+  return normalizedLeft !== '' && normalizedLeft === (rightEmail ?? '').trim().toLowerCase();
+}
+
 /** Return the sole phone-and-name match that staff may explicitly reuse. */
 export function findClearPatientMatch(
   records: PatientRecord[],
