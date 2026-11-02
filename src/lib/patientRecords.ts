@@ -41,6 +41,19 @@ export function phonesMatch(leftPhone: string, rightPhone: string): boolean {
   return normalizedLeft !== '' && normalizedLeft === normalizePhone(rightPhone);
 }
 
+/** Return the sole phone-and-name match that staff may explicitly reuse. */
+export function findClearPatientMatch(
+  records: PatientRecord[],
+  phone: string,
+  fullName: string,
+): PatientRecord | null {
+  const matching = records.filter((record) => phonesMatch(record.phone, phone));
+  if (matching.length !== 1) return null;
+  return matching[0].full_name.trim().toLowerCase() === fullName.trim().toLowerCase()
+    ? matching[0]
+    : null;
+}
+
 /**
  * Validates booking contact details.
  * Patient records strictly store contact details only:

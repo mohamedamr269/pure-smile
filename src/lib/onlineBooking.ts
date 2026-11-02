@@ -174,7 +174,12 @@ export async function staffCreateAppointment(input: {
   });
   if (error || !data) return { ok: false, code: 'unavailable' };
   const parsed = data as BookResult;
-  return { ok: Boolean(parsed.ok), code: parsed.code ?? null, id: parsed.id, booking_reference: parsed.booking_reference };
+  return {
+    ok: Boolean(parsed.ok),
+    code: parsed.code ?? null,
+    id: parsed.id,
+    booking_reference: parsed.booking_reference,
+  };
 }
 
 export async function staffUpdateAppointment(input: {
@@ -493,6 +498,11 @@ export function bookingCodeMessage(
         'للأسف تم حجز هذا الموعد للتو. اختر موعداً آخر.',
         'That time was just booked by someone else. Please choose another time.',
       );
+    case 'patient_selection_required':
+      return m(
+        'يوجد سجل مريض مطابق. اختره صراحةً من نتائج البحث قبل تأكيد الحجز.',
+        'A matching patient record exists. Select it from the search results before confirming the booking.',
+      );
     case 'too_soon':
       return m(
         'المواعيد متاحة قبلها ساعتين على الأقل. اختر موعداً لاحقاً.',
@@ -566,20 +576,17 @@ export async function createPatientRecord(input: {
   }
   if (!supabase) return { ok: false, code: 'unavailable' };
 
-  const { data, error } = await supabase
-    .from('patient_records')
-    .insert({
-      full_name: input.fullName.trim(),
-      phone: input.phone.trim(),
-      email: input.email?.trim() || null,
-    })
-    .select('*')
-    .single();
-
+  const { data, error } = await supabase.rpc('staff_create_patient_record', {
+    p_full_name: input.fullName.trim(),
+    p_phone: input.phone.trim(),
+    p_email: input.email?.trim() || null,
+  });
   if (error || !data) {
     return { ok: false, code: 'error' };
   }
-  return { ok: true, record: data as PatientRecord };
+
+  const result = data as { ok: boolean; code?: string; record?: PatientRecord };
+  return { ok: Boolean(result.ok), code: result.code, record: result.record };
 }
 
 export async function searchPatientRecords(query: string): Promise<{ ok: boolean; records: PatientRecord[] }> {
