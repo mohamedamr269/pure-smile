@@ -114,6 +114,46 @@ export type ClinicAnalytics = {
 
 export type OperationResult<T> = { ok: true; value: T } | { ok: false; code: string };
 
+export type ClinicFinanceEntry = {
+  id: string;
+  kind: 'revenue' | 'expense';
+  amount: number;
+  currency: 'EGP';
+  entry_date: string;
+  category: string;
+  description: string;
+  appointment_id: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ClinicFinanceEntryInput = Omit<ClinicFinanceEntry, 'id' | 'created_at' | 'updated_at'> & {
+  id?: string;
+};
+
+export async function fetchClinicFinanceEntries(): Promise<OperationResult<ClinicFinanceEntry[]>> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase
+    .from('clinic_finance_entries')
+    .select('id, kind, amount, currency, entry_date, category, description, appointment_id, created_at, updated_at')
+    .order('entry_date', { ascending: false })
+    .order('created_at', { ascending: false })
+    .limit(250);
+  if (error) return { ok: false, code: 'unavailable' };
+  return { ok: true, value: (data ?? []) as ClinicFinanceEntry[] };
+}
+
+export async function saveClinicFinanceEntry(input: ClinicFinanceEntryInput): Promise<OperationResult<{ id: string }>> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { id, ...values } = input;
+  const query = id
+    ? supabase.from('clinic_finance_entries').update(values).eq('id', id).select('id').maybeSingle()
+    : supabase.from('clinic_finance_entries').insert(values).select('id').single();
+  const { data, error } = await query;
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  return { ok: true, value: { id: data.id } };
+}
+
 export async function getPatientProfile(patientId: string): Promise<OperationResult<PatientProfile>> {
   if (!supabase) return { ok: false, code: 'unavailable' };
   const { data, error } = await supabase.rpc('get_patient_profile', { p_patient_id: patientId });
