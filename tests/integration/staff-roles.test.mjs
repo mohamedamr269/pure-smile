@@ -66,7 +66,7 @@ import path from 'node:path';
 import { JSDOM } from 'jsdom';
 import React from 'react';
 import { createServer as createViteServer } from 'vite';
-import { clinicAnalyticsExportRows } from '../../src/lib/clinicAnalyticsExport.ts';
+import { clinicAnalyticsExportRows, exportClinicAnalytics } from '../../src/lib/clinicAnalyticsExport.ts';
 
 const STACK_URL = process.env.SUPABASE_TEST_URL;
 const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
@@ -2217,29 +2217,154 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     assert.ifError(raceBookedStatus.error);
     assert.equal(raceBookedStatus.data.status, 'booked', 'the raced request ends booked only through a real confirmed appointment');
 
-    // Clinic-wide analytics are admin-only; ledgers remain date-scoped and use recorded entries.
+    // Issue #52: deterministic report fixture spans itemized multi-service
+    // visits and ledger dates. The +7 day report window has only this test's
+    // completed synthetic visits plus the existing confirmed waitlist races.
+    const analyticsPatient = await service.from('patient_records').insert({
+      full_name: `Issue 52 Analytics Patient ${RUN_TAG}`,
+      phone: STORED_FIXTURE_PHONE(91),
+      email: `issue52-analytics-${RUN_TAG}@clinic-test.local`,
+    }).select('id').single();
+    assert.ifError(analyticsPatient.error);
+    const analyticsEligibility = await service.from('doctor_services').insert({
+      doctor_slug: ALTERNATE_DOCTOR, service_slug: SERVICE,
+    });
+    assert.ifError(analyticsEligibility.error);
+    const createAnalyticsAppointment = async (services) => {
+      const available = await receptionist.rpc('staff_available_slots', {
+        p_doctor: ALTERNATE_DOCTOR, p_services: [SERVICE, ALTERNATE_SERVICE], p_day: offerDay,
+        p_exclude_appointment_id: null,
+      });
+      assert.ifError(available.error);
+      assert.equal(available.data.ok, true, `the deterministic analytics day has open fixture slots: ${JSON.stringify(available.data)}`);
+      const created = await receptionist.rpc('staff_create_appointment', {
+        p_doctor: ALTERNATE_DOCTOR, p_services: services, p_start: available.data.slots[0].start,
+        p_patient_record_id: analyticsPatient.data.id, p_full_name: null, p_phone: null, p_email: null,
+      });
+      assert.ifError(created.error);
+      assert.equal(created.data.ok, true, 'the analytics fixture is created through the normal appointment API');
+      return created.data;
+    };
+    const completedSingle = await createAnalyticsAppointment([SERVICE]);
+    const completedMulti = await createAnalyticsAppointment([SERVICE, ALTERNATE_SERVICE]);
+    const cancelledSingle = await createAnalyticsAppointment([ALTERNATE_SERVICE]);
+    for (const appointment of [completedSingle, completedMulti]) {
+      const markedCompleted = await service.from('appointments').update({ status: 'completed' }).eq('id', appointment.id);
+      assert.ifError(markedCompleted.error);
+    }
+    const cancelled = await receptionist.rpc('staff_cancel_appointment', { p_id: cancelledSingle.id });
+    assert.ifError(cancelled.error);
+    assert.equal(cancelled.data.ok, true);
+
+    const analyticsFinance = await admin.from('clinic_finance_entries').insert([
+      { kind: 'revenue', amount: 345.67, currency: 'EGP', entry_date: offerDay, category: `Issue 52 Revenue ${RUN_TAG}`, description: 'deterministic analytics fixture' },
+      { kind: 'expense', amount: 45.67, currency: 'EGP', entry_date: offerDay, category: `Issue 52 Expense ${RUN_TAG}`, description: 'deterministic analytics fixture' },
+      { kind: 'revenue', amount: 8888.88, currency: 'EGP', entry_date: addDays(offerDay, 1), category: `Issue 52 Outside Range ${RUN_TAG}`, description: 'excluded by the report date range' },
+    ]).select('id');
+    assert.ifError(analyticsFinance.error);
+    financeEntryIds.push(...analyticsFinance.data.map((entry) => entry.id));
+
     const analytics = await admin.rpc('admin_clinic_analytics', {
-      p_from_date: cairoToday(), p_to_date: offerDay,
-      p_doctor: DOCTOR, p_service: ALTERNATE_SERVICE, p_status: 'confirmed',
+      p_from_date: offerDay, p_to_date: offerDay,
+      p_doctor: ALTERNATE_DOCTOR, p_service: null, p_status: 'completed',
     });
     assert.ifError(analytics.error);
     assert.equal(analytics.data.ok, true);
-    assert.equal(analytics.data.filters.doctor, DOCTOR);
-    assert.equal(analytics.data.filters.service, ALTERNATE_SERVICE);
+    assert.deepEqual(analytics.data.date_range, { from: offerDay, to: offerDay });
+    assert.equal(analytics.data.filters.doctor, ALTERNATE_DOCTOR);
+    assert.equal(analytics.data.filters.service, null);
+    assert.equal(analytics.data.filters.status, 'completed');
+    assert.equal(analytics.data.summary.total_appointments, 2, 'date, doctor, and status filters select the two completed fixture visits');
+    assert.equal(analytics.data.summary.unique_patients, 1);
+    assert.deepEqual(analytics.data.summary.status_breakdown, { confirmed: 0, completed: 2, cancelled: 0, pending: 0 });
+    assert.equal(analytics.data.completed_visits_per_doctor.find((visit) => visit.doctor_slug === ALTERNATE_DOCTOR)?.completed_count, 2);
+    assert.equal(analytics.data.service_volumes.find((item) => item.service_slug === SERVICE)?.volume, 2, 'service volume counts itemized copies across completed appointments');
+    assert.equal(analytics.data.service_volumes.find((item) => item.service_slug === ALTERNATE_SERVICE)?.volume, 1, 'multi-service visit contributes its second requested service');
+    assert.equal(analytics.data.currency, 'EGP');
     assert.equal(analytics.data.finance.currency, 'EGP');
+    assert.equal(analytics.data.finance.total_revenue, 345.67, 'only recorded in-range revenue contributes');
+    assert.equal(analytics.data.finance.total_expenses, 45.67, 'only recorded in-range expenses contribute');
+    assert.equal(analytics.data.finance.net_income, 300);
+    assert.deepEqual(analytics.data.finance.daily_ledger, [{ date: offerDay, revenue: 345.67, expenses: 45.67, net: 300 }]);
+    assert.deepEqual(analytics.data.finance.monthly_ledger, [{ month: offerDay.slice(0, 7), revenue: 345.67, expenses: 45.67, net: 300 }]);
     assert.match(analytics.data.finance.filter_note, /date range only/i);
+
+    const serviceFiltered = await admin.rpc('admin_clinic_analytics', {
+      p_from_date: offerDay, p_to_date: offerDay,
+      p_doctor: ALTERNATE_DOCTOR, p_service: ALTERNATE_SERVICE, p_status: 'completed',
+    });
+    assert.ifError(serviceFiltered.error);
+    assert.equal(serviceFiltered.data.summary.total_appointments, 1, 'service filtering selects only the itemized multi-service visit');
+    assert.equal(serviceFiltered.data.completed_visits_per_doctor.find((visit) => visit.doctor_slug === ALTERNATE_DOCTOR)?.completed_count, 1);
+    assert.equal(serviceFiltered.data.service_volumes[0].volume, 1);
+    assert.equal(serviceFiltered.data.finance.total_revenue, 345.67, 'doctor/service/status filters do not rewrite the date-scoped finance ledger');
+
     const filteredExportRows = clinicAnalyticsExportRows(analytics.data, 'en');
-    assert.ok(filteredExportRows.some((row) => row[0] === 'Doctor' && row[1] === DOCTOR));
-    assert.ok(filteredExportRows.some((row) => row[0] === 'Service' && row[1] === ALTERNATE_SERVICE));
-    assert.ok(filteredExportRows.some((row) => row[0] === 'Appointment status' && row[1] === 'confirmed'));
-    assert.ok(filteredExportRows.some((row) => row[0] === 'Appointments' && row[1] === analytics.data.summary.total_appointments), 'export totals match the server-filtered dashboard result');
-    assert.ok(filteredExportRows.some((row) => row[0] === 'Recorded revenue' && row[1] === analytics.data.finance.total_revenue));
-    assert.ok(filteredExportRows.some((row) => row[0] === 'Recorded expenses' && row[1] === analytics.data.finance.total_expenses));
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Doctor' && row[1] === ALTERNATE_DOCTOR));
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Appointment status' && row[1] === 'completed'));
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Appointments' && row[1] === 2));
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Recorded revenue' && row[1] === 345.67));
+    assert.ok(filteredExportRows.some((row) => row[0] === 'Recorded expenses' && row[1] === 45.67));
+    assert.ok(filteredExportRows.some((row) => row[0] === offerDay && row[3] === 300));
+    assert.ok(filteredExportRows.some((row) => row[0] === offerDay.slice(0, 7) && row[3] === 300));
+    let xlsxCapture;
+    await exportClinicAnalytics('xlsx', analytics.data, 'en', {
+      spreadsheet: (rows, filename) => { xlsxCapture = { rows, filename }; },
+      printPdf: () => assert.fail('XLSX export must not invoke the PDF adapter'),
+    });
+    assert.equal(xlsxCapture.filename, `pure-smile-report-${offerDay}-${offerDay}.xlsx`);
+    assert.deepEqual(xlsxCapture.rows, filteredExportRows, 'Excel adapter receives the same server-calculated rows as the dashboard');
+    let pdfCapture;
+    await exportClinicAnalytics('pdf', analytics.data, 'en', {
+      spreadsheet: () => assert.fail('PDF export must not invoke the spreadsheet adapter'),
+      printPdf: (html) => { pdfCapture = html; },
+    });
+    assert.match(pdfCapture, new RegExp(offerDay));
+    assert.match(pdfCapture, /345\.67/);
+    assert.match(pdfCapture, /45\.67/);
+    assert.match(pdfCapture, /300/);
+
     const receptionAnalytics = await receptionist.rpc('admin_clinic_analytics', {
       p_from_date: cairoToday(), p_to_date: offerDay,
     });
     assert.ifError(receptionAnalytics.error);
     assert.equal(receptionAnalytics.data.code, 'forbidden', 'clinic analytics are administrator-only at the RPC boundary');
+    const anonymousAnalytics = await anonymous.rpc('admin_clinic_analytics', {
+      p_from_date: offerDay, p_to_date: offerDay,
+    });
+    assert.ok(anonymousAnalytics.error, 'anonymous callers cannot execute the analytics RPC');
+    const patientAuth = await service.auth.admin.createUser({
+      email: `issue52-patient-${RUN_TAG}@clinic-test.local`, password: STAFF_PASSWORD, email_confirm: true,
+    });
+    assert.ifError(patientAuth.error);
+    createdUserIds.push(patientAuth.data.user.id);
+    const patient = createClient(STACK_URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const patientLogin = await patient.auth.signInWithPassword({ email: `issue52-patient-${RUN_TAG}@clinic-test.local`, password: STAFF_PASSWORD });
+    assert.ifError(patientLogin.error);
+    const patientAnalytics = await patient.rpc('admin_clinic_analytics', {
+      p_from_date: offerDay, p_to_date: offerDay,
+    });
+    assert.ifError(patientAnalytics.error);
+    assert.equal(patientAnalytics.data.code, 'forbidden', 'a signed-in patient identity cannot access clinic-wide analytics');
+    assert.equal(patientAnalytics.data.summary, undefined, 'forbidden responses contain no analytics payload');
+    const patientLedger = await patient.from('clinic_finance_entries').select('id');
+    assert.ok(patientLedger.error || patientLedger.data.length === 0, 'patient identities cannot read financial ledger rows');
+    const patientAccessToken = crypto.randomBytes(32).toString('base64url');
+    const patientTokenHash = crypto.createHash('sha256').update(patientAccessToken).digest('hex');
+    const tokenRow = await service.from('appointment_access_tokens').insert({
+      token_hash: patientTokenHash, appointment_id: completedSingle.id,
+    });
+    assert.ifError(tokenRow.error);
+    const patientTokenUse = await anonymous.rpc('self_service_get', { p_token: patientAccessToken });
+    assert.ifError(patientTokenUse.error);
+    assert.equal(patientTokenUse.data.ok, true, 'the fixture bearer is a valid patient self-service token');
+    const tokenAsAuth = await fetch(`${STACK_URL}/rest/v1/rpc/admin_clinic_analytics`, {
+      method: 'POST',
+      headers: { apikey: ANON_KEY, Authorization: `Bearer ${patientAccessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ p_from_date: offerDay, p_to_date: offerDay }),
+    });
+    assert.equal(tokenAsAuth.status, 401, 'a patient self-service token is not an authenticated Supabase identity and cannot call analytics');
+    await patient.auth.signOut();
   });
 
   test('rapid waitlist filter changes render only the newest fetched page (issue #51 stale-response race)', async () => {
