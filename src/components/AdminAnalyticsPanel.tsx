@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, Loader2, RefreshCw } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language';
 import { fetchBookingCatalog, type Catalog } from '../lib/onlineBooking';
 import { cairoDateInputValue, currentCairoMonthStart, exportClinicAnalytics, fetchClinicAnalytics, type ClinicAnalytics } from '../lib/clinicOperations';
+import { LatestRequest } from '../lib/latestRequest';
 
 export default function AdminAnalyticsPanel() {
   const { language } = useLanguage();
@@ -16,21 +17,38 @@ export default function AdminAnalyticsPanel() {
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
+  const requestVersion = useRef(new LatestRequest());
 
   useEffect(() => { void fetchBookingCatalog().then(setCatalog); }, []);
   const load = useCallback(async () => {
+    const requestId = requestVersion.current.begin();
     if (!fromDate || !toDate || fromDate > toDate) {
+      setReport(null);
+      setLoading(false);
       setError(bilingual(language, 'تحقق من نطاق التاريخ.', 'Check the date range.'));
       return;
     }
-    setLoading(true); setError('');
-    const result = await fetchClinicAnalytics({ fromDate, toDate, doctor, service, status });
+    setLoading(true); setError(''); setReport(null);
+    let result;
+    try {
+      result = await fetchClinicAnalytics({ fromDate, toDate, doctor, service, status });
+    } catch {
+      if (!requestVersion.current.isCurrent(requestId)) return;
+      setLoading(false);
+      setError(bilingual(language, 'تعذر تحميل التقرير. تأكد من صلاحية الأدمن ونطاق التاريخ.', 'Could not load report. Check administrator access and date range.'));
+      return;
+    }
+    if (!requestVersion.current.isCurrent(requestId)) return;
     setLoading(false);
     if (!result.ok) { setReport(null); setError(bilingual(language, 'تعذر تحميل التقرير. تأكد من صلاحية الأدمن ونطاق التاريخ.', 'Could not load report. Check administrator access and date range.')); return; }
     setReport(result.value);
   }, [doctor, fromDate, language, service, status, toDate]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    const requests = requestVersion.current;
+    void load();
+    return () => { requests.invalidate(); };
+  }, [load]);
   const exportReport = async (format: 'pdf' | 'xlsx') => {
     if (!report) return;
     setExporting(true); setError('');
@@ -49,7 +67,7 @@ export default function AdminAnalyticsPanel() {
       <label className="text-xs">{bilingual(language, 'الخدمة', 'Service')}<select className="input-field mt-1" value={service} onChange={(event) => setService(event.target.value)}><option value="">{bilingual(language, 'كل الخدمات', 'All services')}</option>{catalog?.services.map((item) => <option key={item.slug} value={item.slug}>{language === 'ar' ? item.name_ar : item.name_en}</option>)}</select></label>
       <label className="text-xs">{bilingual(language, 'حالة الحجز', 'Appointment status')}<select className="input-field mt-1" value={status} onChange={(event) => setStatus(event.target.value)}><option value="">{bilingual(language, 'كل الحالات', 'All statuses')}</option><option value="confirmed">{bilingual(language, 'مؤكد', 'Confirmed')}</option><option value="completed">{bilingual(language, 'مكتمل', 'Completed')}</option><option value="cancelled">{bilingual(language, 'ملغي', 'Cancelled')}</option><option value="pending">{bilingual(language, 'قيد الانتظار', 'Pending')}</option></select></label>
     </div>
-    <div className="flex flex-wrap gap-2"><button className="btn-outline text-xs" disabled={loading} onClick={() => void load()}>{loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}{bilingual(language, 'تحديث التقرير', 'Refresh report')}</button><button className="btn-primary text-xs" disabled={!report || exporting} onClick={() => void exportReport('pdf')}><Download className="w-4 h-4" />{bilingual(language, 'تصدير PDF', 'Export PDF')}</button><button className="btn-primary text-xs" disabled={!report || exporting} onClick={() => void exportReport('xlsx')}><Download className="w-4 h-4" />{bilingual(language, 'تصدير Excel', 'Export Excel')}</button></div>
+    <div className="flex flex-wrap gap-2"><button className="btn-outline text-xs" disabled={loading} onClick={() => void load()}>{loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}{bilingual(language, 'تحديث التقرير', 'Refresh report')}</button><button className="btn-primary text-xs" disabled={!report || loading || exporting} onClick={() => void exportReport('pdf')}><Download className="w-4 h-4" />{bilingual(language, 'تصدير PDF', 'Export PDF')}</button><button className="btn-primary text-xs" disabled={!report || loading || exporting} onClick={() => void exportReport('xlsx')}><Download className="w-4 h-4" />{bilingual(language, 'تصدير Excel', 'Export Excel')}</button></div>
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
     {loading && <p className="text-sm text-neutral-500">{bilingual(language, 'جارٍ حساب التقرير...', 'Calculating report...')}</p>}
     {report && <>
