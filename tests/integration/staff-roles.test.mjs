@@ -2156,6 +2156,32 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const patientRecordRead = await anon.from('patient_records').select('*');
     assert.ok(patientRecordRead.error || patientRecordRead.data.length === 0, 'a signed-up visitor cannot read reusable patient records');
 
+    // Issue #50: a signed-up user who is NOT staff cannot fetch another
+    // patient's CRM profile, notes, or contact logs. The staff gate must run
+    // before any patient lookup, and the CRM tables must stay revoked from
+    // every non-staff authenticated identity.
+    const gatePatient = await service.from('patient_records').insert({
+      full_name: `Issue 46 CRM Gate Patient ${RUN_TAG}`,
+      phone: STORED_FIXTURE_PHONE(93),
+      email: `issue46-gate-${RUN_TAG}@clinic-test.local`,
+    }).select('id').single();
+    assert.ifError(gatePatient.error);
+    const signedUpIdentity = await anon.auth.getUser();
+    assert.ok(signedUpIdentity.data.user, 'the raw signup holds an authenticated session for the denial checks');
+    const signedUpProfile = await anon.rpc('get_patient_profile', {
+      p_patient_id: gatePatient.data.id,
+    });
+    assert.ok(signedUpProfile.error || signedUpProfile.data?.ok === false, 'a signed-up non-staff user cannot load another patient’s CRM profile');
+    assert.equal(signedUpProfile.data?.code, 'forbidden', 'the staff gate denies CRM profiles before any patient lookup');
+    assert.ok(signedUpProfile.data?.patient === undefined, 'no patient CRM payload leaks to a non-staff user');
+    const signedUpCrmReads = await Promise.all([
+      anon.from('patient_contact_logs').select('id').eq('patient_record_id', gatePatient.data.id),
+      anon.from('patient_admin_notes').select('id').eq('patient_record_id', gatePatient.data.id),
+    ]);
+    for (const read of signedUpCrmReads) {
+      assert.ok(read.error || read.data.length === 0, 'administrative notes and contact logs are staff-only at the table boundary');
+    }
+
     const notStaff = await anon.rpc('is_clinic_administrator');
     assert.equal(notStaff.data, false, 'a visitor is not an administrator');
 
@@ -2163,3 +2189,19 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     await anon.auth.signOut();
   });
 });
+
+if (!(tested && loopbackHost)) {
+  test(
+    'integration environment not configured -> UNAVAILABLE (reported as a failure, never a skip or pass). '
+      + 'Prerequisites: an isolated local Supabase stack (`supabase start`, Docker) plus '
+      + 'SUPABASE_TEST_URL (e.g. http://127.0.0.1:54321), SUPABASE_TEST_SERVICE_KEY (that stack service_role), '
+      + 'SUPABASE_TEST_ANON_KEY (that stack anon key).',
+    () => {
+      throw new Error(
+        'Integration environment unavailable: SUPABASE_TEST_URL / SUPABASE_TEST_SERVICE_KEY / '
+          + 'SUPABASE_TEST_ANON_KEY are not set (requires an isolated Supabase stack; Docker daemon '
+          + 'appears unavailable in this run). Nothing connected anywhere.',
+      );
+    },
+  );
+}
