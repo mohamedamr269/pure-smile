@@ -134,7 +134,7 @@ and settled decisions below; the glossary holds the complete term list.
    workflow ships inactive with placeholders; provider credentials live only
    in n8n's credential store.
 - **Issue #49 (clinic finance ledger)** — [ADR-0005](docs/adr/0005-auditable-finance-ledger.md): administrators maintain an RLS-protected EGP ledger of collected revenue and paid expenses, dated in the Africa/Cairo business calendar. Revenue may reference an appointment; corrections preserve creator/creation time and stamp updater/time without changing appointment history. Receptionists and anonymous callers cannot access the ledger.
-
+- **Issue #64 (public clinic discovery & availability API)** — [ADR-0006](docs/adr/0006-public-clinic-discovery-api.md): one read-only Edge Function (`public-clinic-api`) serves versioned `/v1` routes for doctors, services, clinic info, FAQs, and availability. Catalog and availability reads use the anon key so RLS stays the access authority, and each response is narrowed further to handler-side field allowlists, so ids, timestamps, patient or appointment data can never cross the boundary. Availability reuses `available_slots` unchanged (Cairo clock, published schedule, duration + buffer, 2-hour lead, 30-day horizon); method and route shape are rejected before the rate limiter so malformed paths never consume budget, while every accepted route request — including invalid query inputs — spends one rate-limit unit before query validation or data processing, and limiting is a Postgres fixed-window limiter (per-client via salted gateway `x-forwarded-for`, plus a global key) invoked with the function's own service-role credential — its EXECUTE privilege is granted to `service_role` only, so anonymous callers can never drive the counters directly — that fails closed with 503 if unreachable.
 
 ## Code map
 
@@ -171,6 +171,13 @@ and settled decisions below; the glossary holds the complete term list.
   notification delivery boundary (issue #35): claim/report only, worker
   token auth, eligibility re-check; `handler.js` shared core, `index.ts` the
   Deno entry.
+- `supabase/functions/public-clinic-api/` — the public read-only discovery
+  API (issue #64, ADR-0006): versioned `/v1` routes over doctors, services,
+  clinic info, FAQs, and slot availability with field allowlists and
+  Postgres-backed rate limiting; `handler.js` shared core, `index.ts` the
+  Deno entry.
+- `docs/api/openapi.yaml`, `docs/api/curl-examples.md` — the `/v1` public
+  API contract (OpenAPI 3.1) and runnable request examples.
 - `supabase/n8n/appointment-whatsapp-delivery.workflow.json` — the importable
   n8n delivery workflow (schedule → claim → WhatsApp send → report); imports
   inactive, no secrets, placeholder configuration.
@@ -179,5 +186,6 @@ and settled decisions below; the glossary holds the complete term list.
 - `tests/integration/` — API-boundary suites against an isolated Supabase
   stack (missing config fails the run; it is never a passing skip).
 - `tests/unit/` — Node 22 unit tests for the e-mail handler, the
-  notification delivery boundary, the workflow definition, booking
-  orchestration seam, and patient record helpers.
+  notification delivery boundary, the workflow definition, the public
+  clinic API handler, booking orchestration seam, and patient record
+  helpers.

@@ -388,6 +388,15 @@ deno_version = 2
 # validates the request itself and keeps webhook credentials server-side.
 verify_jwt = false
 
+[functions.public-clinic-api]
+# Unauthenticated, read-only public discovery API (issue #64). The caller is
+# an anonymous visitor, not a signed-in Supabase user, so the gateway must
+# not reject missing user JWTs. Enforcement stays layered: RLS on every read
+# (the handler reads with the anon key), handler-side input validation and
+# field allowlists, and server-side bounded rate limiting via
+# public.check_public_api_rate_limit (see handler.js and its README).
+verify_jwt = false
+
 [functions.notification-delivery]
 # The n8n worker authenticates with `Authorization: Bearer <N8N_DELIVERY_TOKEN>`
 # (issue #35), which is NOT a Supabase JWT. With gateway JWT validation on

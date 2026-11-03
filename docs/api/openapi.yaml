@@ -1,0 +1,459 @@
+# Public clinic discovery & availability API — OpenAPI 3.1 (issue #64).
+#
+# Base URL: the Supabase Edge Functions gateway + the function name. On a
+# hosted project: https://<project-ref>.supabase.co/functions/v1/public-clinic-api
+# On a local stack: http://127.0.0.1:54321/functions/v1/public-clinic-api
+#
+# All routes are unauthenticated READ-ONLY patient-facing reads under the
+# anon role, bounded by server-side rate limiting (fixed-window counters in
+# Postgres). Callers must still present the project's anon key the way the
+# Supabase gateway expects (apikey / Authorization headers), exactly like a
+# browser calling a public edge function. The internal rate-limit RPC is
+# executable by service_role only — the function holds that credential
+# server-side; anon callers can never invoke the counters directly.
+openapi: 3.1.0
+info:
+  title: Pure Smile public clinic API
+  version: 1.0.0
+  description: |
+    Versioned, read-only patient-facing endpoints (issue #64):
+
+    - active doctors and each doctor's eligible services,
+    - published services,
+    - published clinic information,
+    - published FAQs,
+    - bookable-slot listings for one doctor, one set of services, and a
+      bounded date range (Africa/Cairo clock, published weekly schedule and
+      exceptions, real service durations + buffers, 2-hour lead time,
+      30-day horizon, server-side overlap checks).
+
+    Responses are field-allowlisted: patient records, appointment history,
+    auth/role/finance data, and internal columns (ids, timestamps,
+    publication/active flags) are never emitted.
+servers:
+  - url: https://{project-ref}.supabase.co/functions/v1/public-clinic-api
+    variables:
+      project-ref:
+        default: example
+  - url: http://127.0.0.1:54321/functions/v1/public-clinic-api
+    description: Local Supabase stack (supabase start)
+security:
+  - anonKey: []
+tags:
+  - name: discovery
+  - name: availability
+paths:
+  /v1/services:
+    get:
+      operationId: listServices
+      tags: [discovery]
+      summary: Active (published) services
+      responses:
+        '200':
+          description: Active services ordered by slug.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceListResponse'
+              example:
+                ok: true
+                code: null
+                data:
+                  - slug: teeth-cleaning
+                    name_ar: تنظيف الأسنان
+                    name_en: Teeth Cleaning
+                    description_ar: تنظيف لطيف لإزالة الجير والبلاك.
+                    description_en: A gentle cleaning to remove plaque and tartar.
+                    duration_minutes: 45
+                    buffer_minutes: 10
+                    pain_level: painless
+                    icon: Sparkles
+                    image_url: https://images.example/teeth-cleaning.jpeg
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/doctors:
+    get:
+      operationId: listDoctors
+      tags: [discovery]
+      summary: Active doctors with eligible services
+      responses:
+        '200':
+          description: Active doctors ordered by slug; `services` holds the allowed
+            service summaries for that doctor.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorListResponse'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/doctors/{slug}:
+    get:
+      operationId: getDoctor
+      tags: [discovery]
+      summary: One active doctor (+ eligible services)
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/DoctorSlug' }
+      responses:
+        '200':
+          description: The doctor and the services this doctor offers.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorResponse'
+        '404':
+          description: Unknown or inactive doctor (never distinguished).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example: { ok: false, code: not_found }
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/clinic:
+    get:
+      operationId: getClinic
+      tags: [discovery]
+      summary: Published clinic information
+      responses:
+        '200':
+          description: The single published clinic information row (contacts,
+            display working hours, map and social links).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClinicResponse'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          description: Unpublished or temporarily unreadable; details are never exposed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example: { ok: false, code: unavailable }
+  /v1/faqs:
+    get:
+      operationId: listFaqs
+      tags: [discovery]
+      summary: Published FAQs
+      responses:
+        '200':
+          description: Published FAQs ordered by display order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FaqListResponse'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/availability:
+    get:
+      operationId: getAvailability
+      tags: [availability]
+      summary: Bookable slots for one doctor, services, and a bounded date range
+      description: |
+        Answers reuse the server-authoritative `public.available_slots`
+        rules: Africa/Cairo date anchoring, published weekly schedule with
+        schedule exceptions, each selected service's duration and buffer
+        (one contiguous interval per visit), 15-minute starts, 2-hour lead
+        time, and the 30-day horizon. The range may span at most 7 dates.
+      parameters:
+        - name: doctor
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/DoctorSlug' }
+        - name: services
+          in: query
+          required: true
+          description: Comma-separated service slugs offered by the doctor (1..6).
+          schema: { $ref: '#/components/schemas/ServicesCsv' }
+        - name: from
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/IsoDate' }
+        - name: to
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/IsoDate' }
+      responses:
+        '200':
+          description: One entry per requested date; day codes tell the clinic-
+            schedule verdict (closed day, no fitting slot, day beyond
+            horizon) and `null` means bookable slots exist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AvailabilityResponse'
+        '400':
+          description: Malformed request (bad format, unknown field, over bounds).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Unknown route (no doctor detail for this slug is implied
+            here — only invalid availability semantics answer 422).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example: { ok: false, code: not_found }
+        '422':
+          description: Semantically invalid selection or range (inactive/unknown
+            doctor, service not offered or without explicit duration, wrong
+            horizon).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                notOffered:
+                  value: { ok: false, code: not_offered }
+                outOfRange:
+                  value: { ok: false, code: out_of_range }
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    anonKey:
+      type: apiKey
+      in: header
+      name: apikey
+      description: The project's public anon key (hosted: `Authorization: Bearer <anon key>`
+        too, as the gateway expects). It grants no unpublished data — RLS stays
+        authoritative.
+  responses:
+    TooManyRequests:
+      description: Server-side rate limit exhausted for this client or globally.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: Seconds until the current window ends.
+        RateLimit-Limit:
+          schema: { type: integer }
+        RateLimit-Remaining:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example: { ok: false, code: too_many_requests }
+    Unavailable:
+      description: Temporary data-layer failure; safe opaque code only.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example: { ok: false, code: unavailable }
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [ok, code]
+      properties:
+        ok: { const: false }
+        code:
+          type: string
+          enum:
+            - method_not_allowed
+            - request_uri_too_large
+            - not_found
+            - invalid_input
+            - unknown_query_parameter
+            - invalid_date_format
+            - invalid_date_range
+            - too_many_services
+            - out_of_range
+            - unavailable
+            - not_offered
+            - no_duration
+            - duplicate_service
+            - not_published
+            - too_many_requests
+            - backend_not_configured
+            - error
+    Service:
+      type: object
+      required: [slug, name_ar, name_en]
+      properties:
+        slug: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,63}$' }
+        name_ar: { type: string }
+        name_en: { type: string }
+        description_ar: { type: string }
+        description_en: { type: string }
+        duration_minutes: { type: [integer, 'null'], description: Explicit when bookable online }
+        buffer_minutes: { type: [integer, 'null'] }
+        pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+        icon: { type: [string, 'null'] }
+        image_url: { type: [string, 'null'] }
+    ServiceListResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Service' }
+    DoctorServiceSummary:
+      type: object
+      required: [slug]
+      properties:
+        slug: { type: string }
+        name_ar: { type: string }
+        name_en: { type: string }
+        icon: { type: [string, 'null'] }
+        duration_minutes: { type: [integer, 'null'] }
+        pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+    Doctor:
+      type: object
+      required: [slug, name_ar, name_en, services]
+      properties:
+        slug: { $ref: '#/components/schemas/DoctorSlug' }
+        name_ar: { type: string }
+        name_en: { type: string }
+        specialty_ar: { type: string }
+        specialty_en: { type: string }
+        bio_ar: { type: string }
+        bio_en: { type: string }
+        years_experience: { type: [integer, 'null'], minimum: 0 }
+        image_url: { type: [string, 'null'] }
+        services:
+          type: array
+          items: { $ref: '#/components/schemas/DoctorServiceSummary' }
+    DoctorSlug:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9-]{0,127}$'
+      example: dr-mariam-ahmed
+    ServicesCsv:
+      type: string
+      example: teeth-cleaning
+    IsoDate:
+      type: string
+      format: date
+      pattern: '^\d{4}-\d{2}-\d{2}$'
+      example: '2026-11-05'
+    DoctorListResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Doctor' }
+    DoctorResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data: { $ref: '#/components/schemas/Doctor' }
+    Clinic:
+      type: object
+      required: [name, name_en, phone]
+      properties:
+        name: { type: string }
+        name_en: { type: string }
+        tagline: { type: string }
+        tagline_en: { type: string }
+        phone: { type: string }
+        whatsapp: { type: string }
+        email: { type: string }
+        address: { type: string }
+        address_en: { type: string }
+        map_embed_url: { type: [string, 'null'] }
+        working_hours:
+          type: array
+          items:
+            type: object
+            properties:
+              day: { type: string }
+              dayEn: { type: string }
+              time: { type: string }
+              timeEn: { type: string }
+        socials:
+          type: object
+          properties:
+            facebook_url: { type: string }
+            instagram_url: { type: string }
+            twitter_url: { type: string }
+            youtube_url: { type: string }
+    ClinicResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data: { $ref: '#/components/schemas/Clinic' }
+    Faq:
+      type: object
+      required: [question_en, answer_en]
+      properties:
+        question_ar: { type: string }
+        question_en: { type: string }
+        answer_ar: { type: string }
+        answer_en: { type: string }
+        display_order: { type: integer, minimum: 0 }
+    FaqListResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Faq' }
+    AvailabilityDay:
+      type: object
+      required: [date, code, slots]
+      properties:
+        date: { $ref: '#/components/schemas/IsoDate' }
+        code:
+          type: [string, 'null']
+          enum: [closed, no_slots, out_of_range, null]
+          description: Why this date offers no bookable start; null = slots exist.
+        slots:
+          type: array
+          items:
+            type: object
+            required: [start, label]
+            properties:
+              start:
+                type: string
+                description: Slot start instant in UTC ISO 8601 (Z suffix).
+                example: '2026-11-05T08:15:00Z'
+              label:
+                type: string
+                description: Africa/Cairo wall-clock label (HH24:MI).
+                example: '10:15'
+    AvailabilityResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: object
+          required: [doctor, services, from, to, days]
+          properties:
+            doctor: { $ref: '#/components/schemas/DoctorSlug' }
+            services:
+              type: array
+              items: { type: string }
+            from: { $ref: '#/components/schemas/IsoDate' }
+            to: { $ref: '#/components/schemas/IsoDate' }
+            days:
+              type: array
+              items: { $ref: '#/components/schemas/AvailabilityDay' }
