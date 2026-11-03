@@ -185,11 +185,13 @@ describeHelper('receptionist appointment management API (issue #67) on isolated 
     assert.ifError(recepErr);
     createdUserIds.push(recepUser.user.id);
 
-    await service.from('staff_members').insert({
+    const { error: recepStaffErr } = await service.from('staff_members').insert({
       user_id: recepUser.user.id,
+      display_name: 'Receptionist Test',
       role: 'receptionist',
       is_active: true,
     });
+    assert.ifError(recepStaffErr);
 
     const recepClient = createClient(URL, ANON_KEY, { auth: { persistSession: false } });
     const { data: recepSession } = await recepClient.auth.signInWithPassword({
@@ -208,11 +210,13 @@ describeHelper('receptionist appointment management API (issue #67) on isolated 
     assert.ifError(adminErr);
     createdUserIds.push(adminUser.user.id);
 
-    await service.from('staff_members').insert({
+    const { error: adminStaffErr } = await service.from('staff_members').insert({
       user_id: adminUser.user.id,
+      display_name: 'Admin Test',
       role: 'administrator',
       is_active: true,
     });
+    assert.ifError(adminStaffErr);
 
     const adminClient = createClient(URL, ANON_KEY, { auth: { persistSession: false } });
     const { data: adminSession } = await adminClient.auth.signInWithPassword({
@@ -501,8 +505,8 @@ describeHelper('receptionist appointment management API (issue #67) on isolated 
     });
 
     const { data, error } = await recepClient.rpc('admin_clinic_analytics', {
-      p_from: cairoToday(),
-      p_to: cairoToday(),
+      p_from_date: cairoToday(),
+      p_to_date: cairoToday(),
     });
 
     // PostgREST or RPC returns forbidden / error
