@@ -52,7 +52,7 @@ const effective = (sectionLines, key) => {
 };
 
 describe('supabase config: gateway JWT validation scope', () => {
-  test('notification-delivery opts out of gateway JWT validation; no other function follows', () => {
+  test('notification-delivery opts out of gateway JWT validation; only pinned functions follow', () => {
     assert.ok(existsSync(CONFIG_PATH), 'tracked supabase/config.toml must exist in every checkout');
     const config = readFileSync(CONFIG_PATH, 'utf8');
     const sections = functionsSections(config);
@@ -64,14 +64,22 @@ describe('supabase config: gateway JWT validation scope', () => {
     assert.equal(effective(sections.get('notification-delivery'), 'verify_jwt'), 'false',
       'verify_jwt = false is required for notification-delivery so the gateway does not reject the non-JWT worker token');
 
-    // The opt-out must not leak to any other function. The pre-existing
+    // The opt-out must not leak beyond the pinned set. The pre-existing
     // chat-webhook opt-out is allowed but pinned: it predates #35 and must
-    // not gain company it never had.
+    // not gain company it never had. issue #64 adds one more pinned opt-out:
+    // the public clinic API serves anonymous visitors (no user JWT exists),
+    // enforcing itself via RLS reads, handler validation, and server-side
+    // rate limiting instead of a bearer token.
     for (const [name, body] of sections) {
       if (name === 'notification-delivery') continue;
       const value = effective(body, 'verify_jwt');
       if (name === 'chat-webhook') {
         assert.equal(value, 'false', 'pre-existing chat-webhook setting must stay exactly as it was');
+        continue;
+      }
+      if (name === 'public-clinic-api') {
+        assert.equal(value, 'false',
+          'public-clinic-api serves anonymous visitors (issue #64); its opt-out stays pinned here');
         continue;
       }
       assert.ok(value !== 'false',
