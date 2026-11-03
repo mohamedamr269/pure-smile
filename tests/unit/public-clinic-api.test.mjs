@@ -93,12 +93,12 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
     assert.equal(addDays('2026-11-30', 1), '2026-12-01');
   });
 
-  test('methods: OPTIONS answered with CORS; non-GET refused without any call', async () => {
+  test('methods: OPTIONS answered with CORS; read routes refuse non-GET before any call', async () => {
     const fetchImpl = mockFetch([]);
     const handler = makeHandler({ env: ENV, fetchImpl, nowMs: () => NOW });
     const preflight = await handler(new Request(`${BASE}/v1/services`, { method: 'OPTIONS' }));
     assert.equal(preflight.status, 204);
-    assert.equal(preflight.headers.get('access-control-allow-methods'), 'GET, OPTIONS');
+    assert.equal(preflight.headers.get('access-control-allow-methods'), 'GET, POST, OPTIONS');
 
     for (const method of ['POST', 'PUT', 'DELETE', 'HEAD']) {
       const res = await handler(new Request(`${BASE}/v1/services`, { method }));

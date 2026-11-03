@@ -1,4 +1,4 @@
-# curl examples — public clinic API (issue #64)
+# curl examples — public clinic API (issues #64 and #65)
 
 Base URL on a local stack (edge functions are served when the API is up):
 
@@ -12,7 +12,7 @@ On a hosted project:
 BASE=https://<project-ref>.supabase.co/functions/v1/public-clinic-api
 ```
 
-All routes are `GET` (plus `OPTIONS` preflight), unauthenticated, and
+All routes are unauthenticated and
 server-side rate limited (default 60 requests per client per minute).
 Hosted deployments still expect the project's anon key to reach the
 function; send it as the gateway expects:
@@ -265,4 +265,78 @@ curl -sS -i "$BASE/v1/services"
 #    ratelimit-limit: 60
 #    ratelimit-remaining: 0
 #    { "ok": false, "code": "too_many_requests" }
+
+---
+
+## POST /v1/appointments/booking — create and confirm a patient booking
+
+Use a stable, unique `Idempotency-Key` for one logical attempt. Reuse that
+same value after a timeout or network retry; use a new value for a new choice
+of slot. The API rechecks the slot atomically. Email is optional, and sending
+the confirmation email never determines whether the appointment is confirmed.
+
+```sh
+curl -sS "$BASE/v1/appointments/booking" \
+  -H "Authorization: Bearer $ANON" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: patient-flow-20261105-001" \
+  -d '{
+    "doctor": "dr-mariam-ahmed",
+    "services": ["teeth-cleaning"],
+    "start": "2026-11-05T08:15:00Z",
+    "full_name": "Sara Mostafa",
+    "phone": "+201001234567",
+    "email": "sara@example.com"
+  }'
+```
+
+Success returns `{ "ok": true, "code": null, "data": { "booking_reference": "85M5AMTS", "replayed": false } }`.
+An identical retry returns the same reference and `replayed: true`. Reusing the
+key with any changed field returns `409 idempotency_key_reuse`; a concurrent
+booking conflict returns `409 conflict`. Invalid schedule selections answer
+`422` with a machine code such as `too_soon`, `out_of_range`, `not_offered`,
+or `outside_hours`.
+
+## POST /v1/appointments/lookup — read through the secure patient token
+
+The token is generated and mailed by the existing optional confirmation flow.
+The readable Booking ID is for staff search and is never sufficient to access
+or change a patient's booking. Tokens must be sent in the JSON body, never a URL.
+
+```sh
+curl -sS "$BASE/v1/appointments/lookup" \
+  -H "Authorization: Bearer $ANON" \
+  -H "Content-Type: application/json" \
+  -d '{"token":"<unguessable-token-from-confirmation-email>"}'
+```
+
+The response contains a minimal appointment view; it omits the appointment
+UUID, phone, administrative notes, and the token. A bad/expired token returns
+`404 not_found`.
+
+## POST /v1/appointments/reschedule — move a booking
+
+```sh
+curl -sS "$BASE/v1/appointments/reschedule" \
+  -H "Authorization: Bearer $ANON" \
+  -H "Content-Type: application/json" \
+  -d '{"token":"<unguessable-token-from-confirmation-email>","start":"2026-11-06T08:30:00Z"}'
+```
+
+The server revalidates schedule, service duration and buffer, lead time,
+horizon, and overlaps. A taken slot returns `409 conflict`; a start outside
+the allowed schedule or booking window returns `422`.
+
+## POST /v1/appointments/cancel — cancel a booking
+
+```sh
+curl -sS "$BASE/v1/appointments/cancel" \
+  -H "Authorization: Bearer $ANON" \
+  -H "Content-Type: application/json" \
+  -d '{"token":"<unguessable-token-from-confirmation-email>"}'
+```
+
+Cancellation is allowed only more than three hours before the appointment.
+Inside that cutoff the API returns `422 cutoff`; the secure token is invalidated
+after cancellation.
 ```

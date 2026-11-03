@@ -1,4 +1,5 @@
-// Public clinic discovery & availability API (issue #64, shared core).
+// Public clinic discovery, availability, booking & self-service API
+// (issues #64 and #65, shared core).
 //
 // Read-only, patient-facing, versioned (`/v1/...`) endpoints over the already
 // public catalog data and the server-authoritative availability rules:
@@ -16,28 +17,37 @@
 //                                   exceptions, real service durations and
 //                                   buffers, 2-hour lead, 30-day horizon).
 //
+// Patient appointment routes (issue #65; POST with a JSON body):
+//
+//   * `POST /v1/appointments/booking`    — book a service visit for a patient
+//     contact (doctor + eligible services + available time + contact data)
+//     through `public.book_appointment_idempotent`: the unchanged atomic
+//     availability seam of issue #2/#27/#47 plus Idempotency-Key semantics
+//     (retries replay the committed answer; key reuse with a different
+//     payload is refused). Confirms and returns the readable Booking ID.
+//   * `POST /v1/appointments/lookup`     — appointment self-service view.
+//   * `POST /v1/appointments/cancel`     — terminal cancellation.
+//   * `POST /v1/appointments/reschedule` — move the visit to a new time.
+//     Lookup/cancel/reschedule resolve EXCLUSIVELY through the unguessable
+//     self-service token taken from the request body (never the URL):
+//     `self_service_get` / `self_service_cancel` /
+//     `self_service_reschedule`, which hash the token and join it against
+//     `appointment_access_tokens`. A Booking ID or appointment UUID alone
+//     is never an access credential and is never accepted; their server-side
+//     cutoffs (cancel >3h before start, reschedule until start) are the
+//     RPCs' own verdicts, surfaced as documented conflict/cutoff codes.
+//
 // Safety posture:
-//   * Every DB read runs under the ANON role, so RLS — not this handler —
-//     is what keeps patient records, schedule internals, and unpublished
-//     rows invisible. This boundary additionally narrows every entity to an
-//     explicit field allowlist: no ids, timestamps, publication flags, or
-//     other internal columns ever cross it.
-//   * Responses never contain patient data or appointment history: the
-//     availability queries read no patient contact details (the slots RPC
-//     returns only start instants and Cairo labels), and the catalog tables
-//     carry none.
-//   * Every input (route, method, query names, slugs, array length, date
-//     format/order/size/range) is validated; failures answer machine codes,
-//     never raw database or provider errors.
-//   * Unauthenticated reads are rate-limited server-side through the
-//     bounded `check_public_api_rate_limit` fixed-window counters: one
-//     per anonymous-client bucket and one global bucket (limits overlap,
-//     so neither alone can be bypassed by rotating `x-forwarded-for`).
-//     The limiter RPC is executable by service_role ONLY (anon and
-//     authenticated are revoked at the database), and the function calls
-//     it with its own service-role credential — an anonymous caller can
-//     never invoke the counter directly with arbitrary fresh keys to
-//     bypass the endpoint limits or inflate the table.
+//   * Every DB read/written RPC runs under the ANON role, so RLS — not this
+//     handler — is what keeps patient records, schedule internals, idempotency
+//     claims, and unpublished rows invisible. This boundary additionally
+//     narrows every entity to an explicit field allowlist: no appointment
+//     UUID, phone, notes, timestamps, publication flags, or other internal
+//     columns ever cross it.
+//   * Responses never expose appointment contact details or token material:
+//     the lookup response carries the same minimal fields as the website's
+//     self-service view (never phone or notes), and the raw self-service
+//     token is accepted on the boundary and never echoed back.
 //
 // This module is deliberately dependency-free so it runs under BOTH the Deno
 // edge runtime (see `index.ts`) and Node >= 22 (built-in fetch/Request/
@@ -47,8 +57,9 @@
 //
 // Platform-provided env:
 //   SUPABASE_URL            — the project's PostgREST base.
-//   SUPABASE_ANON_KEY       — used for all catalog/availability reads so RLS
-//                             stays authoritative.
+//   SUPABASE_ANON_KEY       — used for ALL catalog/availability reads and
+//                             the patient appointment RPCs (booking +
+//                             self-service) so RLS stays authoritative.
 //   SUPABASE_SERVICE_ROLE_KEY — used ONLY for the internal rate-limit RPC,
 //                             whose EXECUTE privilege is granted to
 //                             service_role alone; the key is held in this
@@ -115,10 +126,78 @@ export const DEFAULT_RATE_LIMIT = 60;
 export const DEFAULT_RATE_LIMIT_GLOBAL = 600;
 export const DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60;
 
+// --- patient appointment routes (issue #65) ---------------------------------
+
+/** POST-only route table: `/v1/appointments/<action>`. */
+export const APPOINTMENT_ACTIONS = new Set(['booking', 'lookup', 'cancel', 'reschedule']);
+
+export const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
+// A patient-supplied key is an opaque correlation marker, not data: bounded
+// length only (the server hashes it; its content never matters to logic).
+export const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
+
+// JSON request bodies are tiny forms; anything larger is refused before
+// parsing (413).
+export const MAX_BODY_JSON_BYTES = 16384;
+
+// Self-service token: delivered by e-mail as base64url of 32 random bytes
+// (see appointment-confirmation). The boundary accepts only that class of
+// string; the SHA-256 join against `appointment_access_tokens` stays the
+// authoritative resolution inside the RPC.
+export const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,200}$/;
+export const MAX_TOKEN_LENGTH = 200;
+
+export const NAME_PATTERN_MIN = 2;
+export const MAX_NAME_LENGTH = 200;
+export const MAX_PHONE_LENGTH = 32;
+export const MAX_EMAIL_LENGTH = 200;
+export const MAX_NOTES_LENGTH = 1000;
+export const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/;
+
+// ISO-8601 instant with explicit timezone (Z or offset) — the exact shape
+// the availability route returns for its slot `start` values.
+export const INSTANT_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/** Business verdicts of the booking RPC -> safe HTTP statuses. */
+export const BOOKING_VERDICT_STATUSES = {
+  missing_idempotency_key: 400,
+  invalid_idempotency_key: 400,
+  idempotency_key_reuse: 409,
+  invalid_name: 400,
+  invalid_phone: 400,
+  invalid_email: 400,
+  misaligned: 400,
+  conflict: 409,
+  unavailable: 422,
+  no_duration: 422,
+  not_offered: 422,
+  duplicate_service: 422,
+  not_published: 422,
+  too_soon: 422,
+  out_of_range: 422,
+  closed: 422,
+  outside_hours: 422,
+};
+
+/** Business verdicts of the self-service RPCs -> safe HTTP statuses. */
+export const SELF_SERVICE_VERDICT_STATUSES = {
+  not_found: 404,
+  cutoff: 422,
+  unavailable: 422,
+  not_configured: 422,
+  conflict: 409,
+  too_soon: 422,
+  out_of_range: 422,
+  closed: 422,
+  outside_hours: 422,
+  misaligned: 400,
+};
+
 export const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, idempotency-key',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
 };
 
 const json = (body, status = 200, extraHeaders = {}) =>
@@ -143,12 +222,14 @@ export const sha256Hex = async (raw) => {
 /** Any data-layer failure becomes one safe error — never an echo. */
 class BackendUnavailable extends Error {}
 
-/** A validated route/validation verdict with its safe HTTP status. */
+/** A validated route/validation verdict with its safe HTTP status
+ *  (plus optional response headers, e.g. `allow` for 405 answers). */
 class RequestError extends Error {
-  constructor(code, status) {
+  constructor(code, status, headers = {}) {
     super(code);
     this.code = code;
     this.status = status;
+    this.headers = headers;
   }
 }
 
@@ -527,6 +608,256 @@ export function makeHandler(deps = {}) {
     return ok({ doctor, services, from: fromIso, to: toIso, days: dayResults });
   };
 
+  // --- patient appointment routes (issue #65) -------------------------------
+
+  /** JSON body reader with a hard size cap and strict shape. */
+  const readJsonBody = async (req) => {
+    const contentType = (req.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+    if (contentType !== 'application/json') {
+      throw new RequestError('invalid_content_type', 400);
+    }
+    const declared = Number(req.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > MAX_BODY_JSON_BYTES) {
+      throw new RequestError('payload_too_large', 413);
+    }
+    let raw;
+    try {
+      raw = await req.text();
+    } catch {
+      throw new RequestError('invalid_input', 400);
+    }
+    if (new TextEncoder().encode(raw).length > MAX_BODY_JSON_BYTES) {
+      throw new RequestError('payload_too_large', 413);
+    }
+    let body;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      throw new RequestError('invalid_input', 400);
+    }
+    if (!isRecord(body)) throw new RequestError('invalid_input', 400);
+    return body;
+  };
+
+  /** Request-name allowlist: unknown body fields are client errors, never
+   *  ignored input (same doctrine as the availability query params). */
+  const checkBodyFields = (body, allowed) => {
+    const allowedSet = new Set(allowed);
+    const unexpected = Object.keys(body).find((n) => !allowedSet.has(n));
+    if (unexpected !== undefined) throw new RequestError('unknown_field', 400);
+  };
+
+  const requireString = (body, field, { pattern = null, min = 1, max }) => {
+    const value = body[field];
+    if (typeof value !== 'string') throw new RequestError('invalid_input', 400);
+    const trimmed = value.trim();
+    if (trimmed.length < min || trimmed.length > max) {
+      throw new RequestError('invalid_input', 400);
+    }
+    if (pattern && !pattern.test(trimmed)) {
+      throw new RequestError('invalid_input', 400);
+    }
+    return trimmed;
+  };
+
+  /** A start time: the ISO instant shape the availability route answers. */
+  const requireInstant = (body, field = 'start') => {
+    const value = requireString(body, field, { max: 40 });
+    if (!INSTANT_PATTERN.test(value) || !Number.isFinite(Date.parse(value))) {
+      throw new RequestError('invalid_input', 400);
+    }
+    return value;
+  };
+
+  const requireServices = (body) => {
+    const services = body['services'];
+    if (!Array.isArray(services) || services.length < 1
+      || services.length > MAX_SERVICES_PER_QUERY) {
+      throw new RequestError('invalid_input', 400);
+    }
+    if (services.some((s) => !SERVICE_SLUG_PATTERN.test(String(s)))) {
+      throw new RequestError('invalid_input', 400);
+    }
+    return services.map((s) => String(s));
+  };
+
+  const requireToken = (body) =>
+    requireString(body, 'token', { pattern: TOKEN_PATTERN, max: MAX_TOKEN_LENGTH });
+
+  /** Envelope for the patient appointment routes. */
+  const okData = (data) => ({ ok: true, code: null, data });
+
+  const requireIdempotencyKey = (req) => {
+    const value = req.headers.get(IDEMPOTENCY_KEY_HEADER);
+    if (value === null || value.trim().length === 0) {
+      throw new RequestError('missing_idempotency_key', 400);
+    }
+    const trimmed = value.trim();
+    if (trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+      throw new RequestError('invalid_idempotency_key', 400);
+    }
+    return trimmed;
+  };
+
+  /** Best-effort reuse of the existing secure-link delivery flow. Email is
+   *  optional and its failure must never undo an already committed booking.
+   *  The confirmation function owns token generation/storage and never
+   *  returns the raw token to this API. */
+  const sendConfirmationEmail = async (appointmentId) => {
+    try {
+      await fetchImpl(`${String(env.SUPABASE_URL).replace(/\/+$/, '')}/functions/v1/appointment-confirmation`, {
+        method: 'POST',
+        headers: anonHeaders(),
+        body: JSON.stringify({ appointmentId }),
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      // Booking is committed already. The clinic can contact the patient
+      // manually when e-mail delivery is unavailable.
+    }
+  };
+
+  /** A booking: valid doctor, eligible selected services, patient contact
+   *  data, and an available time, reserved atomically through the UNCHANGED
+   *  `book_appointment` seam. The Idempotency-Key (header) makes retries
+   *  replay the committed answer instead of creating duplicate appointments,
+   *  and refuses key reuse with a different payload. The response carries
+   *  the readable Booking ID — never the appointment UUID, the token
+   *  material, or any contact data. */
+  const handleBooking = async (req) => {
+    const body = await readJsonBody(req);
+    checkBodyFields(body, ['doctor', 'services', 'start', 'full_name', 'phone', 'email', 'notes']);
+
+    const doctor = requireString(body, 'doctor', {
+      pattern: DOCTOR_SLUG_PATTERN, min: 1, max: 128,
+    });
+    const services = requireServices(body);
+    const start = requireInstant(body);
+    const fullName = requireString(body, 'full_name', { min: NAME_PATTERN_MIN, max: MAX_NAME_LENGTH });
+    const phone = requireString(body, 'phone', { min: 6, max: MAX_PHONE_LENGTH });
+    let email = null;
+    if (body['email'] !== undefined && body['email'] !== null) {
+      email = requireString(body, 'email', { pattern: EMAIL_PATTERN, max: MAX_EMAIL_LENGTH });
+    }
+    let notes = null;
+    if (body['notes'] !== undefined && body['notes'] !== null) {
+      notes = requireString(body, 'notes', { max: MAX_NOTES_LENGTH });
+    }
+    const idempotencyKey = requireIdempotencyKey(req);
+
+    const result = await restRpc('book_appointment_idempotent', {
+      p_idempotency_key: idempotencyKey,
+      p_doctor: doctor,
+      p_services: services,
+      p_start: start,
+      p_full_name: fullName,
+      p_phone: phone,
+      p_email: email,
+      p_notes: notes,
+    });
+
+    if (result.ok === true) {
+      const reference = result.booking_reference;
+      // The readable Booking ID is the confirmation surface: only this and
+      // the replay marker cross the boundary (never the appointment UUID).
+      if (typeof reference !== 'string'
+        || !/^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$/.test(reference)
+        || typeof result.id !== 'string'
+        || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(result.id)
+        || typeof result.replayed !== 'boolean') {
+        throw new BackendUnavailable('booking verdict');
+      }
+      if (email) await sendConfirmationEmail(result.id);
+      return okData({ booking_reference: reference, replayed: result.replayed });
+    }
+    // Business verdict (conflict, cutoff, validation, key reuse, ...).
+    const status = BOOKING_VERDICT_STATUSES[result.code];
+    if (typeof result.code !== 'string' || status === undefined) {
+      throw new BackendUnavailable('booking verdict');
+    }
+    throw new RequestError(result.code, status);
+  };
+
+  /** Lookup response allowlist: exactly the website's own self-service view
+   *  fields, minus the appointment UUID (which never crosses this public
+   *  boundary) — and never phone, notes, or token material. */
+  const APPOINTMENT_RESPONSE_FIELDS = [
+    'booking_reference', 'status', 'patient_name',
+    'doctor_slug', 'doctor', 'doctor_l10n',
+    'services', 'service_slug', 'service', 'service_l10n',
+    'starts_at', 'local_date', 'local_time',
+    'editable', 'cancellable',
+  ];
+  const SELF_SERVICE_ITEM_FIELDS = [
+    'service', 'service_l10n', 'duration_minutes', 'buffer_minutes',
+  ];
+
+  const narrowAppointment = (appointment) => {
+    if (!isRecord(appointment)) throw new BackendUnavailable('appointment shape');
+    const narrowed = pickFields(appointment, APPOINTMENT_RESPONSE_FIELDS);
+    // The per-service items are narrowed again: only service + localized name
+    // + duration/buffer are presentational data.
+    if (Array.isArray(narrowed.services)) {
+      narrowed.services = narrowed.services.map((item) => {
+        const isPlain = isRecord(item) && typeof item.service === 'string' && item.service.length <= 200;
+        if (!isPlain) throw new BackendUnavailable('appointment item shape');
+        return pickFields(item, SELF_SERVICE_ITEM_FIELDS);
+      });
+    }
+    return narrowed;
+  };
+
+  /** Business-verdict mapping shared by lookup/cancel/reschedule. */
+  const throwSelfServiceVerdict = (code) => {
+    const status = SELF_SERVICE_VERDICT_STATUSES[code];
+    if (typeof code !== 'string' || status === undefined) {
+      throw new BackendUnavailable('self-service verdict');
+    }
+    throw new RequestError(code, status);
+  };
+
+  /** Read the appointment through the secure self-service token. ONLY the
+   *  unguessable token from the body authorizes this: the RPC resolves the
+   *  SHA-256 hash against `appointment_access_tokens`, so a Booking ID or
+   *  appointment UUID supplied as the token simply answers not_found —
+   *  there is no lookup-by-reference seam at all. */
+  const handleSelfServiceLookup = async (req) => {
+    const body = await readJsonBody(req);
+    checkBodyFields(body, ['token']);
+    const token = requireToken(body);
+    const result = await restRpc('self_service_get', { p_token: token });
+    if (result.ok !== true) throwSelfServiceVerdict(result.code);
+    return okData({ appointment: narrowAppointment(result.appointment) });
+  };
+
+  /** Cancellation through the token; the server-side >3-hour cutoff lives
+   *  in the RPC and answers `cutoff` (422) when it no longer permits this. */
+  const handleSelfServiceCancel = async (req) => {
+    const body = await readJsonBody(req);
+    checkBodyFields(body, ['token']);
+    const token = requireToken(body);
+    const result = await restRpc('self_service_cancel', { p_token: token });
+    if (result.ok !== true) throwSelfServiceVerdict(result.code);
+    return okData({ cancelled: true });
+  };
+
+  /** Reschedule through the token; the RPC re-checks the published schedule,
+   *  the 2-hour lead / 30-day horizon and overlap atomically, and keeps its
+   *  own looser cutoff (until the visit starts) — surfaced as documented
+   *  conflict/cutoff codes, never lost. */
+  const handleSelfServiceReschedule = async (req) => {
+    const body = await readJsonBody(req);
+    checkBodyFields(body, ['token', 'start']);
+    const token = requireToken(body);
+    const start = requireInstant(body);
+    const result = await restRpc('self_service_reschedule', {
+      p_token: token,
+      p_start: start,
+    });
+    if (result.ok !== true) throwSelfServiceVerdict(result.code);
+    return okData({ rescheduled: true });
+  };
+
   // --- routing -------------------------------------------------------------
 
   /** Cheap path-shape validation, answered BEFORE the rate limiter so a
@@ -553,12 +884,16 @@ export function makeHandler(deps = {}) {
     availability: (segments, searchParams) => handleAvailability(searchParams),
   };
 
+  const appointmentExecutors = {
+    booking: handleBooking,
+    lookup: handleSelfServiceLookup,
+    cancel: handleSelfServiceCancel,
+    reschedule: handleSelfServiceReschedule,
+  };
+
   return async function handler(req) {
     if (req.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: { ...corsHeaders } });
-    }
-    if (req.method !== 'GET') {
-      return errorJson('method_not_allowed', 405, { allow: 'GET, OPTIONS' });
     }
     if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY || !env.SUPABASE_SERVICE_ROLE_KEY) {
       return errorJson('backend_not_configured', 503);
@@ -582,8 +917,32 @@ export function makeHandler(deps = {}) {
       const segments = routePath.split('/').filter((s) => s.length > 0);
       if (segments.length === 0) throw new RequestError('not_found', 404);
 
+      // Patient appointment routes (issue #65): POST-only, exact action.
+      if (segments[0] === 'appointments') {
+        const action = segments[1];
+        if (segments.length !== 2 || !APPOINTMENT_ACTIONS.has(action)) {
+          throw new RequestError('not_found', 404);
+        }
+        if (req.method !== 'POST') {
+          throw new RequestError('method_not_allowed', 405, { allow: 'POST, OPTIONS' });
+        }
+
+        // Rate limit BEFORE reading a body or touching any data. Malformed
+        // requests count too: a validation failure must never be a free way
+        // to bypass the bounded counters.
+        const verdict = await checkRateLimit(req.headers.get('x-forwarded-for'));
+        if (!verdict.allowed) return rateLimitRefusalResponse(verdict);
+
+        const result = await appointmentExecutors[action](req);
+        return json(result, 200, rateLimitSuccessHeaders(verdict));
+      }
+
+      // Read-only discovery/availability routes (issue #64): GET-only.
       const validator = routeValidators[segments[0]];
       if (!validator || !validator(segments)) throw new RequestError('not_found', 404);
+      if (req.method !== 'GET') {
+        throw new RequestError('method_not_allowed', 405, { allow: 'GET, OPTIONS' });
+      }
 
       // Rate limit BEFORE fetching data (and before producing expensive
       // listings). Malformed requests count too: a validation failure must
@@ -595,7 +954,7 @@ export function makeHandler(deps = {}) {
       return json(result, 200, rateLimitSuccessHeaders(verdict));
     } catch (problem) {
       if (problem instanceof RequestError) {
-        return errorJson(problem.code, problem.status);
+        return errorJson(problem.code, problem.status, problem.headers);
       }
       if (problem instanceof BackendUnavailable) {
         return errorJson('unavailable', 503);
