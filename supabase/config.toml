@@ -4,6 +4,9 @@
 # working directory name when running `supabase init`.
 project_id = "DEPI_Graduation"
 
+[functions.staff-patient-api]
+verify_jwt = true
+
 [api]
 enabled = true
 # Port to use for the API URL.

@@ -1,4 +1,4 @@
-# curl examples — public clinic API (issues #64 and #65)
+# curl examples — clinic APIs (issues #64-#66)
 
 Base URL on a local stack (edge functions are served when the API is up):
 
@@ -339,4 +339,79 @@ curl -sS "$BASE/v1/appointments/cancel" \
 Cancellation is allowed only more than three hours before the appointment.
 Inside that cutoff the API returns `422 cutoff`; the secure token is invalidated
 after cancellation.
+
+## Staff patient records (issue #66)
+
+Base URL: `https://<project-ref>.supabase.co/functions/v1/staff-patient-api`.
+For a local stack use `http://127.0.0.1:54321/functions/v1/staff-patient-api`.
+Set `STAFF_BASE` to the selected URL, `SUPABASE_ANON_KEY` to the project anon
+key, and `STAFF_ACCESS_TOKEN` to the signed-in staff user's Supabase access
+token.
+Every route requires a Supabase access token belonging to an active
+receptionist or clinic administrator. Use the project anon key as `apikey` and
+the user's access token as the bearer token; never use a service-role key from
+the client. `401 unauthorized` means the token is missing/invalid, and
+`403 forbidden` means the authenticated account is not active staff.
+
+### GET /v1/staff/patients — search
+
+Search name, phone digits, e-mail, or partial Patient ID. A minimum of two
+characters is required. Page size is 1–50 (default 20); offset is capped at
+10,000. Results include booking-profile fields only.
+
+```sh
+curl -sS "$STAFF_BASE/v1/staff/patients?query=ABC&limit=20&offset=0" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN"
 ```
+
+The response is `{ "data": { "items": [], "total": 0, "limit": 20, "offset": 0 } }`.
+When multiple records match, the client must let staff select a record; search
+does not merge or select records automatically. Errors include `400
+invalid_query`, `400 invalid_pagination`, `401 unauthorized`, `403 forbidden`,
+and `503 backend_unavailable`.
+
+### POST /v1/staff/patients — create
+
+```sh
+curl -sS "$STAFF_BASE/v1/staff/patients" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"full_name":"Sara Example","phone":"0123456789","email":"sara@example.com"}'
+```
+
+Returns `201` and the new patient profile. Existing phone/e-mail matches return
+`409 duplicate_contact` so staff can review the matching records instead of
+creating a duplicate. Invalid fields return `422`; unsupported fields return
+`400 unknown_field`.
+
+### GET /v1/staff/patients/{patientId} — read profile
+
+```sh
+curl -sS "$STAFF_BASE/v1/staff/patients/a4ea0d63-208f-40a8-9e75-1611f659c5ae" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN"
+```
+
+Returns only Patient ID, name, phone, e-mail, date of birth, gender, and record
+timestamps; it never returns notes, contact history, appointments, or clinical
+data. A missing UUID returns `404 not_found`.
+
+### PATCH /v1/staff/patients/{patientId} — update profile
+
+Send only changed fields from `full_name`, `phone`, `email`, `date_of_birth`,
+and `gender`:
+
+```sh
+curl -sS "$STAFF_BASE/v1/staff/patients/a4ea0d63-208f-40a8-9e75-1611f659c5ae" -X PATCH \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"phone":"0123456789","email":null}'
+```
+
+Returns the updated allowlisted profile. Errors include `400 unknown_field` or
+`empty_update`, `401 unauthorized`, `403 forbidden`, `404 not_found`, and
+`422 invalid_name`, `invalid_phone`, `invalid_email`, `invalid_date_of_birth`,
+or `invalid_gender`.
