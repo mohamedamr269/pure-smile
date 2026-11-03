@@ -2,7 +2,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { useEffect, useState } from 'react';
 import { Menu, X, Phone, Calendar } from 'lucide-react';
 import { navLinks, clinicInfo, phoneLink } from '../data/clinic';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 export default function Navbar() {
   const [isOpen, setIsOpen] = useState(false);

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, Loader2, RefreshCw } from 'lucide-react';
-import { bilingual, useLanguage } from '../lib/language';
+import { bilingual, useLanguage } from '../lib/language-context';
 import { fetchBookingCatalog, type Catalog } from '../lib/onlineBooking';
 import { cairoDateInputValue, currentCairoMonthStart, exportClinicAnalytics, fetchClinicAnalytics, type ClinicAnalytics } from '../lib/clinicOperations';
 import { LatestRequest } from '../lib/latestRequest';

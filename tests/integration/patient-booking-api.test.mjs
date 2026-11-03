@@ -125,6 +125,8 @@ const snapshotState = async () => {
 };
 
 let bookingSlot = null; // chosen available instant string (Z ISO)
+let selfServiceBookingSlot = null;
+let bookingDay = null;
 const IDEM_KEY = `it-${RUN_TAG}-1`;
 
 /** A shared, still-open rate-limit window from earlier requests in the run
@@ -141,6 +143,8 @@ const availabilityWithPatience = async (path) => {
 describeHelper('patient booking & self-service API (issue #65, isolated Supabase)', () => {
   before(async () => {
     service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const rateLimitReset = await service.from('public_api_rate_limits').delete().not('client_key', 'is', null);
+    assert.ifError(rateLimitReset.error);
     snapshot = await snapshotState();
     if (!snapshot.doctorRow) {
       // The fixture doctor is not part of this suite's contract to create
@@ -182,16 +186,23 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     );
     assert.equal(availability.status, 200, 'the availability route must serve the fixture');
     const minInstant = Date.now() + 3 * 60 * 60 * 1000; // booking lead is 2h; keep 3h of margin
-    outer:
     for (const day of availability.body.data.days) {
       for (const slot of day.slots ?? []) {
         if (day.code === null && Date.parse(slot.start) > minInstant) {
-          bookingSlot = slot.start;
-          break outer;
+          if (!bookingSlot) {
+            bookingSlot = slot.start;
+            bookingDay = day.date;
+          }
+          else if (day.date !== bookingDay) {
+            selfServiceBookingSlot = slot.start;
+            break;
+          }
         }
       }
+      if (selfServiceBookingSlot) break;
     }
     assert.ok(bookingSlot, 'the fixture schedule must offer a bookable future slot');
+    assert.ok(selfServiceBookingSlot, 'the fixture schedule must offer another day for self-service');
   });
 
   after(async () => {
@@ -420,7 +431,7 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     const { body: booked } = await bookViaApi({
       doctor: DOCTOR,
       services: [SERVICE],
-      start: bookingSlot,
+      start: selfServiceBookingSlot,
       full_name: `مريض اختبار ${RUN_TAG}`,
       phone: phoneFor('c'),
       email: `pt-c-${RUN_TAG}@clinic-test.local`,
@@ -484,7 +495,11 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.equal(new Date(moved.data.starts_at).toISOString(), new Date(targetSlot.start).toISOString());
     // The lookup token keeps its authority and shows the new instant.
     const lookupAfter = await apiCall('/appointments/lookup', { body: { token: rawToken } });
-    assert.equal(lookupAfter.body.data.appointment.starts_at, new Date(targetSlot.start).toISOString());
+    assert.equal(
+      Date.parse(lookupAfter.body.data.appointment.starts_at),
+      Date.parse(targetSlot.start),
+      'self-service lookup returns the same instant regardless of optional millisecond formatting',
+    );
 
     // Cutoff + conflict still surface from the server rules: moving to the
     // booked original slot's busy start of ANOTHER visit conflicts (already

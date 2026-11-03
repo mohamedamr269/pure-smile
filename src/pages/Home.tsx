@@ -20,7 +20,7 @@ import {
   phoneLink,
 } from '../data/clinic';
 import CTASection from '../components/CTASection';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 export default function Home() {
   const { language } = useLanguage();

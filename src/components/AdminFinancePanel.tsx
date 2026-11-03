@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2, Pencil, Plus, Save, X } from 'lucide-react';
-import { bilingual, useLanguage } from '../lib/language';
+import { bilingual, useLanguage } from '../lib/language-context';
 import { fetchClinicFinanceEntries, saveClinicFinanceEntry, type ClinicFinanceEntry } from '../lib/clinicOperations';
 
 type Draft = {

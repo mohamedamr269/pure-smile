@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, RefreshCw } from 'lucide-react';
-import { bilingual, useLanguage } from '../lib/language';
+import { bilingual, useLanguage } from '../lib/language-context';
 import { fetchBookingCatalog, searchPatientRecords, type Catalog, type PatientRecord } from '../lib/onlineBooking';
 import {
   createStaffWaitlistRequest, fetchStaffWaitlist, markStaffWaitlistBooked,

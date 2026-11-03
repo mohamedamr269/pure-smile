@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2, Save } from 'lucide-react';
-import { bilingual, useLanguage } from '../lib/language';
+import { bilingual, useLanguage } from '../lib/language-context';
 import {
   addPatientAdminNote,
   addPatientContactLog,

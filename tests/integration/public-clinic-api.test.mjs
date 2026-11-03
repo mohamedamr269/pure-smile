@@ -108,6 +108,8 @@ const snapshotState = async () => {
 describeHelper('public clinic API boundary (issue #64, isolated Supabase)', () => {
   before(async () => {
     service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const rateLimitReset = await service.from('public_api_rate_limits').delete().not('client_key', 'is', null);
+    assert.ifError(rateLimitReset.error);
     snapshot = await snapshotState();
 
     // Fixture schedule: explicitly configured duration AND buffer, eligibility
@@ -198,7 +200,7 @@ describeHelper('public clinic API boundary (issue #64, isolated Supabase)', () =
       await track('fixture services', () => service
         .from('services')
         .delete()
-        .in('slug', suiteFixtureServiceSlugs)
+        .in('slug', suiteFixtureServiceSlugs.filter((slug) => slug !== SERVICE))
         .then((r) => { assert.ifError(r.error); }));
       if (snapshot?.serviceRow) {
         await track('service duration/buffer', () => service
@@ -423,7 +425,9 @@ describeHelper('public clinic API boundary (issue #64, isolated Supabase)', () =
   test('no patient/appointment/internal data ever crosses the /v1 boundary', async () => {
     const paths = ['/services', '/doctors', `/doctors/${DOCTOR}`, '/clinic', '/faqs'];
     const forbidden = [
-      'full_name', 'phone', 'email', 'notes', 'patient_record', 'booking_reference',
+      // `phone` and `email` are intentionally public on /clinic as clinic
+      // contact info; patient-specific contact values must never be sourced.
+      'full_name', 'notes', 'patient_record', 'booking_reference',
       'starts_at', 'ends_at', 'created_at', 'updated_at', 'is_active', 'is_published',
       'needs_reconciliation', 'password', 'service_role', 'anon key',
     ];

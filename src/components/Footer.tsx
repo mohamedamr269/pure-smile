@@ -12,7 +12,7 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { clinicInfo, navLinks, whatsappLink, phoneLink } from '../data/clinic';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 export default function Footer() {
   const { language } = useLanguage();

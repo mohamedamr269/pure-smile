@@ -647,15 +647,15 @@ export function makeHandler(deps = {}) {
     if (unexpected !== undefined) throw new RequestError('unknown_field', 400);
   };
 
-  const requireString = (body, field, { pattern = null, min = 1, max }) => {
+  const requireString = (body, field, { pattern = null, min = 1, max, errorCode = 'invalid_input' }) => {
     const value = body[field];
-    if (typeof value !== 'string') throw new RequestError('invalid_input', 400);
+    if (typeof value !== 'string') throw new RequestError(errorCode, 400);
     const trimmed = value.trim();
     if (trimmed.length < min || trimmed.length > max) {
-      throw new RequestError('invalid_input', 400);
+      throw new RequestError(errorCode, 400);
     }
     if (pattern && !pattern.test(trimmed)) {
-      throw new RequestError('invalid_input', 400);
+      throw new RequestError(errorCode, 400);
     }
     return trimmed;
   };
@@ -733,11 +733,17 @@ export function makeHandler(deps = {}) {
     });
     const services = requireServices(body);
     const start = requireInstant(body);
-    const fullName = requireString(body, 'full_name', { min: NAME_PATTERN_MIN, max: MAX_NAME_LENGTH });
-    const phone = requireString(body, 'phone', { min: 6, max: MAX_PHONE_LENGTH });
+    const fullName = requireString(body, 'full_name', {
+      min: NAME_PATTERN_MIN, max: MAX_NAME_LENGTH, errorCode: 'invalid_name',
+    });
+    const phone = requireString(body, 'phone', {
+      min: 6, max: MAX_PHONE_LENGTH, errorCode: 'invalid_phone',
+    });
     let email = null;
     if (body['email'] !== undefined && body['email'] !== null) {
-      email = requireString(body, 'email', { pattern: EMAIL_PATTERN, max: MAX_EMAIL_LENGTH });
+      email = requireString(body, 'email', {
+        pattern: EMAIL_PATTERN, max: MAX_EMAIL_LENGTH, errorCode: 'invalid_email',
+      });
     }
     let notes = null;
     if (body['notes'] !== undefined && body['notes'] !== null) {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import PatientRecordMatchCandidates from './PatientRecordMatchCandidates';
 import { usePatientRecordMatches } from '../hooks/usePatientRecordMatches';
-import { bilingual, useLanguage } from '../lib/language';
+import { bilingual, useLanguage } from '../lib/language-context';
 import {
   addCairoDays,
   bookingCodeMessage,

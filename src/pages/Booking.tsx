@@ -16,7 +16,7 @@ import {
 import { doctors as staticDoctors, whatsappLink, clinicInfo } from '../data/clinic';
 import { isDemoMode } from '../lib/supabase';
 import PageHero from '../components/PageHero';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 import {
   fetchBookingCatalog,
   fetchSlots,
