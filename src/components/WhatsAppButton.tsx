@@ -1,6 +1,6 @@
 import { MessageCircle } from 'lucide-react';
 import { whatsappLink } from '../data/clinic';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 export default function WhatsAppButton() {
   const { language } = useLanguage();

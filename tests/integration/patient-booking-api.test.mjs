@@ -1,0 +1,633 @@
+// API-boundary integration tests for the patient booking & secure
+// self-service Edge Function routes (issue #65).
+//
+// They exercise the DEPLOYED HTTP surface of `public-clinic-api`
+// (POST /functions/v1/public-clinic-api/v1/appointments/{booking,lookup,
+// cancel,reschedule}) against an ISOLATED local Supabase stack with the real
+// Postgres rules: the idempotent booking RPC on top of the UNCHANGED atomic
+// availability seam, the self-service token-only RPCs, and their
+// server-side cutoffs.
+//
+// STATE-PRESERVATION CONTRACT (same pattern as the public clinic API and
+// booking suites): fixture schedule values it may change (service
+// duration/buffer, doctor eligibility, weekly hours, schedule exceptions)
+// are SNAPSHOTTED before and restored after — row-addressed, never bulk
+// wipes. Appointments, patient records, tokens, and the idempotency claims
+// it creates are per-run tagged (unique phone prefix / run tag) and REMOVED
+// in `after()`; the idempotency rows cascade with their appointments.
+//
+// Configuration (environment variables):
+//   SUPABASE_TEST_URL          - e.g. http://127.0.0.1:54321 (from `supabase start`)
+//   SUPABASE_TEST_SERVICE_KEY  - that stack's service_role key
+//   SUPABASE_TEST_ANON_KEY     - that stack's anon key
+//
+// If not configured, every test is SKIPPED (reported as skipped, never a
+// pass) plus one explicit unavailability failure at the end, mirroring the
+// other suites' honest-reporting contract. The Supabase API URL must be
+// loopback; a hosted project is never driven by these tests.
+
+import { test, describe, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createClient } from '@supabase/supabase-js';
+import crypto from 'node:crypto';
+
+const URL = process.env.SUPABASE_TEST_URL;
+const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
+const ANON_KEY = process.env.SUPABASE_TEST_ANON_KEY;
+
+const stackHost = (() => {
+  try {
+    return new globalThis.URL(URL ?? 'about:blank').hostname;
+  } catch {
+    return 'invalid';
+  }
+})();
+// Guard: this suite only drives the ISOLATED local stack, never a hosted one.
+const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(stackHost);
+const tested = Boolean(URL && SERVICE_KEY && ANON_KEY) && loopback;
+
+const describeHelper = tested ? describe : describe.skip;
+
+const RUN_TAG = crypto.randomBytes(6).toString('hex');
+const FUNCTION_BASE = `${URL}/functions/v1/public-clinic-api/v1`;
+
+const DOCTOR = 'dr-mariam-ahmed';
+const SERVICE = 'teeth-cleaning';
+
+// Per-run unique patient identities: the run-tagged phone prefix means the
+// patient records this suite creates (through the real booking RPC) are
+// trivially its own and are removed in after().
+const PHONE_PREFIX = '+20100';
+const phoneFor = (n) => `${PHONE_PREFIX}${n}${RUN_TAG.slice(0, 6)}`;
+
+const CAIRO_TZ = 'Africa/Cairo';
+const cairoToday = () =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: CAIRO_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+
+const addDays = (isoDate, n) => {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + n);
+  return dt.toISOString().split('T')[0];
+};
+
+/** POST (or GET) against the deployed function with the stack's anon key
+ *  sent the way the gateway expects (Bearer). */
+const apiCall = async (pathSuffix, { method = 'POST', body, headers = {} } = {}) => {
+  const response = await globalThis.fetch(`${FUNCTION_BASE}${pathSuffix}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${ANON_KEY}`,
+      'content-type': 'application/json',
+      ...headers,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { parsed = { __raw: text }; }
+  return { status: response.status, headers: response.headers, body: parsed };
+};
+
+const bookViaApi = async (payload, idempotencyKey) =>
+  apiCall('/appointments/booking', {
+    body: payload,
+    headers: { 'idempotency-key': idempotencyKey },
+  });
+
+let service; // service-role client: snapshot/restore + this suite's own rows only
+
+// Exact pre-suite state of everything the fixtures may touch.
+let snapshot = null;
+const suiteExceptionDates = new Set();
+const createdAppointmentIds = [];
+const createdPatientIds = [];
+const suiteFixtureServiceSlugs = [];
+
+const snapshotState = async () => {
+  const [svc, doctors, elig, weekly, exc] = await Promise.all([
+    service.from('services').select('slug, duration_minutes, buffer_minutes').eq('slug', SERVICE).maybeSingle(),
+    service.from('doctors').select('slug').eq('slug', DOCTOR).maybeSingle(),
+    service.from('doctor_services').select('*').eq('doctor_slug', DOCTOR),
+    service.from('doctor_weekly_hours').select('*').eq('doctor_slug', DOCTOR),
+    service.from('schedule_exceptions').select('*').eq('doctor_slug', DOCTOR),
+  ]);
+  for (const r of [svc, doctors, elig, weekly, exc]) assert.ifError(r.error);
+  return {
+    serviceRow: svc.data,
+    doctorRow: doctors.data,
+    eligibility: elig.data ?? [],
+    weeklyHours: weekly.data ?? [],
+    exceptions: exc.data ?? [],
+  };
+};
+
+let bookingSlot = null; // chosen available instant string (Z ISO)
+let selfServiceBookingSlot = null;
+let bookingDay = null;
+const IDEM_KEY = `it-${RUN_TAG}-1`;
+
+/** A shared, still-open rate-limit window from earlier requests in the run
+ *  is waited out with bounded patience, never bypassed. */
+const availabilityWithPatience = async (path) => {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const res = await apiCall(path, { method: 'GET' });
+    if (res.status !== 429) return res;
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  return apiCall(path, { method: 'GET' });
+};
+
+describeHelper('patient booking & self-service API (issue #65, isolated Supabase)', () => {
+  before(async () => {
+    service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const rateLimitReset = await service.from('public_api_rate_limits').delete().not('client_key', 'is', null);
+    assert.ifError(rateLimitReset.error);
+    snapshot = await snapshotState();
+    if (!snapshot.doctorRow) {
+      // The fixture doctor is not part of this suite's contract to create
+      // (it belongs to the project seed); without it the suite cannot be
+      // faithful to the deployed surface.
+      throw new Error(`fixture doctor '${DOCTOR}' missing on the local stack`);
+    }
+
+    // Fixture schedule: explicitly configured duration AND buffer, eligibility
+    // for the fixture doctor, and a full-day weekly window on every weekday.
+    const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10 }).eq('slug', SERVICE);
+    assert.ifError(upd.error);
+    suiteFixtureServiceSlugs.push(SERVICE);
+    const elig = await service.from('doctor_services').upsert(
+      { doctor_slug: DOCTOR, service_slug: SERVICE },
+      { ignoreDuplicates: true, onConflict: 'doctor_slug,service_slug' },
+    );
+    assert.ifError(elig.error);
+    const weekly = [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
+      doctor_slug: DOCTOR, weekday, starts_at_local: '06:00:00', ends_at_local: '23:59:00',
+    }));
+    for (const row of weekly) {
+      const alreadyInstalled = (snapshot?.weeklyHours ?? []).some(
+        (w) => w.doctor_slug === row.doctor_slug && w.weekday === row.weekday
+          && w.starts_at_local === row.starts_at_local && w.ends_at_local === row.ends_at_local,
+      );
+      if (!alreadyInstalled) {
+        const ins = await service.from('doctor_weekly_hours').insert(row);
+        assert.ifError(ins.error);
+      }
+    }
+
+    // Pick a real, strictly-future bookable start through the availability
+    // route itself: the booking tests anchor on server-authoritative slots.
+    const from = addDays(cairoToday(), 1);
+    const to = addDays(cairoToday(), 3);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    assert.equal(availability.status, 200, 'the availability route must serve the fixture');
+    const minInstant = Date.now() + 3 * 60 * 60 * 1000; // booking lead is 2h; keep 3h of margin
+    for (const day of availability.body.data.days) {
+      for (const slot of day.slots ?? []) {
+        if (day.code === null && Date.parse(slot.start) > minInstant) {
+          if (!bookingSlot) {
+            bookingSlot = slot.start;
+            bookingDay = day.date;
+          }
+          else if (day.date !== bookingDay) {
+            selfServiceBookingSlot = slot.start;
+            break;
+          }
+        }
+      }
+      if (selfServiceBookingSlot) break;
+    }
+    assert.ok(bookingSlot, 'the fixture schedule must offer a bookable future slot');
+    assert.ok(selfServiceBookingSlot, 'the fixture schedule must offer another day for self-service');
+  });
+
+  after(async () => {
+    const suiteErrors = [];
+    const track = async (name, fn) => {
+      try { await fn(); } catch (e) { suiteErrors.push(`${name}: ${e?.message ?? e}`); }
+    };
+    if (service) {
+      // Order: suite rows first (tokens cascade with appointments), then
+      // schedule/snapshot restoration, then schedule exceptions.
+      await track('suite appointments/patients', async () => {
+        if (createdAppointmentIds.length > 0) {
+          // appointment_access_tokens and booking idempotency rows cascade.
+          const del = await service.from('appointments').delete().in('id', createdAppointmentIds);
+          assert.ifError(del.error);
+        }
+        if (createdPatientIds.length > 0) {
+          const del = await service.from('patient_records').delete().in('id', createdPatientIds);
+          assert.ifError(del.error);
+        }
+      });
+      await track('exceptions', async () => {
+        // Only close-critical suite-created exceptions (not expected to exist).
+        if (suiteExceptionDates.size === 0) return;
+        const keep = new Set((snapshot?.exceptions ?? []).map((r) => r.id));
+        const current = await service.from('schedule_exceptions').select('id')
+          .eq('doctor_slug', DOCTOR).in('exception_date', [...suiteExceptionDates]);
+        assert.ifError(current.error);
+        const removeIds = (current.data ?? []).map((r) => r.id).filter((id) => !keep.has(id));
+        if (removeIds.length > 0) {
+          const del = await service.from('schedule_exceptions').delete().in('id', removeIds);
+          assert.ifError(del.error);
+        }
+      });
+      await track('weekly hours', async () => {
+        const keep = new Set((snapshot?.weeklyHours ?? []).map((r) => r.id));
+        const current = await service.from('doctor_weekly_hours').select('id').eq('doctor_slug', DOCTOR);
+        assert.ifError(current.error);
+        const removeIds = (current.data ?? []).map((r) => r.id).filter((id) => !keep.has(id));
+        if (removeIds.length > 0) {
+          const del = await service.from('doctor_weekly_hours').delete().in('id', removeIds);
+          assert.ifError(del.error);
+        }
+      });
+      await track('eligibility', async () => {
+        const prior = new Set((snapshot?.eligibility ?? []).map((r) => `${r.doctor_slug}|${r.service_slug}`));
+        const current = await service.from('doctor_services').select('doctor_slug, service_slug').eq('doctor_slug', DOCTOR);
+        assert.ifError(current.error);
+        const toRemove = (current.data ?? []).filter((r) => !prior.has(`${r.doctor_slug}|${r.service_slug}`));
+        for (const pair of toRemove) {
+          const del = await service.from('doctor_services').delete()
+            .match({ doctor_slug: pair.doctor_slug, service_slug: pair.service_slug });
+          assert.ifError(del.error);
+        }
+      });
+      await track('fixture services', () => service
+        .from('services')
+        .delete()
+        .in('slug', suiteFixtureServiceSlugs.filter((s) => s !== SERVICE))
+        .then((r) => { assert.ifError(r.error); }));
+      if (snapshot?.serviceRow) {
+        await track('service duration/buffer', () => service
+          .from('services')
+          .update({
+            duration_minutes: snapshot.serviceRow.duration_minutes,
+            buffer_minutes: snapshot.serviceRow.buffer_minutes,
+          })
+          .eq('slug', SERVICE)
+          .then((r) => { assert.ifError(r.error); }));
+      }
+    }
+    if (suiteErrors.length > 0) {
+      console.error(`[patient booking api tests] restoration problems (run tag ${RUN_TAG}):`, suiteErrors);
+    }
+  });
+
+  const trackCreatedRows = async (bookingReference) => {
+    const row = await service.from('appointments').select('id, patient_record_id, booking_reference, doctor, status')
+      .eq('booking_reference', bookingReference).maybeSingle();
+    assert.ifError(row.error);
+    assert.ok(row.data, `appointment ${bookingReference} must exist`);
+    createdAppointmentIds.push(row.data.id);
+    if (row.data.patient_record_id) createdPatientIds.push(row.data.patient_record_id);
+    return row.data;
+  };
+
+  test('the edge function is served by the isolated stack', async () => {
+    const res = await apiCall('/services', { method: 'GET' });
+    if (res.status === 404 && res.body?.message) {
+      assert.fail(`public-clinic-api must be served by the local edge runtime (got ${JSON.stringify(res.body).slice(0, 200)}). Restart "supabase start" so the project sweep serves it`);
+    }
+    assert.ok([200, 503].includes(res.status), `unexpected first-response status ${res.status}`);
+  });
+
+  test('POST /v1/appointments/booking: confirms an available slot and returns the readable Booking ID', async () => {
+    const { status, body } = await bookViaApi({
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: bookingSlot,
+      full_name: `مريض اختبار ${RUN_TAG}`,
+      phone: phoneFor('a'),
+      email: `pt-a-${RUN_TAG}@clinic-test.local`,
+    }, IDEM_KEY);
+    assert.equal(status, 200, `booking must confirm: ${JSON.stringify(body)}`);
+    assert.equal(body.ok, true);
+    assert.equal(body.code, null);
+    assert.match(body.data.booking_reference, /^[A-Z2-9]{8}$/, 'the readable Booking ID');
+    assert.equal(body.data.replayed, false);
+    // The appointment UUID is an internal identifier: it must never cross
+    // the public boundary.
+    assert.equal('id' in body.data, false);
+    const tracked = await trackCreatedRows(body.data.booking_reference);
+    assert.equal(tracked.doctor, DOCTOR);
+    assert.equal(tracked.status, 'confirmed');
+  });
+
+  test('Idempotency-Key retry: same key + same payload replays the committed booking, no duplicate', async () => {
+    // Second identical attempt under the same key (simulating a network
+    // retry that never received the first response).
+    const { status, body } = await bookViaApi({
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: bookingSlot,
+      full_name: `مريض اختبار ${RUN_TAG}`,
+      phone: phoneFor('a'),
+      email: `pt-a-${RUN_TAG}@clinic-test.local`,
+    }, IDEM_KEY);
+    assert.equal(status, 200, JSON.stringify(body));
+    assert.equal(body.ok, true);
+    assert.equal(body.data.replayed, true, 'the retry replays the committed answer');
+    const dupCheck = await service.from('appointments')
+      .select('id', { count: 'exact', head: true })
+      .eq('patient_record_id', createdPatientIds[0] ?? '00000000-0000-0000-0000-000000000000');
+    assert.ifError(dupCheck.error);
+    assert.equal(dupCheck.count, 1,
+      'exactly one appointment exists for the retried booking');
+  });
+
+  test('Idempotency-Key reuse with a DIFFERENT payload is refused, no second appointment', async () => {
+    const { status, body } = await bookViaApi({
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: bookingSlot,
+      full_name: `سارة ${RUN_TAG}`,
+      phone: phoneFor('b'),
+    }, IDEM_KEY);
+    assert.equal(status, 409, JSON.stringify(body));
+    assert.deepEqual(body, { ok: false, code: 'idempotency_key_reuse' });
+    // No second patient/appointment leaked through.
+    assert.equal(
+      (await service.from('appointments').select('id', { count: 'exact', head: true })
+        .eq('phone', phoneFor('b'))).count,
+      0,
+    );
+  });
+
+  test('collision: another attempt at the same slot answers the documented conflict code', async () => {
+    const { status, body } = await bookViaApi({
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: bookingSlot,
+      full_name: `سارة ${RUN_TAG}`,
+      phone: phoneFor('b'),
+    }, `it-${RUN_TAG}-2`);
+    assert.equal(status, 409, JSON.stringify(body));
+    assert.deepEqual(body, { ok: false, code: 'conflict' });
+    // A retried collision with the same key is not a "committed outcome":
+    // it re-checks availability and conflicts again, still creating nothing.
+    const retry = await bookViaApi({
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: bookingSlot,
+      full_name: `سارة ${RUN_TAG}`,
+      phone: phoneFor('b'),
+    }, `it-${RUN_TAG}-2`);
+    assert.equal(retry.status, 409);
+    assert.deepEqual(retry.body, { ok: false, code: 'conflict' });
+    assert.equal(
+      (await service.from('appointments').select('id', { count: 'exact', head: true })
+        .eq('phone', phoneFor('b'))).count,
+      0,
+    );
+  });
+
+  test('booking validation: malformed selections answer machine codes with documented statuses', async () => {
+    const cases = [
+      [{ doctor: 'dr-unknown-api' }, 422, 'unavailable'],
+      [{ services: ['not-a-real-service'] }, 422, 'unavailable'],
+      [{ services: [SERVICE, SERVICE] }, 422, 'duplicate_service'],
+      [{ full_name: 'x' }, 400, 'invalid_name'],
+      [{ phone: '12345' }, 400, 'invalid_phone'],
+    ];
+    for (const [over, expectedStatus, expectedCode] of cases) {
+      const { status, body } = await bookViaApi({
+        doctor: DOCTOR,
+        services: [SERVICE],
+        start: bookingSlot,
+        full_name: `سارة ${RUN_TAG}`,
+        phone: phoneFor('v'),
+        ...over,
+      }, `it-${RUN_TAG}-v-${Math.random().toString(36).slice(2, 8)}`);
+      assert.equal(status, expectedStatus, `${JSON.stringify(over)} -> ${expectedStatus} (got ${status} ${JSON.stringify(body)})`);
+      assert.deepEqual(body, { ok: false, code: expectedCode });
+      assert.equal(
+        (await service.from('appointments').select('id', { count: 'exact', head: true })
+          .eq('phone', phoneFor('v'))).count,
+        0,
+        `a refused selection creates nothing for ${JSON.stringify(over)}`,
+      );
+    }
+    // An unparseable start never reaches the database.
+    const bad = await bookViaApi({
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: 'not-an-instant',
+      full_name: `سارة ${RUN_TAG}`,
+      phone: phoneFor('v'),
+    }, `it-${RUN_TAG}-v-bad`);
+    assert.deepEqual(bad.body, { ok: false, code: 'invalid_input' });
+    assert.equal(bad.status, 400);
+  });
+
+  test('self-service access: lookup, reschedule and cancel open ONLY with the e-mailed token', async () => {
+    // Book a visit, then mint the token exactly like the confirmation e-mail
+    // function would (raw token NEVER enters any API response).
+    const { body: booked } = await bookViaApi({
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: selfServiceBookingSlot,
+      full_name: `مريض اختبار ${RUN_TAG}`,
+      phone: phoneFor('c'),
+      email: `pt-c-${RUN_TAG}@clinic-test.local`,
+    }, `it-${RUN_TAG}-3`);
+    assert.equal(booked.ok, true, JSON.stringify(booked));
+    const appointmentRow = await trackCreatedRows(booked.data.booking_reference);
+
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const tokenIns = await service.from('appointment_access_tokens')
+      .insert({ token_hash: tokenHash, appointment_id: appointmentRow.id });
+    assert.ifError(tokenIns.error);
+
+    // Lookup with the token: the website's minimal self-service view.
+    const lookup = await apiCall('/appointments/lookup', { body: { token: rawToken } });
+    assert.equal(lookup.status, 200, JSON.stringify(lookup.body));
+    const appt = lookup.body.data.appointment;
+    assert.equal(appt.booking_reference, booked.data.booking_reference);
+    assert.equal(appt.status, 'confirmed');
+    assert.deepEqual(Object.keys(appt).sort(), [
+      'booking_reference', 'status', 'patient_name',
+      'doctor_slug', 'doctor', 'doctor_l10n',
+      'services', 'service_slug', 'service', 'service_l10n',
+      'starts_at', 'local_date', 'local_time',
+      'editable', 'cancellable',
+    ].sort(), 'the lookup response is the allowlisted self-service view');
+    assert.equal('id' in appt, false, 'the appointment UUID never crosses the API');
+    assert.ok(!JSON.stringify(lookup.body).includes('+20100'), 'no contact data');
+    assert.ok(!JSON.stringify(lookup.body).includes(rawToken), 'the token is never echoed');
+
+    // Denial: ONLY the Booking ID (or the appointment UUID) authorizes nothing.
+    const viaReference = await apiCall('/appointments/lookup', { body: { token: booked.data.booking_reference } });
+    assert.equal(viaReference.status, 400, 'short reference fails the token shape');
+    assert.equal(viaReference.body.code, 'invalid_input');
+    const viaUuid = await apiCall('/appointments/lookup', { body: { token: appointmentRow.id } });
+    assert.equal(viaUuid.status, 404, 'the UUID hash matches no token');
+    assert.equal(viaUuid.body.code, 'not_found');
+    const viaRepeatBody = await apiCall('/appointments/lookup', {
+      body: { token: 'x'.repeat(64), booking_reference: booked.data.booking_reference },
+    });
+    assert.equal(viaRepeatBody.status, 400, 'booking_reference is not an accepted field at all');
+    assert.equal(viaRepeatBody.body.code, 'unknown_field');
+
+    // Reschedule with the token moves the visit to another server-approved
+    // slot (availability route driven, so it is inside the published grid).
+    const laterDay = addDays(cairoToday(), 5);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${laterDay}&to=${laterDay}`,
+    );
+    assert.equal(availability.status, 200);
+    const targetSlot = (availability.body.data.days[0].slots ?? [])[0];
+    assert.ok(targetSlot, 'the fixture schedule must offer a slot on the target day');
+    const reschedule = await apiCall('/appointments/reschedule', {
+      body: { token: rawToken, start: targetSlot.start },
+    });
+    assert.equal(reschedule.status, 200, JSON.stringify(reschedule.body));
+    assert.deepEqual(reschedule.body, { ok: true, code: null, data: { rescheduled: true } });
+    const moved = await service.from('appointments').select('starts_at, appointment_date, appointment_time')
+      .eq('id', appointmentRow.id).maybeSingle();
+    assert.ifError(moved.error);
+    assert.equal(new Date(moved.data.starts_at).toISOString(), new Date(targetSlot.start).toISOString());
+    // The lookup token keeps its authority and shows the new instant.
+    const lookupAfter = await apiCall('/appointments/lookup', { body: { token: rawToken } });
+    assert.equal(
+      Date.parse(lookupAfter.body.data.appointment.starts_at),
+      Date.parse(targetSlot.start),
+      'self-service lookup returns the same instant regardless of optional millisecond formatting',
+    );
+
+    // Cutoff + conflict still surface from the server rules: moving to the
+    // booked original slot's busy start of ANOTHER visit conflicts (already
+    // booked by the first patient) — refusal, no change of the moved row.
+    const conflictMove = await apiCall('/appointments/reschedule', {
+      body: { token: rawToken, start: bookingSlot },
+    });
+    assert.equal(conflictMove.status, 409, JSON.stringify(conflictMove.body));
+    assert.equal(conflictMove.body.code, 'conflict');
+    const stillThere = await service.from('appointments').select('starts_at').eq('id', appointmentRow.id).maybeSingle();
+    assert.equal(new Date(stillThere.data.starts_at).toISOString(), new Date(targetSlot.start).toISOString());
+
+    // Cancellation closes the loop and is terminal: token rows are deleted.
+    const cancel = await apiCall('/appointments/cancel', { body: { token: rawToken } });
+    assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
+    assert.deepEqual(cancel.body, { ok: true, code: null, data: { cancelled: true } });
+    const cancelledRow = await service.from('appointments').select('status')
+      .eq('id', appointmentRow.id).maybeSingle();
+    assert.equal(cancelledRow.data.status, 'cancelled');
+    const tokenRows = await service.from('appointment_access_tokens').select('*')
+      .eq('appointment_id', appointmentRow.id);
+    assert.ifError(tokenRows.error);
+    assert.equal(tokenRows.data.length, 0, 'cancellation makes the link single-use');
+    // The retired token can no longer even read the (now cancelled) visit.
+    const afterCancel = await apiCall('/appointments/lookup', { body: { token: rawToken } });
+    assert.equal(afterCancel.status, 404);
+    assert.equal(afterCancel.body.code, 'not_found');
+  });
+
+  test('cutoffs: the server-side cancellation cutoff is authoritative', async (t) => {
+    // Anchor the visit inside the (2h, 3h)-before-now window: past the 2-hour
+    // booking lead, inside the 3-hour cancellation cutoff. The slot comes
+    // from the real availability grid, so it is inside the published hours,
+    // 15-minute aligned, and genuinely bookable.
+    const today = cairoToday();
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${today}&to=${today}`,
+    );
+    assert.equal(availability.status, 200, JSON.stringify(availability.body).slice(0, 200));
+    let windowSlot = null;
+    for (const day of availability.body.data.days) {
+      for (const slot of day.slots ?? []) {
+        const instant = Date.parse(slot.start);
+        if (instant > Date.now() + 120 * 60 * 1000 && instant < Date.now() + 179 * 60 * 1000) {
+          windowSlot = slot.start;
+          break;
+        }
+      }
+    }
+    console.log(`[patient booking api tests] cutoff-window slot (run ${RUN_TAG}): ${windowSlot}`);
+    if (!windowSlot) {
+      // This run's local time leaves no slot inside the 2-3 hour window
+      // (e.g. near the published closing hour). The cutoff geometry cannot
+      // be anchored at this wall time; report an explicit skip, never a pass.
+      t.skip('No available fixture slot falls inside the 2–3 hour cancellation-cutoff window.');
+      return;
+    }
+
+    const { body: booked } = await bookViaApi({
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: windowSlot,
+      full_name: `مريض اختبار ${RUN_TAG}`,
+      phone: phoneFor('d'),
+      email: `pt-d-${RUN_TAG}@clinic-test.local`,
+    }, `it-${RUN_TAG}-4`);
+    assert.equal(booked.ok, true, `the anchored window slot must be bookable: ${JSON.stringify(booked)}`);
+    const appointmentRow = await trackCreatedRows(booked.data.booking_reference);
+    try {
+      const rawToken = crypto.randomBytes(32).toString('base64url');
+      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+      const tokenIns = await service.from('appointment_access_tokens')
+        .insert({ token_hash: tokenHash, appointment_id: appointmentRow.id });
+      assert.ifError(tokenIns.error);
+
+      const lookup = await apiCall('/appointments/lookup', { body: { token: rawToken } });
+      assert.equal(lookup.status, 200);
+      assert.equal(lookup.body.data.appointment.cancellable, false,
+        'inside the 3-hour window the RPC already reports the cutoff');
+      assert.equal(lookup.body.data.appointment.editable, true,
+        'rescheduling stays open until the visit starts (looser patient cutoff)');
+
+      const cancel = await apiCall('/appointments/cancel', { body: { token: rawToken } });
+      assert.equal(cancel.status, 422, JSON.stringify(cancel.body));
+      assert.equal(cancel.body.code, 'cutoff');
+      const stillConfirmed = await service.from('appointments').select('status')
+        .eq('id', appointmentRow.id).maybeSingle();
+      assert.equal(stillConfirmed.data.status, 'confirmed', 'the cutoff refused the cancel');
+    } finally {
+      // Remove the suite's own rows immediately so after() restores the rest.
+      await service.from('appointments').delete().eq('id', appointmentRow.id);
+      const idx = createdAppointmentIds.indexOf(appointmentRow.id);
+      if (idx >= 0) createdAppointmentIds.splice(idx, 1);
+      if (appointmentRow.patient_record_id
+        && createdPatientIds.includes(appointmentRow.patient_record_id)) {
+        await service.from('patient_records').delete().eq('id', appointmentRow.patient_record_id);
+        createdPatientIds.splice(createdPatientIds.indexOf(appointmentRow.patient_record_id), 1);
+      }
+    }
+  });
+
+  test('rate limiting: POST routes answer 429 through the bounded counters', async () => {
+    // Drive real requests until the per-client window closes — bounded loop,
+    // the counters clamp at 240 hits. Every accepted-but-unauthorized lookup
+    // honest-answers 404 (the RPC resolves a 64-char token to not_found);
+    // the 429 refusal must eventually arrive.
+    let refused = null;
+    for (let i = 0; i < 80 && !refused; i++) {
+      const res = await apiCall('/appointments/lookup', { body: { token: 'x'.repeat(64) } });
+      if (res.status === 429) refused = res;
+      else {
+        assert.equal(res.status, 404, `unexpected status ${res.status} at ${i}`);
+        assert.equal(res.body.code, 'not_found');
+      }
+    }
+    assert.ok(refused, 'the per-client counter must eventually refuse');
+    assert.deepEqual(refused.body, { ok: false, code: 'too_many_requests' });
+    assert.ok(Number(refused.headers.get('retry-after')) >= 1);
+  });
+});
+
+// Honest environment reporting: an unconfigured/remote setup fails loud once
+// at the end — a skip is never reported as a pass.
+if (!tested) {
+  test('integration environment not configured -> UNAVAILABLE (reported as a failure, never a skip or pass)', () => {
+    const reason = !URL || !SERVICE_KEY || !ANON_KEY
+      ? 'SUPABASE_TEST_URL / SUPABASE_TEST_SERVICE_KEY / SUPABASE_TEST_ANON_KEY are not set'
+      : `SUPABASE_TEST_URL '${URL}' is not loopback; a hosted project must never be driven`;
+    throw new Error(`Integration environment unavailable: ${reason}.`);
+  });
+}

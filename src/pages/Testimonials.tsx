@@ -2,7 +2,7 @@ import { Star, Quote } from 'lucide-react';
 import { testimonials } from '../data/clinic';
 import PageHero from '../components/PageHero';
 import CTASection from '../components/CTASection';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 export default function Testimonials() {
   const { language } = useLanguage();

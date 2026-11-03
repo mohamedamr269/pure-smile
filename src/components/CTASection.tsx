@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom';
 import { Calendar, MessageCircle, Phone } from 'lucide-react';
 import { whatsappLink, phoneLink } from '../data/clinic';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 type Props = {
   title?: string;

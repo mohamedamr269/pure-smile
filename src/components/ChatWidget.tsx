@@ -10,7 +10,7 @@ import {
   Sparkles,
   MessageCircle,
 } from 'lucide-react';
-import { useLanguage } from '../lib/language';
+import { useLanguage } from '../lib/language-context';
 import { supabase } from '../lib/supabase';
 
 const MAX_TEXT_LENGTH = 2_000;

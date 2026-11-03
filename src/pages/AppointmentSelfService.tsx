@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { clinicInfo, whatsappLink } from '../data/clinic';
 import PageHero from '../components/PageHero';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 import {
   selfServiceGet,
   selfServiceCancel,

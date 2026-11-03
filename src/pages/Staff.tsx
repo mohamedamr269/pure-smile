@@ -24,7 +24,7 @@ import {
   Activity,
 } from 'lucide-react';
 import { supabase, isDemoMode } from '../lib/supabase';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 import PageHero from '../components/PageHero';
 import StaffAppointmentWorkflow, { type StaffAppointment } from '../components/StaffAppointmentWorkflow';
 import StaffAppointmentDetail from '../components/StaffAppointmentDetail';

@@ -1,4 +1,4 @@
-import { bilingual } from '../lib/language';
+import { bilingual } from '../lib/language-context';
 import { emailsMatch, findClearPatientMatch, phonesMatch, type PatientRecord } from '../lib/patientRecords';
 
 type Props = {

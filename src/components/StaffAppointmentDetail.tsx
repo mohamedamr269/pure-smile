@@ -7,7 +7,7 @@
 // records hold booking contact details only.
 
 import { AlertCircle, CheckCircle2, ChevronLeft, Loader2, Phone, Pencil, X, XCircle } from 'lucide-react';
-import { bilingual, useLanguage } from '../lib/language';
+import { bilingual, useLanguage } from '../lib/language-context';
 import { formatInstantLabel } from '../lib/onlineBooking';
 import type { StaffRosterRow } from '../lib/onlineBooking';
 

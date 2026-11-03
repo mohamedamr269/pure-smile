@@ -1,12 +1,12 @@
-# Public clinic discovery & availability API — OpenAPI 3.1 (issue #64).
+# Public clinic discovery, availability, booking & self-service API — OpenAPI 3.1 (issues #64-#65).
 #
 # Base URL: the Supabase Edge Functions gateway + the function name. On a
 # hosted project: https://<project-ref>.supabase.co/functions/v1/public-clinic-api
 # On a local stack: http://127.0.0.1:54321/functions/v1/public-clinic-api
 #
-# All routes are unauthenticated READ-ONLY patient-facing reads under the
-# anon role, bounded by server-side rate limiting (fixed-window counters in
-# Postgres). Callers must still present the project's anon key the way the
+# Discovery routes are unauthenticated patient-facing reads; patient
+# appointment writes use the anon role and are bounded by server-side rate
+# limiting (fixed-window counters in Postgres). Callers must still present the project's anon key the way the
 # Supabase gateway expects (apikey / Authorization headers), exactly like a
 # browser calling a public edge function. The internal rate-limit RPC is
 # executable by service_role only — the function holds that credential
@@ -14,9 +14,9 @@
 openapi: 3.1.0
 info:
   title: Pure Smile public clinic API
-  version: 1.0.0
+  version: 1.1.0
   description: |
-    Versioned, read-only patient-facing endpoints (issue #64):
+    Versioned patient-facing endpoints (issues #64 and #65):
 
     - active doctors and each doctor's eligible services,
     - published services,
@@ -27,9 +27,12 @@ info:
       exceptions, real service durations + buffers, 2-hour lead time,
       30-day horizon, server-side overlap checks).
 
+    Booking uses Idempotency-Key to make retries safe. Lookup, cancellation,
+    and rescheduling require the unguessable token delivered through the
+    optional confirmation e-mail; Booking ID alone is never authorization.
     Responses are field-allowlisted: patient records, appointment history,
-    auth/role/finance data, and internal columns (ids, timestamps,
-    publication/active flags) are never emitted.
+    auth/role/finance data, appointment UUIDs, phone numbers, administrative
+    notes, publication/active flags, and other private columns are never emitted.
 servers:
   - url: https://{project-ref}.supabase.co/functions/v1/public-clinic-api
     variables:
@@ -42,6 +45,7 @@ security:
 tags:
   - name: discovery
   - name: availability
+  - name: patient-appointments
 paths:
   /v1/services:
     get:
@@ -225,13 +229,160 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /v1/appointments/booking:
+    post:
+      operationId: createPatientAppointment
+      tags: [patient-appointments]
+      summary: Atomically book a patient appointment
+      description: Booking is immediately confirmed when the requested interval remains available. Identical retries replay; a changed payload with the same key is rejected. Confirmation e-mail and its secure self-service link are optional and never undo a booking.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 200 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PatientBookingRequest' }
+      responses:
+        '200':
+          description: Confirmed booking or identical retry.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PatientBookingResponse' }
+        '400':
+          description: Invalid request or missing idempotency key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '413':
+          description: Request body exceeds the 16 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: Slot conflict or key reused with another payload.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: Booking violates schedule or booking limits.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/appointments/lookup:
+    post:
+      operationId: lookupPatientAppointment
+      tags: [patient-appointments]
+      summary: Read appointment through its secure token
+      description: A Booking ID or appointment UUID alone never grants access.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SelfServiceTokenRequest' }
+      responses:
+        '200':
+          description: Minimal appointment view with no phone, notes, appointment UUID, or token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SelfServiceLookupResponse' }
+        '400':
+          description: Malformed request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Token does not resolve.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/appointments/cancel:
+    post:
+      operationId: cancelPatientAppointment
+      tags: [patient-appointments]
+      summary: Cancel appointment through its secure token
+      description: Cancellation is allowed only more than three hours before the appointment start.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SelfServiceTokenRequest' }
+      responses:
+        '200':
+          description: Appointment cancelled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionResponse' }
+        '400':
+          description: Malformed request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Token does not resolve.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: Cancellation cutoff has passed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/appointments/reschedule:
+    post:
+      operationId: reschedulePatientAppointment
+      tags: [patient-appointments]
+      summary: Reschedule appointment through its secure token
+      description: The new start is revalidated against schedule, lead time, horizon, and overlap.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RescheduleRequest' }
+      responses:
+        '200':
+          description: Appointment rescheduled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionResponse' }
+        '400':
+          description: Malformed request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Token does not resolve.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: Requested interval conflicts with another booking.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: New start violates schedule or booking window.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
 components:
   securitySchemes:
     anonKey:
       type: apiKey
       in: header
       name: apikey
-      description: The project's public anon key (hosted: `Authorization: Bearer <anon key>`
+      description: >-
+        The project's public anon key (hosted: `Authorization: Bearer <anon key>`
         too, as the gateway expects). It grants no unpublished data — RLS stays
         authoritative.
   responses:
@@ -283,6 +434,22 @@ components:
             - too_many_requests
             - backend_not_configured
             - error
+            - invalid_content_type
+            - payload_too_large
+            - unknown_field
+            - missing_idempotency_key
+            - invalid_idempotency_key
+            - idempotency_key_reuse
+            - invalid_name
+            - invalid_phone
+            - invalid_email
+            - misaligned
+            - too_soon
+            - conflict
+            - closed
+            - outside_hours
+            - cutoff
+            - not_configured
     Service:
       type: object
       required: [slug, name_ar, name_en]
@@ -457,3 +624,69 @@ components:
             days:
               type: array
               items: { $ref: '#/components/schemas/AvailabilityDay' }
+    PatientBookingRequest:
+      type: object
+      additionalProperties: false
+      required: [doctor, services, start, full_name, phone]
+      properties:
+        doctor: { $ref: '#/components/schemas/DoctorSlug' }
+        services:
+          type: array
+          minItems: 1
+          maxItems: 6
+          items: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,63}$' }
+        start: { type: string, format: date-time }
+        full_name: { type: string, minLength: 2, maxLength: 200 }
+        phone: { type: string, minLength: 6, maxLength: 32 }
+        email: { type: [string, 'null'], maxLength: 200 }
+        notes: { type: [string, 'null'], maxLength: 1000 }
+    PatientBookingResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: object
+          required: [booking_reference, replayed]
+          properties:
+            booking_reference:
+              type: string
+              pattern: '^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$'
+            replayed: { type: boolean }
+    SelfServiceTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token: { type: string, minLength: 16, maxLength: 200 }
+    RescheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [token, start]
+      properties:
+        token: { type: string, minLength: 16, maxLength: 200 }
+        start: { type: string, format: date-time }
+    SelfServiceLookupResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: object
+          required: [appointment]
+          properties:
+            appointment:
+              type: object
+              additionalProperties: true
+              description: Allowlisted appointment fields; excludes appointment UUID, contact details, notes, and token.
+    ActionResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: object
+          additionalProperties: { const: true }
