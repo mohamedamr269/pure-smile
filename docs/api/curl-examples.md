@@ -415,3 +415,95 @@ Returns the updated allowlisted profile. Errors include `400 unknown_field` or
 `empty_update`, `401 unauthorized`, `403 forbidden`, `404 not_found`, and
 `422 invalid_name`, `invalid_phone`, `invalid_email`, `invalid_date_of_birth`,
 or `invalid_gender`.
+
+## Staff appointment management (issue #67)
+
+Base URL: `https://<project-ref>.supabase.co/functions/v1/staff-appointment-api`.
+For the local Supabase stack use
+`http://127.0.0.1:54321/functions/v1/staff-appointment-api`.
+Set `STAFF_APPOINTMENT_BASE` to the selected URL. Every request needs the
+project anon key in `apikey` and an active receptionist or administrator's
+Supabase access token in `Authorization`. Patient or anonymous tokens receive
+`401`/`403`; these staff routes do not grant administrator-only operations.
+
+### GET /v1/staff/appointments — bounded roster search
+
+The default window is today in `Africa/Cairo`. Use both `date_from` and
+`date_to` for a Cairo-local range, or `all_dates=true` only when the complete
+history is needed. `query` supports partial Booking ID, Patient ID, name,
+phone, or e-mail matching. `limit` is 1–100 (default 20); `offset` is capped
+at 10,000.
+
+```sh
+curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments?date_from=2026-11-05&date_to=2026-11-07&doctor=dr-mariam-ahmed&status=confirmed&query=7KQ2&limit=20&offset=0" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN"
+```
+
+The response is `{ "data": { "items": [], "total": 0, "limit": 20, "offset": 0 } }`.
+Errors include `400 invalid_date`, `invalid_status`, or `invalid_pagination`,
+`401 unauthorized`, `403 forbidden`, and `503 backend_unavailable`.
+
+### POST /v1/staff/appointments — create for a selected patient
+
+`patient_id` is the patient-record UUID selected by staff. The API delegates
+to the database transaction that validates service eligibility, working hours,
+the Cairo booking window, doctor conflicts, and same-patient overlap.
+
+```sh
+curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "patient_id":"a4ea0d63-208f-40a8-9e75-1611f659c5ae",
+    "doctor":"dr-mariam-ahmed",
+    "services":["teeth-cleaning"],
+    "start":"2026-11-05T08:15:00Z"
+  }'
+```
+
+Success is `201` with `data.appointment.id` and its readable
+`data.appointment.booking_reference`. A schedule or patient overlap returns
+`409 conflict`; an invalid schedule selection returns `422` with a safe code
+such as `too_soon`, `outside_hours`, or `not_offered`.
+
+### POST /v1/staff/appointments/{appointmentId}/reschedule
+
+```sh
+curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments/3b09dc79-99f3-4e89-a590-b97cbb139580/reschedule" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"start":"2026-11-06T08:30:00Z"}'
+```
+
+Rescheduling recalculates the appointment interval and rechecks availability
+atomically. It accepts pending, confirmed, or cancelled appointments and
+confirms the appointment at the new time. Overlaps return `409 conflict`;
+schedule/window refusals return `422`.
+
+### POST /v1/staff/appointments/{appointmentId}/cancel
+
+```sh
+curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments/3b09dc79-99f3-4e89-a590-b97cbb139580/cancel" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN"
+```
+
+This cancels a pending or confirmed appointment and returns
+`{ "data": { "cancelled": true } }`. Cancelling an already completed or
+cancelled appointment returns `422 invalid_status`.
+
+### PATCH /v1/staff/appointments/{appointmentId}/status
+
+Only `confirmed`, `cancelled`, and `completed` are accepted. To confirm or
+reconfirm a booking, availability and overlap checks run inside the database.
+
+```sh
+curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments/3b09dc79-99f3-4e89-a590-b97cbb139580/status" -X PATCH \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"status":"completed"}'
+```
