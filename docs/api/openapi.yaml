@@ -13,8 +13,8 @@
 # server-side; anon callers can never invoke the counters directly.
 openapi: 3.1.0
 info:
-  title: Pure Smile public clinic API
-  version: 1.1.0
+  title: Pure Smile clinic API
+  version: 1.2.0
   description: |
     Versioned patient-facing endpoints (issues #64 and #65):
 
@@ -30,6 +30,8 @@ info:
     Booking uses Idempotency-Key to make retries safe. Lookup, cancellation,
     and rescheduling require the unguessable token delivered through the
     optional confirmation e-mail; Booking ID alone is never authorization.
+    Staff appointment operations use a separate authenticated Edge Function
+    and require an active receptionist or administrator access token.
     Responses are field-allowlisted: patient records, appointment history,
     auth/role/finance data, appointment UUIDs, phone numbers, administrative
     notes, publication/active flags, and other private columns are never emitted.
@@ -46,6 +48,7 @@ tags:
   - name: discovery
   - name: availability
   - name: patient-appointments
+  - name: staff-appointments
 paths:
   /v1/services:
     get:
@@ -470,6 +473,181 @@ paths:
         '404': { description: Patient record not found. }
         '422': { description: Invalid patient fields. }
 
+  /v1/staff/appointments:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/staff-appointment-api
+        variables:
+          project-ref: { default: example }
+      - { url: http://127.0.0.1:54321/functions/v1/staff-appointment-api, description: Local Supabase stack }
+    get:
+      tags: [staff-appointments]
+      operationId: listStaffAppointments
+      summary: Search the staff appointment roster
+      description: Requires an active receptionist or administrator. Defaults to today in Africa/Cairo. Results are bounded and support partial Booking ID, Patient ID, name, phone, and e-mail search.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      parameters:
+        - { name: date_from, in: query, schema: { type: string, format: date } }
+        - { name: date_to, in: query, schema: { type: string, format: date } }
+        - { name: all_dates, in: query, schema: { type: boolean, default: false }, description: Set true only when searching across the complete appointment history. }
+        - { name: doctor, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: status, in: query, schema: { type: string, enum: [all, pending, confirmed, cancelled, completed] } }
+        - { name: query, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: sort, in: query, schema: { type: string, enum: [newest, oldest], default: newest } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, maximum: 10000, default: 0 } }
+      responses:
+        '200':
+          description: A bounded page of matching appointment rows.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentRosterResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '405': { $ref: '#/components/responses/RequestError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [staff-appointments]
+      operationId: createStaffAppointment
+      summary: Create an appointment for a selected patient
+      description: The database verifies staff access, service eligibility, schedule and exceptions, the booking horizon, doctor conflicts, and patient overlap atomically. A patient record must be selected explicitly.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffAppointmentCreateRequest' }
+      responses:
+        '201':
+          description: Appointment created with its readable Booking ID.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentCreatedResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: Appointment or patient overlap conflict.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413': { $ref: '#/components/responses/RequestError' }
+        '415': { $ref: '#/components/responses/RequestError' }
+        '422':
+          description: Invalid patient or schedule selection.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/staff/appointments/{appointmentId}/reschedule:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/staff-appointment-api
+        variables:
+          project-ref: { default: example }
+      - { url: http://127.0.0.1:54321/functions/v1/staff-appointment-api, description: Local Supabase stack }
+    parameters:
+      - { name: appointmentId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [staff-appointments]
+      operationId: rescheduleStaffAppointment
+      summary: Reschedule an appointment
+      description: Revalidates availability, service duration and buffer, doctor schedule, and active appointment overlaps atomically. Pending and confirmed appointments remain active; rescheduling a cancelled appointment confirms it again at the new time.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffAppointmentRescheduleRequest' }
+      responses:
+        '200':
+          description: Appointment rescheduled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentRescheduleResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: Doctor slot or patient overlap conflict.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: New start violates the current schedule or booking window.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+
+  /v1/staff/appointments/{appointmentId}/cancel:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/staff-appointment-api
+        variables:
+          project-ref: { default: example }
+      - { url: http://127.0.0.1:54321/functions/v1/staff-appointment-api, description: Local Supabase stack }
+    parameters:
+      - { name: appointmentId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [staff-appointments]
+      operationId: cancelStaffAppointment
+      summary: Cancel an active appointment
+      description: Cancels pending or confirmed appointments. Patient cancellation cutoffs do not restrict staff.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      responses:
+        '200':
+          description: Appointment cancelled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentCancelResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '422':
+          description: Appointment is not pending or confirmed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+
+  /v1/staff/appointments/{appointmentId}/status:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/staff-appointment-api
+        variables:
+          project-ref: { default: example }
+      - { url: http://127.0.0.1:54321/functions/v1/staff-appointment-api, description: Local Supabase stack }
+    parameters:
+      - { name: appointmentId, in: path, required: true, schema: { type: string, format: uuid } }
+    patch:
+      tags: [staff-appointments]
+      operationId: updateStaffAppointmentStatus
+      summary: Update an allowed appointment status
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffAppointmentStatusRequest' }
+      responses:
+        '200':
+          description: Status updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentStatusResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: Confirming the appointment conflicts with an existing reservation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: Invalid status transition or schedule.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+
 components:
   securitySchemes:
     StaffBearer:
@@ -591,6 +769,120 @@ components:
         email: { type: [string, 'null'], maxLength: 200 }
         date_of_birth: { type: [string, 'null'], format: date }
         gender: { type: [string, 'null'], enum: [male, female, other, null] }
+    StaffAppointment:
+      type: object
+      required: [id, booking_reference, doctor, status, full_name, phone, appointment_date, appointment_time]
+      properties:
+        id: { type: string, format: uuid }
+        booking_reference: { type: string, description: Human-readable Booking ID. }
+        patient_code: { type: [string, 'null'] }
+        patient_record_id: { type: [string, 'null'], format: uuid }
+        doctor: { type: string }
+        doctor_l10n: { type: object, additionalProperties: { type: [string, 'null'] } }
+        services: { type: array, items: { type: object, additionalProperties: true } }
+        service: { type: [string, 'null'] }
+        service_l10n: { type: object, additionalProperties: { type: [string, 'null'] } }
+        status: { type: string, enum: [pending, confirmed, cancelled, completed] }
+        full_name: { type: string }
+        phone: { type: string }
+        email: { type: [string, 'null'] }
+        notes: { type: [string, 'null'] }
+        appointment_date: { type: string, format: date }
+        appointment_time: { type: string }
+        starts_at: { type: [string, 'null'], format: date-time }
+        ends_at: { type: [string, 'null'], format: date-time }
+        duration_minutes: { type: [integer, 'null'] }
+        buffer_minutes: { type: [integer, 'null'] }
+        needs_reconciliation: { type: boolean }
+        created_at: { type: string, format: date-time }
+    StaffAppointmentRosterResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [items, total, limit, offset]
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/StaffAppointment' } }
+            total: { type: integer, minimum: 0 }
+            limit: { type: integer, minimum: 1, maximum: 100 }
+            offset: { type: integer, minimum: 0 }
+    StaffAppointmentCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [patient_id, doctor, services, start]
+      properties:
+        patient_id: { type: string, format: uuid }
+        doctor: { type: string, maxLength: 100 }
+        services: { type: array, minItems: 1, maxItems: 10, items: { type: string, maxLength: 100 } }
+        start: { type: string, format: date-time }
+        full_name: { type: [string, 'null'], minLength: 2, maxLength: 200 }
+        phone: { type: [string, 'null'], minLength: 6, maxLength: 32 }
+        email: { type: [string, 'null'], maxLength: 200, format: email }
+    StaffAppointmentCreatedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [appointment]
+          properties:
+            appointment:
+              type: object
+              required: [id, booking_reference]
+              properties:
+                id: { type: string, format: uuid }
+                booking_reference: { type: string }
+    StaffAppointmentRescheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [start]
+      properties:
+        start: { type: string, format: date-time }
+    StaffAppointmentRescheduleResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [appointment, rescheduled]
+          properties:
+            appointment:
+              type: object
+              required: [id, starts_at]
+              properties:
+                id: { type: string, format: uuid }
+                starts_at: { type: string, format: date-time }
+            rescheduled: { type: boolean, const: true }
+    StaffAppointmentCancelResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [cancelled]
+          properties:
+            cancelled: { type: boolean, const: true }
+    StaffAppointmentStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [confirmed, cancelled, completed] }
+    StaffAppointmentStatusResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [appointment]
+          properties:
+            appointment:
+              type: object
+              required: [id, status]
+              properties:
+                id: { type: string, format: uuid }
+                status: { type: string, enum: [confirmed, cancelled, completed] }
     ErrorResponse:
       type: object
       required: [ok, code]
