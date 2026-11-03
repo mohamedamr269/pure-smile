@@ -375,8 +375,108 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/staff/patients:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/staff-patient-api
+        variables:
+          project-ref: { default: example }
+      - { url: http://127.0.0.1:54321/functions/v1/staff-patient-api, description: Local Supabase stack }
+    get:
+      summary: Search patient records (staff only)
+      description: Requires an authenticated receptionist or administrator access token. Search matches patient name, phone digits, e-mail, and partial Patient ID. Results are paginated and contain booking-profile fields only.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      parameters:
+        - { name: query, in: query, required: true, schema: { type: string, minLength: 2, maxLength: 100 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, maximum: 10000, default: 0 } }
+      responses:
+        '200':
+          description: A bounded page and filtered total.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffPatientSearchResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '405': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      summary: Create a patient record (staff only)
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffPatientCreateRequest' }
+      responses:
+        '201':
+          description: Created patient record.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffPatientResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '405': { $ref: '#/components/responses/RequestError' }
+        '413': { $ref: '#/components/responses/RequestError' }
+        '415': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: Existing phone or e-mail match; select or review the returned safe profile matches instead of creating a duplicate.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422': { description: Invalid patient fields. }
+  /v1/staff/patients/{patientId}:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/staff-patient-api
+        variables:
+          project-ref: { default: example }
+      - { url: http://127.0.0.1:54321/functions/v1/staff-patient-api, description: Local Supabase stack }
+    parameters:
+      - { name: patientId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: Read a patient booking profile (staff only)
+      security: [{ StaffBearer: [], anonKey: [] }]
+      responses:
+        '200':
+          description: Booking contact and demographic fields only.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffPatientResponse' }
+        '405': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: Patient record not found. }
+    patch:
+      summary: Update allowed patient profile fields (staff only)
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffPatientUpdateRequest' }
+      responses:
+        '200':
+          description: Updated patient booking profile.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffPatientResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '405': { $ref: '#/components/responses/RequestError' }
+        '413': { $ref: '#/components/responses/RequestError' }
+        '415': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: Patient record not found. }
+        '422': { description: Invalid patient fields. }
+
 components:
   securitySchemes:
+    StaffBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Supabase access token for an active receptionist or clinic administrator.
     anonKey:
       type: apiKey
       in: header
@@ -386,6 +486,21 @@ components:
         too, as the gateway expects). It grants no unpublished data — RLS stays
         authoritative.
   responses:
+    RequestError:
+      description: Invalid request or unsupported field.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/StaffApiError' }
+    Unauthorized:
+      description: Missing or invalid staff access token.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/StaffApiError' }
+    Forbidden:
+      description: Authenticated account is not an active staff member.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/StaffApiError' }
     TooManyRequests:
       description: Server-side rate limit exhausted for this client or globally.
       headers:
@@ -409,6 +524,73 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
           example: { ok: false, code: unavailable }
   schemas:
+    StaffApiError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code]
+          properties:
+            code: { type: string, example: forbidden }
+            matches:
+              type: array
+              description: Safe patient profile matches returned with duplicate_contact only.
+              items: { $ref: '#/components/schemas/StaffPatient' }
+    StaffPatientResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [patient]
+          properties:
+            patient: { $ref: '#/components/schemas/StaffPatient' }
+    StaffPatient:
+      type: object
+      required: [id, patient_code, full_name, phone, email]
+      properties:
+        id: { type: string, format: uuid }
+        patient_code: { type: string, pattern: '^P[A-Z0-9]{6}$' }
+        full_name: { type: string }
+        phone: { type: string }
+        email: { type: [string, 'null'] }
+        date_of_birth: { type: [string, 'null'], format: date }
+        gender: { type: [string, 'null'], enum: [male, female, other, null] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    StaffPatientSearchResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [items, total, limit, offset]
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/StaffPatient' } }
+            total: { type: integer, minimum: 0 }
+            limit: { type: integer, minimum: 1, maximum: 50 }
+            offset: { type: integer, minimum: 0 }
+    StaffPatientCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [full_name, phone]
+      properties:
+        full_name: { type: string, minLength: 2, maxLength: 200 }
+        phone: { type: string, minLength: 6, maxLength: 32 }
+        email: { type: [string, 'null'], maxLength: 200 }
+        date_of_birth: { type: [string, 'null'], format: date }
+        gender: { type: [string, 'null'], enum: [male, female, other, null] }
+    StaffPatientUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        full_name: { type: string, minLength: 2, maxLength: 200 }
+        phone: { type: string, minLength: 6, maxLength: 32 }
+        email: { type: [string, 'null'], maxLength: 200 }
+        date_of_birth: { type: [string, 'null'], format: date }
+        gender: { type: [string, 'null'], enum: [male, female, other, null] }
     ErrorResponse:
       type: object
       required: [ok, code]
