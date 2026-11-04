@@ -391,7 +391,7 @@ begin
          or v_text::int not between 0 and 80 then
         return jsonb_build_object('ok', false, 'code', 'invalid_years_experience');
       end if;
-      v_norm := jsonb_set(v_norm, array['years_experience'], v_text::int::jsonb);
+      v_norm := jsonb_set(v_norm, array['years_experience'], to_jsonb(v_text::int));
     end if;
   end if;
 
@@ -691,7 +691,7 @@ begin
          or v_text::int not between 1 and 1440 then
         return jsonb_build_object('ok', false, 'code', 'invalid_duration');
       end if;
-      v_norm := jsonb_set(v_norm, array['duration_minutes'], v_text::int::jsonb);
+      v_norm := jsonb_set(v_norm, array['duration_minutes'], to_jsonb(v_text::int));
     end if;
   end if;
 
@@ -706,7 +706,7 @@ begin
          or v_text::int not between 0 and 1440 then
         return jsonb_build_object('ok', false, 'code', 'invalid_buffer');
       end if;
-      v_norm := jsonb_set(v_norm, array['buffer_minutes'], v_text::int::jsonb);
+      v_norm := jsonb_set(v_norm, array['buffer_minutes'], to_jsonb(v_text::int));
     end if;
   end if;
 
@@ -1162,7 +1162,7 @@ begin
   -- Exact duplicates keep their distinct verdict (the unique constraint would
   -- also catch them, but the pre-check makes the result independent of the
   -- constraint and stable under the lock held for this doctor).
-  select 1 from public.doctor_weekly_hours w
+  perform 1 from public.doctor_weekly_hours w
     where w.doctor_slug = p_doctor
       and w.weekday = v_weekday
       and w.starts_at_local = v_starts::time
@@ -1180,7 +1180,7 @@ begin
   -- existing start equal to the new end fails existing_start < v_ends. The
   -- doctor row FOR UPDATE lock above serializes this probe against inserts
   -- for the same doctor, so concurrent additions cannot race past it.
-  select 1 from public.doctor_weekly_hours w
+  perform 1 from public.doctor_weekly_hours w
     where w.doctor_slug = p_doctor
       and w.weekday = v_weekday
       and v_starts::time < w.ends_at_local
