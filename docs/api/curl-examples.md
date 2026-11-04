@@ -1,4 +1,4 @@
-# curl examples — clinic APIs (issues #64-#66)
+# curl examples — clinic APIs (issues #64-#68)
 
 Base URL on a local stack (edge functions are served when the API is up):
 
@@ -507,3 +507,123 @@ curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments/3b09dc79-99f3-4e89-a590-
   -H "Content-Type: application/json" \
   -d '{"status":"completed"}'
 ```
+
+## Administrator clinic settings (issue #68)
+
+Base URL: `https://<project-ref>.supabase.co/functions/v1/admin-clinic-api`.
+For a local stack use `http://127.0.0.1:54321/functions/v1/admin-clinic-api`.
+Set `ADMIN_BASE` to the selected URL, `SUPABASE_ANON_KEY` to the project anon
+key, `ADMIN_ACCESS_TOKEN` to a signed-in active administrator's Supabase
+access token, and `ADMIN_API_AUDIENCE` to the deployment's dedicated
+administrator-audience credential.
+
+Generate the audience credential once per environment and configure it as an
+Edge Function secret (`supabase secrets set ADMIN_API_AUDIENCE=<value>`); use
+placeholders everywhere else in these examples. The audience is checked with a
+constant-time comparison; a missing or wrong value is a generic
+`401 invalid_admin_audience`. Every route also requires the active
+administrator access token: receptionists, patients, and inactive staff get
+`403 forbidden` because the database re-verifies the role server-side, even if
+they present the audience credential. Responses are field-allowlisted, and
+every successful update is recorded in the audit trail with the acting
+administrator and before/after values.
+
+### GET /v1/admin/clinic-settings — read the settings
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/clinic-settings" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE"
+```
+
+```json
+{
+  "data": {
+    "settings": {
+      "name": "عيادات بيور سمايل لطب الأسنان",
+      "name_en": "Pure Smile Dental Clinics",
+      "tagline": "ابتسامتك تبدأ من هنا",
+      "tagline_en": "Your smile starts here",
+      "phone": "01558629998",
+      "whatsapp": "201558629998",
+      "email": "hello@clinicconnect.eg",
+      "address": "شارع التسعين، التجمع الخامس، القاهرة الجديدة، مصر",
+      "address_en": "90th Street, Fifth Settlement, New Cairo, Egypt",
+      "working_hours": [
+        { "day": "السبت – الخميس", "dayEn": "Saturday – Thursday", "time": "10:00 ص – 10:00 م", "timeEn": "10:00 AM – 10:00 PM" }
+      ],
+      "map_embed_url": "https://maps.google.com/maps?q=New%20Cairo&output=embed",
+      "facebook_url": "https://www.facebook.com/PureSmileTestv01",
+      "instagram_url": null,
+      "twitter_url": null,
+      "youtube_url": null,
+      "is_published": true,
+      "updated_at": "2026-11-04T12:00:00Z"
+    }
+  }
+}
+```
+
+### PATCH /v1/admin/clinic-settings — update allowed fields
+
+Send only the fields being changed from `name`, `name_en`, `tagline`,
+`tagline_en`, `phone`, `whatsapp`, `email`, `address`, `address_en`,
+`working_hours`, `map_embed_url`, `facebook_url`, `instagram_url`,
+`twitter_url`, `youtube_url`, and `is_published`. URL fields may be `null` to
+clear them.
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/clinic-settings" -X PATCH \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "whatsapp": "201558629998",
+    "working_hours": [
+      { "day": "السبت – الخميس", "dayEn": "Saturday – Thursday", "time": "10:00 ص – 10:00 م", "timeEn": "10:00 AM – 10:00 PM" },
+      { "day": "الجمعة", "dayEn": "Friday", "time": "مواعيد بالحجز", "timeEn": "By appointment" }
+    ],
+    "is_published": true
+  }'
+```
+
+The response is
+`{ "data": { "settings": { ... }, "changes": [ { "field": "whatsapp", "before": "...", "after": "..." } ] } }`
+with one entry per field that actually moved; sending identical values
+succeeds with `"changes": []` and writes no audit row. Once `is_published` is
+true the public `GET /v1/clinic` endpoint publishes the updated values.
+
+### Error verdicts
+
+```sh
+# Missing or wrong audience credential (constant-time, generic code)
+curl -sS -i "$ADMIN_BASE/v1/admin/clinic-settings" \
+  -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN"
+# -> HTTP 401  { "error": { "code": "invalid_admin_audience" } }
+
+# Patient/receptionist token: the database role check re-verifies server-side
+# -> HTTP 403  { "error": { "code": "forbidden" } }
+
+# Unsupported field is rejected, never ignored
+curl -sS -i "$ADMIN_BASE/v1/admin/clinic-settings" -X PATCH \
+  -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" -H "Content-Type: application/json" \
+  -d '{"injected_column":"x"}'
+# -> HTTP 400  { "error": { "code": "unknown_field" } }
+
+# Out-of-bounds field value (nothing is applied)
+curl -sS -i "$ADMIN_BASE/v1/admin/clinic-settings" -X PATCH \
+  -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" -H "Content-Type: application/json" \
+  -d '{"email":"not-an-email"}'
+# -> HTTP 422  { "error": { "code": "invalid_email" } }
+```
+
+Other codes: `400 empty_update`/`invalid_body`, `401 unauthorized`,
+`404 not_found`, `405 method_not_allowed`, `413 payload_too_large`,
+`415 invalid_content_type`, `422 invalid_name`, `invalid_tagline`,
+`invalid_address`, `invalid_phone`, `invalid_working_hours`, `invalid_url`,
+`invalid_is_published`, and `503 backend_not_configured` when the audience
+secret (or platform wiring) is missing on the deployment.

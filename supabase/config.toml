@@ -10,6 +10,16 @@ verify_jwt = true
 [functions.staff-appointment-api]
 verify_jwt = true
 
+[functions.admin-clinic-api]
+# Administrator clinic settings API (issue #68). Requires a user JWT, so the
+# gateway check stays on; the dedicated administrator audience credential
+# (ADMIN_API_AUDIENCE) is checked inside handler.js like the
+# notification-delivery worker token. Set it as a project secret on hosted
+# deployments; on a local stack, configure it for the edge runtime before
+# running the admin API-boundary suite (see the suite header in
+# tests/integration/admin-clinic-api.test.mjs).
+verify_jwt = true
+
 [api]
 enabled = true
 # Port to use for the API URL.
