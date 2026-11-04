@@ -260,3 +260,319 @@ test('wrong method, unknown route, and bad bodies are refused', async () => {
   }))).status, 400);
   assert.equal(calls.length, 0);
 });
+
+// ---------------------------------------------------------------------------
+// Doctor, service, eligibility & schedule routes (issue #69): the same two
+// credential gates cover every new route, and every mutation is forwarded to
+// its SECURITY DEFINER RPC with strictly normalized fields.
+// ---------------------------------------------------------------------------
+
+const URL_FOR = (suffix) => BASE.replace('clinic-settings', suffix);
+const DOCTORS = URL_FOR('doctors');
+const SERVICES = URL_FOR('services');
+const DOCTOR_SERVICES = URL_FOR('doctor-services');
+const WEEKLY = URL_FOR('schedule/dr-admin/weekly-hours');
+const EXCEPTIONS = URL_FOR('schedule/dr-admin/exceptions');
+const JSON_HEADERS = { ...AUDIENCE_HEADERS, 'content-type': 'application/json' };
+
+test('#69: every new admin route requires the bearer token first, then the audience', async () => {
+  const { handler, calls } = setup(() => assert.fail('must not call backend without credentials'));
+  for (const url of [DOCTORS, SERVICES, DOCTOR_SERVICES, WEEKLY, EXCEPTIONS]) {
+    const missingToken = await handler(new Request(url, { headers: { 'x-admin-audience': ENV.ADMIN_API_AUDIENCE } }));
+    assert.equal(missingToken.status, 401, url);
+    assert.equal((await missingToken.json()).error.code, 'unauthorized');
+
+    const wrongAudience = await handler(new Request(url, {
+      headers: { authorization: `Bearer ${JWT}`, 'x-admin-audience': 'wrong' },
+    }));
+    assert.equal(wrongAudience.status, 401, url);
+    assert.equal((await wrongAudience.json()).error.code, 'invalid_admin_audience');
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('#69: unknown admin routes are 404 before the credential gates', async () => {
+  const { handler, calls } = setup(() => assert.fail('must not reach backend'));
+  assert.equal((await handler(new Request('https://edge.invalid/admin-clinic-api/v1/admin/nope'))).status, 404);
+  // Known resources with malformed sub-paths answer 404 after the credential
+  // gates (same doctrine as the #68 settings route).
+  assert.equal((await handler(new Request('https://edge.invalid/admin-clinic-api/v1/admin/schedule/dr-x/nope', {
+    headers: AUDIENCE_HEADERS,
+  }))).status, 404);
+  assert.equal((await handler(new Request('https://edge.invalid/admin-clinic-api/v1/admin/doctors/one/two/three', {
+    headers: AUDIENCE_HEADERS,
+  }))).status, 404);
+  assert.equal(calls.length, 0);
+});
+
+test('#69: doctor list answers the allowlisted projection only', async () => {
+  const { handler, calls } = setup(() => ({
+    body: {
+      ok: true,
+      doctors: [{
+        slug: 'dr-x', name_ar: 'د', name_en: 'D', specialty_ar: 'ت', specialty_en: 'S',
+        bio_ar: '', bio_en: '', years_experience: 3, image_url: null, is_active: true,
+        created_at: 'must-not-cross', role: 'administrator',
+      }],
+    },
+  }));
+  const response = await handler(new Request(DOCTORS, { headers: AUDIENCE_HEADERS }));
+  assert.equal(response.status, 200);
+  assert.equal(calls[0].url.endsWith('/rpc/admin_list_doctors'), true);
+  assert.deepEqual(calls[0].body, {});
+  const { data } = await response.json();
+  assert.deepEqual(data.map((d) => ({ slug: d.slug, is_active: d.is_active, keys: Object.keys(d).sort() })), [
+    {
+      slug: 'dr-x',
+      is_active: true,
+      keys: ['bio_ar', 'bio_en', 'image_url', 'is_active', 'name_ar', 'name_en',
+        'specialty_ar', 'specialty_en', 'slug', 'years_experience'].sort(),
+    },
+  ]);
+});
+
+test('#69: doctor create forwards the normalized patch and answers 201', async () => {
+  const { handler, calls } = setup(() => ({
+    body: { ok: true, doctor: { slug: 'dr-new', name_ar: 'د', is_active: true }, changes: [] },
+  }));
+  const response = await handler(new Request(DOCTORS, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      slug: 'dr-new',
+      name_ar: '  د. جديد  ',
+      name_en: 'Dr. New',
+      specialty_ar: 'تجميل',
+      specialty_en: 'Cosmetic',
+    }),
+  }));
+  assert.equal(response.status, 201);
+  assert.equal(calls[0].url.endsWith('/rpc/admin_create_doctor'), true);
+  assert.deepEqual(calls[0].body, {
+    p_patch: {
+      slug: 'dr-new',
+      name_ar: 'د. جديد',
+      name_en: 'Dr. New',
+      specialty_ar: 'تجميل',
+      specialty_en: 'Cosmetic',
+    },
+  });
+});
+
+test('#69: doctor create rejects unknown fields and malformed values before the backend', async () => {
+  const { handler, calls } = setup(() => assert.fail('must not call backend for invalid input'));
+  const cases = [
+    [JSON.stringify({ slug: 'dr-x', name_ar: 'a', name_en: 'b', specialty_ar: 'c', specialty_en: 'd', extra: 1 }), 'unknown_field', 400],
+    [JSON.stringify({ name_ar: 'a', name_en: 'b', specialty_ar: 'c', specialty_en: 'd' }), 'invalid_slug', 422],
+    [JSON.stringify({ slug: 'Bad Slug', name_ar: 'a', name_en: 'b', specialty_ar: 'c', specialty_en: 'd' }), 'invalid_slug', 422],
+    [JSON.stringify({ slug: 'dr-x', name_en: 'b', specialty_ar: 'c', specialty_en: 'd' }), 'invalid_name_ar', 422],
+    [JSON.stringify({ slug: 'dr-x', name_ar: 'a', name_en: 'b', specialty_ar: 'c', specialty_en: 'd', years_experience: -1 }), 'invalid_years_experience', 422],
+    [JSON.stringify({ slug: 'dr-x', name_ar: 'a', name_en: 'b', specialty_ar: 'c', specialty_en: 'd', image_url: 'javascript:alert(1)' }), 'invalid_image_url', 422],
+    [JSON.stringify({ slug: 'dr-x', name_ar: 'a', name_en: 'b', specialty_ar: 'c', specialty_en: 'd', is_active: 'yes' }), 'invalid_is_active', 422],
+    [JSON.stringify({}), 'empty_update', 400],
+  ];
+  for (const [body, code, status] of cases) {
+    const response = await handler(new Request(DOCTORS, {
+      method: 'POST', headers: JSON_HEADERS, body,
+    }));
+    assert.equal(response.status, status, code);
+    assert.deepEqual(await response.json(), { error: { code } });
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('#69: doctor patch refuses a slug field and forwards path slug + patch', async () => {
+  const { handler, calls } = setup(() => ({
+    body: { ok: true, doctor: { slug: 'dr-admin', name_ar: 'د', is_active: true }, changes: [] },
+  }));
+  const slug = await handler(new Request(`${DOCTORS}/dr-admin`, {
+    method: 'PATCH', headers: JSON_HEADERS,
+    body: JSON.stringify({ slug: 'dr-other', bio_en: 'x' }),
+  }));
+  assert.equal(slug.status, 400);
+  assert.deepEqual(await slug.json(), { error: { code: 'unknown_field' } });
+  assert.equal(calls.length, 0);
+
+  const good = await handler(new Request(`${DOCTORS}/dr-admin`, {
+    method: 'PATCH', headers: JSON_HEADERS,
+    body: JSON.stringify({ bio_en: '  x  ', years_experience: null }),
+  }));
+  assert.equal(good.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url.endsWith('/rpc/admin_update_doctor'), true);
+  assert.deepEqual(calls[0].body, { p_doctor: 'dr-admin', p_patch: { bio_en: 'x', years_experience: null } });
+});
+
+test('#69: verdict codes map to exact statuses (forbidden/not_found/duplicate/invalid_*)', async () => {
+  const cases = [
+    ['forbidden', 403],
+    ['not_found', 404],
+    ['duplicate', 409],
+    ['invalid_slug', 422],
+  ];
+  for (const [code, status] of cases) {
+    const { handler } = setup(() => ({ body: { ok: false, code } }));
+    const response = await handler(new Request(`${DOCTORS}/dr-admin`, {
+      method: 'PATCH', headers: JSON_HEADERS,
+      body: JSON.stringify({ bio_en: 'x' }),
+    }));
+    assert.equal(response.status, status, code);
+    assert.deepEqual(await response.json(), { error: { code } });
+  }
+});
+
+// An overlapping same-doctor/weekday window is refused by the admin RPC as a
+// dedicated verdict (the availability generator emits one row per window, so
+// overlap would duplicate slot starts); the handler must map it to 409 —
+// never the 503 fail-closed fallback of an unknown code.
+test('#69: overlapping_window verdict maps to 409, unknown codes stay fail-closed 503', async () => {
+  const { handler } = setup(() => ({
+    body: { ok: false, code: 'overlapping_window' },
+  }));
+  const response = await handler(new Request(WEEKLY, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ weekday: 1, starts_at_local: '10:00', ends_at_local: '12:00' }),
+  }));
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), { error: { code: 'overlapping_window' } });
+
+  const fallback = setup(() => ({ body: { ok: false, code: 'some_new_db_code' } })).handler;
+  const fallbackResponse = await fallback(new Request(WEEKLY, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ weekday: 1, starts_at_local: '10:00', ends_at_local: '12:00' }),
+  }));
+  assert.equal(fallbackResponse.status, 503);
+  assert.deepEqual(await fallbackResponse.json(), { error: { code: 'backend_unavailable' } });
+});
+
+test('#69: service create and schedule validators keep duration/buffer/window rules', async () => {
+  const { handler, calls } = setup(() => assert.fail('must not call backend for invalid input'));
+  const cases = [
+    [SERVICES, 'POST', JSON.stringify({ slug: 's', name_ar: 'a', name_en: 'b', duration_minutes: 0 }), 'invalid_duration', 422],
+    [SERVICES, 'POST', JSON.stringify({ slug: 's', name_ar: 'a', name_en: 'b', buffer_minutes: -5 }), 'invalid_buffer', 422],
+    [SERVICES, 'POST', JSON.stringify({ slug: 's', name_ar: 'a', name_en: 'b', pain_level: 'extreme' }), 'invalid_pain_level', 422],
+    [SERVICES, 'POST', JSON.stringify({ slug: 's', name_ar: 'a', name_en: 'b', icon: '' }), 'invalid_icon', 422],
+    [WEEKLY, 'POST', JSON.stringify({ weekday: 7, starts_at_local: '09:00', ends_at_local: '10:00' }), 'invalid_weekday', 422],
+    [WEEKLY, 'POST', JSON.stringify({ weekday: 1, starts_at_local: '9:00', ends_at_local: '10:00' }), 'invalid_time', 422],
+    [WEEKLY, 'POST', JSON.stringify({ weekday: 1, starts_at_local: '10:00', ends_at_local: '10:00' }), 'invalid_window', 422],
+    [EXCEPTIONS + '/2026-02-30', 'PUT', JSON.stringify({ kind: 'closed' }), 'invalid_date', 422],
+    [EXCEPTIONS + '/2026-06-01', 'PUT', JSON.stringify({ kind: 'noon' }), 'invalid_kind', 422],
+    [EXCEPTIONS + '/2026-06-01', 'PUT', JSON.stringify({ kind: 'closed', starts_at_local: '09:00' }), 'invalid_window', 422],
+    [EXCEPTIONS + '/2026-06-01', 'PUT', JSON.stringify({ kind: 'hours', ends_at_local: '12:00' }), 'invalid_time', 422],
+  ];
+  for (const [url, method, body, code, status] of cases) {
+    const response = await handler(new Request(url, { method, headers: JSON_HEADERS, body }));
+    const parsed = await response.json();
+    assert.equal(response.status, status, `${code} -> ${JSON.stringify(parsed)}`);
+    assert.deepEqual(parsed, { error: { code } });
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('#69: valid service/eligibility/schedule writes forward exactly the supported fields', async () => {
+  const { handler, calls } = setup(() => ({
+    body: {
+      ok: true,
+      service: { slug: 's-new', name_ar: 'أ', is_active: true },
+      doctor: 'dr-admin',
+      eligibility: [],
+      weekly_hours: [],
+      exception: { id: crypto.randomUUID(), exception_date: '2026-06-01', kind: 'closed' },
+    },
+  }));
+
+  const service = await handler(new Request(SERVICES, {
+    method: 'POST', headers: JSON_HEADERS,
+    body: JSON.stringify({ slug: 's-new', name_ar: 'أ', name_en: 'Service', duration_minutes: 45, buffer_minutes: 0 }),
+  }));
+  assert.equal(service.status, 201);
+  assert.equal(calls[0].url.endsWith('/rpc/admin_create_service'), true);
+  assert.deepEqual(calls[0].body, {
+    p_patch: { slug: 's-new', name_ar: 'أ', name_en: 'Service', duration_minutes: 45, buffer_minutes: 0 },
+  });
+
+  await handler(new Request(DOCTOR_SERVICES, {
+    method: 'POST', headers: JSON_HEADERS,
+    body: JSON.stringify({ doctor: 'dr-admin', service: 's-new' }),
+  }));
+  assert.equal(calls[1].url.endsWith('/rpc/admin_add_doctor_service'), true);
+  assert.deepEqual(calls[1].body, { p_doctor: 'dr-admin', p_service: 's-new' });
+
+  await handler(new Request(`${DOCTOR_SERVICES}/dr-admin/s-new`, { method: 'DELETE', headers: AUDIENCE_HEADERS }));
+  assert.equal(calls[2].url.endsWith('/rpc/admin_delete_doctor_service'), true);
+  assert.deepEqual(calls[2].body, { p_doctor: 'dr-admin', p_service: 's-new' });
+
+  await handler(new Request(WEEKLY, {
+    method: 'POST', headers: JSON_HEADERS,
+    body: JSON.stringify({ weekday: 0, starts_at_local: '09:00', ends_at_local: '17:00' }),
+  }));
+  assert.equal(calls[3].url.endsWith('/rpc/admin_add_weekly_hours'), true);
+  assert.deepEqual(calls[3].body, {
+    p_doctor: 'dr-admin',
+    p_patch: { weekday: 0, starts_at_local: '09:00', ends_at_local: '17:00' },
+  });
+
+  await handler(new Request(EXCEPTIONS + '/2026-06-01', {
+    method: 'PUT', headers: JSON_HEADERS,
+    body: JSON.stringify({ kind: 'closed', reason_en: 'Leave' }),
+  }));
+  assert.equal(calls[4].url.endsWith('/rpc/admin_set_schedule_exception'), true);
+  assert.deepEqual(calls[4].body, {
+    p_doctor: 'dr-admin', p_date: '2026-06-01',
+    p_patch: { kind: 'closed', reason_en: 'Leave' },
+  });
+
+  await handler(new Request(EXCEPTIONS + '/2026-06-01', { method: 'DELETE', headers: AUDIENCE_HEADERS }));
+  assert.equal(calls[5].url.endsWith('/rpc/admin_delete_schedule_exception'), true);
+  assert.deepEqual(calls[5].body, { p_doctor: 'dr-admin', p_date: '2026-06-01' });
+});
+
+test('#69: eligibility list requires a doctor query; unknown query fields are refused', async () => {
+  const { handler, calls } = setup(() => ({
+    body: { ok: true, eligibility: [] },
+  }));
+  const none = await handler(new Request(DOCTOR_SERVICES, { headers: AUDIENCE_HEADERS }));
+  assert.equal(none.status, 400);
+  assert.deepEqual(await none.json(), { error: { code: 'invalid_input' } });
+
+  const extra = await handler(new Request(`${DOCTOR_SERVICES}?doctor=dr-x&admin=1`, { headers: AUDIENCE_HEADERS }));
+  assert.equal(extra.status, 400);
+  assert.deepEqual(await extra.json(), { error: { code: 'unknown_query_parameter' } });
+
+  const okHandler = await handler(new Request(`${DOCTOR_SERVICES}?doctor=dr-admin`, { headers: AUDIENCE_HEADERS }));
+  assert.equal(okHandler.status, 200);
+  assert.equal(calls[0].url.endsWith('/rpc/admin_list_doctor_services'), true);
+  assert.deepEqual(calls[0].body, { p_doctor: 'dr-admin' });
+});
+
+test('#69: weekly-hours delete needs a uuid-shaped id; wrong verbs are 405', async () => {
+  const { handler, calls } = setup(() => ({ body: { ok: true } }));
+  assert.equal((await handler(new Request(`${WEEKLY}/not-a-uuid`, {
+    method: 'DELETE', headers: AUDIENCE_HEADERS,
+  }))).status, 422);
+
+  for (const [url, method, hasBody] of [
+    [DOCTORS, 'PUT'],
+    [DOCTORS, 'DELETE'],
+    [`${SERVICES}/s-x`, 'DELETE'],
+    [WEEKLY, 'PUT'],
+    [EXCEPTIONS, 'PUT'],
+  ]) {
+    const response = await handler(new Request(url, {
+      method,
+      headers: hasBody === undefined ? AUDIENCE_HEADERS : JSON_HEADERS,
+      body: hasBody === undefined ? undefined : JSON.stringify({ kind: 'closed' }),
+    }));
+    assert.equal(response.status, 405, `${method} ${url}`);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('#69: malformed list snapshots fail closed', async () => {
+  const { handler } = setup(() => ({ body: { ok: true, doctors: 'junk' } }));
+  const response = await handler(new Request(DOCTORS, { headers: AUDIENCE_HEADERS }));
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: { code: 'backend_unavailable' } });
+});
