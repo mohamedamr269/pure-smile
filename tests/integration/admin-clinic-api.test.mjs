@@ -56,7 +56,10 @@ const describeHelper = tested ? describe : describe.skip;
 
 const RUN_TAG = crypto.randomBytes(6).toString('hex');
 const FUNCTION_BASE = `${URL}/functions/v1/admin-clinic-api/v1/admin/clinic-settings`;
+const ADMIN_API_BASE = `${URL}/functions/v1/admin-clinic-api/v1/admin`;
 const PUBLIC_CLINIC = `${URL}/functions/v1/public-clinic-api/v1/clinic`;
+const PUBLIC_DOCTORS = `${URL}/functions/v1/public-clinic-api/v1/doctors`;
+const PUBLIC_AVAILABILITY = `${URL}/functions/v1/public-clinic-api/v1/availability`;
 
 // Exactly the fields the settings read/update responses may contain
 // (the handler allowlist; everything else must never leak).
@@ -114,6 +117,59 @@ const publicClinicGet = async () => {
   try { body = JSON.parse(text); } catch { body = { __raw: text }; }
   return { status: response.status, body };
 };
+
+/** GET against any public discovery/availability route (anonymous, Bearer anon). */
+const publicApiGet = async (fullUrl) => {
+  const response = await globalThis.fetch(fullUrl, {
+    headers: { authorization: `Bearer ${ANON_KEY}` },
+  });
+  const text = await response.text();
+  let body;
+  try { body = JSON.parse(text); } catch { body = { __raw: text }; }
+  return { status: response.status, body };
+};
+
+/** HTTP call against the deployed admin function's #69 routes with the exact
+ *  credential header set production callers must present (or deliberately not). */
+const adminCall = async (pathSuffix, {
+  method = 'GET',
+  body,
+  token, // undefined: defaults to the active administrator token; null: omitted
+  audience = ADMIN_AUDIENCE,
+} = {}) => {
+  const effectiveToken = token === undefined ? adminToken : token;
+  const headers = {
+    apikey: ANON_KEY,
+    ...(effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}),
+    ...(audience !== null ? { 'x-admin-audience': audience } : {}),
+    ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+  };
+  const response = await globalThis.fetch(`${ADMIN_API_BASE}${pathSuffix}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { parsed = { __raw: text }; }
+  return { status: response.status, headers: response.headers, body: parsed };
+};
+
+/** Cairo (Africa/Cairo) calendar date `offsetDays` days from today. */
+const cairoDate = (offsetDays) => {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+  });
+  const today = formatter.format(new Date());
+  const date = new Date(`${today}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + offsetDays);
+  return date.toISOString().slice(0, 10);
+};
+
+/** The #69 integration fixtures are created through the API itself and wholly
+ *  removed in after() (schedule rows cascade from the doctor). */
+let testDoctorSlug = null;
+let testServiceSlug = null;
 
 let service; // service-role client: snapshot/restore + cleanup only
 
@@ -230,6 +286,18 @@ describeHelper('administrator clinic settings API (issue #68) on isolated Supaba
       await service.auth.admin.deleteUser(uid);
     }
     await cleanupAudit();
+    // #69 fixtures: schedule rows cascade from the doctor row.
+    if (testDoctorSlug !== null) {
+      const removedDoctor = await service.from('doctors').delete().eq('slug', testDoctorSlug);
+      assert.ifError(removedDoctor.error);
+    }
+    if (testServiceSlug !== null) {
+      const removedService = await service.from('services').delete().eq('slug', testServiceSlug);
+      assert.ifError(removedService.error);
+    }
+    const removedAdminAudit = await service.from('clinic_admin_audit').delete()
+      .gt('created_at', suiteStartedAt);
+    assert.ifError(removedAdminAudit.error);
     await restoreSettings();
   });
 
@@ -423,6 +491,466 @@ describeHelper('administrator clinic settings API (issue #68) on isolated Supaba
         assert.equal(data?.ok, false, label);
         assert.equal(data?.code, 'forbidden', label);
       }
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Doctor, service, eligibility & schedule administration (issue #69):
+  // everything below is driven EXCLUSIVELY through the deployed HTTP boundary,
+  // and schedule effects are verified through the anonymous public discovery
+  // API (the same available_slots computation patient booking uses).
+  // ---------------------------------------------------------------------------
+
+  const DOCTOR_ROW_FIELDS = [
+    'bio_ar', 'bio_en', 'image_url', 'is_active', 'name_ar', 'name_en',
+    'slug', 'specialty_ar', 'specialty_en', 'years_experience',
+  ];
+  const ELIGIBILITY_ROW_FIELDS = [
+    'service_is_active', 'service_name_ar', 'service_name_en', 'service_slug',
+  ];
+  const WEEKLY_ROW_FIELDS = ['ends_at_local', 'id', 'starts_at_local', 'weekday'];
+  const EXCEPTION_ROW_FIELDS = [
+    'ends_at_local', 'exception_date', 'id', 'kind', 'reason_ar', 'reason_en',
+    'starts_at_local',
+  ];
+  const VALID_UUID = '00000000-0000-4000-8000-000000000000';
+
+  test('#69: administrator provisions a doctor, a service, and eligibility over the API', async () => {
+    testDoctorSlug = `dr-69-${RUN_TAG}`;
+    testServiceSlug = `svc-69-${RUN_TAG}`;
+
+    const createdDoctor = await adminCall('/doctors', {
+      method: 'POST',
+      body: {
+        slug: testDoctorSlug,
+        name_ar: `دكتور اختبار ${RUN_TAG}`,
+        name_en: `Test Doctor ${RUN_TAG}`,
+        specialty_ar: 'اختبار',
+        specialty_en: 'Integration Testing',
+      },
+    });
+    assert.equal(createdDoctor.status, 201, JSON.stringify(createdDoctor.body));
+    assert.equal(createdDoctor.body.data.doctor.slug, testDoctorSlug);
+    assert.equal(createdDoctor.body.data.doctor.is_active, true);
+    assert.ok(
+      Object.keys(createdDoctor.body.data.doctor).sort().join() === DOCTOR_ROW_FIELDS.join(),
+      'doctor responses stay strictly allowlisted',
+    );
+    // The audit trail records the acting administrator with the full value set.
+    const changes = createdDoctor.body.data.changes;
+    assert.ok(changes.some((c) => c.field === 'name_en' && c.before === null
+      && c.after === `Test Doctor ${RUN_TAG}`));
+
+    const createdService = await adminCall('/services', {
+      method: 'POST',
+      body: {
+        slug: testServiceSlug,
+        name_ar: 'خدمة اختبار',
+        name_en: 'Test Service',
+        description_en: 'Created by the admin API integration suite.',
+        duration_minutes: 30,
+        buffer_minutes: 0,
+      },
+    });
+    assert.equal(createdService.status, 201, JSON.stringify(createdService.body));
+    assert.equal(createdService.body.data.service.duration_minutes, 30);
+    assert.equal(createdService.body.data.service.buffer_minutes, 0);
+
+    const eligibility = await adminCall('/doctor-services', {
+      method: 'POST',
+      body: { doctor: testDoctorSlug, service: testServiceSlug },
+    });
+    assert.equal(eligibility.status, 201, JSON.stringify(eligibility.body));
+
+    const duplicate = await adminCall('/doctor-services', {
+      method: 'POST',
+      body: { doctor: testDoctorSlug, service: testServiceSlug },
+    });
+    assert.equal(duplicate.status, 409);
+    assert.equal(duplicate.body.error.code, 'duplicate');
+
+    const listed = await adminCall(`/doctor-services?doctor=${testDoctorSlug}`);
+    assert.equal(listed.status, 200);
+    assert.ok(listed.body.data.eligibility.some((row) => row.service_slug === testServiceSlug));
+    assert.ok(listed.body.data.eligibility.every(
+      (row) => Object.keys(row).sort().join() === ELIGIBILITY_ROW_FIELDS.join(),
+    ));
+
+    const doctors = await adminCall('/doctors');
+    assert.equal(doctors.status, 200);
+    const row = doctors.body.data.find((d) => d.slug === testDoctorSlug);
+    assert.ok(row, 'the created doctor appears in the administrator list');
+
+    const updated = await adminCall(`/doctors/${testDoctorSlug}`, {
+      method: 'PATCH',
+      body: { bio_en: `Updated bio ${RUN_TAG}`, years_experience: 7 },
+    });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    const bioChange = updated.body.data.changes.find((c) => c.field === 'bio_en');
+    assert.ok(bioChange);
+    assert.equal(bioChange.after, `Updated bio ${RUN_TAG}`);
+    assert.notEqual(bioChange.before, bioChange.after);
+
+    const serviceUpdated = await adminCall(`/services/${testServiceSlug}`, {
+      method: 'PATCH',
+      body: { duration_minutes: 45, buffer_minutes: 0 },
+    });
+    assert.equal(serviceUpdated.status, 200, JSON.stringify(serviceUpdated.body));
+
+    // The append-only audit recorded the acting administrator for these moves.
+    const audit = await service.from('clinic_admin_audit').select('*')
+      .in('actor_user_id', adminUserIds)
+      .order('created_at', { ascending: false })
+      .limit(1);
+    assert.ifError(audit.error);
+    const auditRow = audit.data?.[0];
+    assert.ok(auditRow, 'expected an audit row for the acting administrator');
+    assert.equal(auditRow.entity_id, testServiceSlug);
+  });
+
+  test('#69: invalid catalog/schedule input is refused before any state change', async () => {
+    const cases = [
+      ['/doctors', 'POST', { name_ar: 'د', name_en: 'en', specialty_ar: 'ت', specialty_en: 'e' }, 'invalid_slug', 422],
+      ['/doctors', 'POST', { slug: 'dr-x', name_ar: 'د' }, 'invalid_name_en', 422],
+      [`/services/${testServiceSlug}`, 'PATCH', { duration_minutes: 0 }, 'invalid_duration', 422],
+      [`/services/${testServiceSlug}`, 'PATCH', { buffer_minutes: -1 }, 'invalid_buffer', 422],
+      [`/schedule/${testDoctorSlug}/weekly-hours`, 'POST',
+        { weekday: 7, starts_at_local: '09:00', ends_at_local: '17:00' }, 'invalid_weekday', 422],
+      [`/schedule/${testDoctorSlug}/weekly-hours`, 'POST',
+        { weekday: 1, starts_at_local: '17:00', ends_at_local: '09:00' }, 'invalid_window', 422],
+      [`/schedule/${testDoctorSlug}/exceptions/${cairoDate(3)}`, 'PUT', { kind: 'noon' }, 'invalid_kind', 422],
+      [`/schedule/${testDoctorSlug}/exceptions/${cairoDate(3)}`, 'PUT',
+        { kind: 'hours', ends_at_local: '10:00' }, 'invalid_time', 422],
+      ['/doctors/nonsense-doctor', 'PATCH', { bio_en: 'x' }, 'not_found', 404],
+    ];
+    for (const [path, method, body, code, status] of cases) {
+      const res = await adminCall(path, { method, body });
+      assert.equal(res.status, status, `${code}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.error?.code, code);
+    }
+  });
+
+  test('#69: admin schedule changes flow through the SAME public availability used for booking', async () => {
+    const day = cairoDate(10);
+    const weekday = new Date(`${day}T12:00:00Z`).getUTCDay();
+    const availabilityUrl = (forDay) =>
+      `${PUBLIC_AVAILABILITY}?doctor=${testDoctorSlug}&services=${testServiceSlug}`
+      + `&from=${forDay}&to=${forDay}`;
+
+    // 1. Recurring weekly hours publish bookable slots for the doctor.
+    const added = await adminCall(`/schedule/${testDoctorSlug}/weekly-hours`, {
+      method: 'POST',
+      body: { weekday, starts_at_local: '09:00', ends_at_local: '17:00' },
+    });
+    assert.equal(added.status, 201, JSON.stringify(added.body));
+    assert.equal(added.body.data.weekly_hours.length, 1);
+    const weekly = added.body.data.weekly_hours[0];
+    assert.ok(Object.keys(weekly).sort().join() === WEEKLY_ROW_FIELDS.join());
+
+    const published = await publicApiGet(availabilityUrl(day));
+    assert.equal(published.status, 200, JSON.stringify(published.body));
+    const publishedDay = published.body.data.days[0];
+    assert.equal(publishedDay.code, null, JSON.stringify(publishedDay));
+    assert.ok(publishedDay.slots.length > 0, 'expected bookable slots after publishing weekly hours');
+
+    // 1b. Overlap correctness for the same doctor + weekday. The availability
+    // generator walks every stored window, so overlapping windows would emit
+    // the same slot start twice — the RPC refuses them transactionally under
+    // the doctor row lock, while ADJACENT windows (start == other's end) and
+    // other weekdays stay allowed.
+    const overlapping = await adminCall(`/schedule/${testDoctorSlug}/weekly-hours`, {
+      method: 'POST',
+      body: { weekday, starts_at_local: '10:00', ends_at_local: '12:00' },
+    });
+    assert.equal(overlapping.status, 409, JSON.stringify(overlapping.body));
+    assert.equal(overlapping.body.error?.code, 'overlapping_window');
+
+    const contains = await adminCall(`/schedule/${testDoctorSlug}/weekly-hours`, {
+      method: 'POST',
+      body: { weekday, starts_at_local: '08:00', ends_at_local: '09:30' },
+    });
+    assert.equal(contains.status, 409, JSON.stringify(contains.body));
+    assert.equal(contains.body.error?.code, 'overlapping_window');
+
+    const exactDuplicate = await adminCall(`/schedule/${testDoctorSlug}/weekly-hours`, {
+      method: 'POST',
+      body: { weekday, starts_at_local: '09:00', ends_at_local: '17:00' },
+    });
+    assert.equal(exactDuplicate.status, 409, JSON.stringify(exactDuplicate.body));
+    assert.equal(exactDuplicate.body.error?.code, 'duplicate');
+
+    const adjacent = await adminCall(`/schedule/${testDoctorSlug}/weekly-hours`, {
+      method: 'POST',
+      body: { weekday, starts_at_local: '17:00', ends_at_local: '20:00' },
+    });
+    assert.equal(adjacent.status, 201, JSON.stringify(adjacent.body));
+    assert.equal(adjacent.body.data.weekly_hours.length, 2);
+
+    // The refused window must have left the stored rows untouched: exactly
+    // the two accepted windows remain (09:00-17:00 + adjacent 17:00-20:00).
+    const rows = await adminCall(`/schedule/${testDoctorSlug}/weekly-hours`);
+    assert.equal(rows.status, 200);
+    const dayRows = rows.body.data.weekly_hours.filter((row) => row.weekday === weekday);
+    assert.equal(dayRows.length, 2, JSON.stringify(dayRows));
+    assert.deepEqual(
+      dayRows.map((row) => `${row.starts_at_local}-${row.ends_at_local}`).sort(),
+      ['09:00-17:00', '17:00-20:00'],
+    );
+
+    // Through the public seam, every slot start stays unique after the
+    // same-day additions.
+    const uniqueDay = (await publicApiGet(availabilityUrl(day))).body.data.days[0];
+    const slotLabels = uniqueDay.slots.map((slot) => slot.label);
+    assert.equal(new Set(slotLabels).size, slotLabels.length,
+      `slot starts must be unique: ${JSON.stringify(slotLabels)}`);
+
+    // 2. A date-specific closure removes them from the public seam.
+    const closed = await adminCall(`/schedule/${testDoctorSlug}/exceptions/${day}`, {
+      method: 'PUT',
+      body: { kind: 'closed', reason_en: 'Admin API integration closure' },
+    });
+    assert.equal(closed.status, 200, JSON.stringify(closed.body));
+    assert.ok(closed.body.data.changes.some((c) => c.field === 'kind' && c.after === 'closed'));
+    assert.ok(Object.keys(closed.body.data.exception).sort().join() === EXCEPTION_ROW_FIELDS.join());
+
+    const closedDay = (await publicApiGet(availabilityUrl(day))).body.data.days[0];
+    assert.equal(closedDay.code, 'closed');
+    assert.equal(closedDay.slots.length, 0);
+
+    // 3. Adjusted hours (kind 'hours') replace the day window exactly.
+    const adjusted = await adminCall(`/schedule/${testDoctorSlug}/exceptions/${day}`, {
+      method: 'PUT',
+      body: { kind: 'hours', starts_at_local: '10:00', ends_at_local: '14:00' },
+    });
+    assert.equal(adjusted.status, 200, JSON.stringify(adjusted.body));
+    const adjustedDay = (await publicApiGet(availabilityUrl(day))).body.data.days[0];
+    assert.equal(adjustedDay.code, null, JSON.stringify(adjustedDay));
+    assert.ok(adjustedDay.slots.length > 0);
+    for (const slot of adjustedDay.slots) {
+      assert.ok(slot.label >= '10:00' && slot.label <= '13:45',
+        `slot ${slot.label} must sit inside the adjusted 10:00-14:00 window`);
+    }
+
+    // 4. Deleting the exception returns the recurring weekly result.
+    const deleted = await adminCall(`/schedule/${testDoctorSlug}/exceptions/${day}`, {
+      method: 'DELETE',
+    });
+    assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+    const restoredDay = (await publicApiGet(availabilityUrl(day))).body.data.days[0];
+    assert.equal(restoredDay.code, null);
+    assert.ok(restoredDay.slots.length > 0);
+
+    // Every schedule change above was audited with the acting administrator.
+    const audit = await service.from('clinic_admin_audit').select('*')
+      .in('actor_user_id', adminUserIds)
+      .order('created_at', { ascending: false })
+      .limit(2);
+    assert.ifError(audit.error);
+    const actions = audit.data.map((r) => r.action);
+    assert.ok(actions.includes('schedule_exception.set'), JSON.stringify(actions));
+  });
+
+  test('#69: deactivating a doctor through the API removes it from the public catalog', async () => {
+    const hidden = await adminCall(`/doctors/${testDoctorSlug}`, {
+      method: 'PATCH',
+      body: { is_active: false },
+    });
+    assert.equal(hidden.status, 200, JSON.stringify(hidden.body));
+
+    const publicDuring = await publicApiGet(PUBLIC_DOCTORS);
+    assert.equal(publicDuring.status, 200);
+    assert.ok(!publicDuring.body.data.some((d) => d.slug === testDoctorSlug));
+
+    // Restore so the audit/cascade cleanups keep coherent fixtures.
+    const shown = await adminCall(`/doctors/${testDoctorSlug}`, {
+      method: 'PATCH',
+      body: { is_active: true },
+    });
+    assert.equal(shown.status, 200);
+    const publicAfter = await publicApiGet(PUBLIC_DOCTORS);
+    const row = publicAfter.body.data.find((d) => d.slug === testDoctorSlug);
+    assert.ok(row, 're-activated doctor is publicly visible again');
+    assert.ok(row.services.some((s) => s.slug === testServiceSlug),
+      'eligibility pairs surface through the public doctor catalog');
+  });
+
+  test('#69: receptionist, patient, and anonymous callers are denied every admin mutation and protected read', async () => {
+    const day = cairoDate(5);
+    const routes = [
+      ['/doctors', 'GET'],
+      ['/doctors', 'POST'],
+      [`/doctors/${testDoctorSlug}`, 'PATCH', { name_en: 'Should never apply' }],
+      ['/services', 'GET'],
+      ['/services', 'POST'],
+      [`/services/${testServiceSlug}`, 'PATCH', { duration_minutes: 5 }],
+      [`/doctor-services?doctor=${testDoctorSlug}`, 'GET'],
+      ['/doctor-services', 'POST', { doctor: testDoctorSlug, service: testServiceSlug }],
+      [`/doctor-services/${testDoctorSlug}/${testServiceSlug}`, 'DELETE'],
+      [`/schedule/${testDoctorSlug}/weekly-hours`, 'GET'],
+      [`/schedule/${testDoctorSlug}/weekly-hours`, 'POST',
+        { weekday: 1, starts_at_local: '09:00', ends_at_local: '10:00' }],
+      [`/schedule/${testDoctorSlug}/weekly-hours/${VALID_UUID}`, 'DELETE'],
+      [`/schedule/${testDoctorSlug}/exceptions`, 'GET'],
+      [`/schedule/${testDoctorSlug}/exceptions/${day}`, 'PUT', { kind: 'closed' }],
+      [`/schedule/${testDoctorSlug}/exceptions/${day}`, 'DELETE'],
+    ];
+
+    for (const [label, token] of [['receptionist', receptionistToken], ['patient', patientToken]]) {
+      for (const [path, method, body] of routes) {
+        const res = await adminCall(path, { method, body, token });
+        assert.equal(res.status, 403, `${label} ${method} ${path}: ${JSON.stringify(res.body)}`);
+        assert.equal(res.body.error?.code, 'forbidden', `${label} ${method} ${path}`);
+      }
+    }
+
+    // Anonymous callers lack the bearer credential entirely: 401 before any
+    // route validation or data access.
+    for (const [path, method] of routes) {
+      const res = await adminCall(path, { method, token: null });
+      assert.equal(res.status, 401, `${method} ${path}`);
+      assert.equal(res.body.error?.code, 'unauthorized', `${method} ${path}`);
+    }
+  });
+
+  test('#69: inactive administrators are denied the new routes as well', async () => {
+    const readDenied = await adminCall('/doctors', { token: inactiveAdminToken });
+    assert.equal(readDenied.status, 403);
+    assert.equal(readDenied.body.error?.code, 'forbidden');
+
+    const writeDenied = await adminCall(`/schedule/${testDoctorSlug}/weekly-hours`, {
+      method: 'POST',
+      token: inactiveAdminToken,
+      body: { weekday: 1, starts_at_local: '09:00', ends_at_local: '10:00' },
+    });
+    assert.equal(writeDenied.status, 403);
+    assert.equal(writeDenied.body.error?.code, 'forbidden');
+  });
+
+  test('#69: direct RPC calls to the new administrator seams are denied', async () => {
+    for (const [label, token] of [['receptionist', receptionistToken], ['patient', patientToken]]) {
+      const client = createClient(URL, ANON_KEY, {
+        auth: { persistSession: false },
+        global: { headers: { authorization: `Bearer ${token}` } },
+      });
+      const verdicts = [
+        await client.rpc('admin_list_doctors'),
+        await client.rpc('admin_add_doctor_service', {
+          p_doctor: testDoctorSlug, p_service: testServiceSlug,
+        }),
+        await client.rpc('admin_add_weekly_hours', {
+          p_doctor: testDoctorSlug,
+          p_patch: { weekday: 1, starts_at_local: '09:00', ends_at_local: '10:00' },
+        }),
+        await client.rpc('admin_set_schedule_exception', {
+          p_doctor: testDoctorSlug,
+          p_date: cairoDate(5),
+          p_patch: { kind: 'closed' },
+        }),
+      ];
+      for (const { data, error } of verdicts) {
+        if (error) {
+          assert.ok(
+            error.code === '42501' || error.code === 'P0001' || error.message.includes('forbidden'),
+            label,
+          );
+        } else {
+          assert.equal(data?.ok, false, label);
+          assert.equal(data?.code, 'forbidden', label);
+        }
+      }
+    }
+
+    // The most sensitive single deletion — a schedule exception — is called
+    // DIRECTLY by a receptionist against a row the administrator just stored:
+    // the RPC must refuse it AND leave the row exactly as it was (no effect,
+    // no audit write).
+    const guarded = cairoDate(12);
+    const seeded = await adminCall(`/schedule/${testDoctorSlug}/exceptions/${guarded}`, {
+      method: 'PUT',
+      body: {
+        kind: 'closed',
+        reason_ar: 'سبب اختبار حذف الإجازة',
+        reason_en: 'Direct-RPC guard fixture',
+      },
+    });
+    assert.equal(seeded.status, 200, JSON.stringify(seeded.body));
+
+    const receptionistClient = createClient(URL, ANON_KEY, {
+      auth: { persistSession: false },
+      global: { headers: { authorization: `Bearer ${receptionistToken}` } },
+    });
+    const denied = await receptionistClient.rpc('admin_delete_schedule_exception', {
+      p_doctor: testDoctorSlug,
+      p_date: guarded,
+    });
+    if (denied.error) {
+      assert.ok(
+        denied.error.code === '42501' || denied.error.code === 'P0001'
+          || denied.error.message.includes('forbidden'),
+      );
+    } else {
+      assert.equal(denied.data?.ok, false);
+      assert.equal(denied.data?.code, 'forbidden');
+    }
+
+    const survivor = await service.from('schedule_exceptions').select('kind, exception_date')
+      .eq('doctor_slug', testDoctorSlug)
+      .eq('exception_date', guarded);
+    assert.ifError(survivor.error);
+    assert.equal(survivor.data?.length, 1, 'denied deletion must have NO effect on the stored row');
+    assert.equal(survivor.data?.[0]?.kind, 'closed');
+
+    // And the refused call wrote nothing to the audit trail: no
+    // schedule_exception.delete row may exist for this pair yet.
+    const noAudit = await service.from('clinic_admin_audit').select('action')
+      .eq('action', 'schedule_exception.delete')
+      .eq('entity_id', `${testDoctorSlug}/${guarded}`);
+    assert.ifError(noAudit.error);
+    assert.equal(noAudit.data?.length, 0, 'a refused delete must not write an audit row');
+
+    // Clean the fixture through the administrator seam (also proves it was
+    // still there: an absent row would answer 404).
+    const removed = await adminCall(`/schedule/${testDoctorSlug}/exceptions/${guarded}`, {
+      method: 'DELETE',
+    });
+    assert.equal(removed.status, 200, JSON.stringify(removed.body));
+
+    const deleteAudit = await service.from('clinic_admin_audit').select('changes')
+      .eq('action', 'schedule_exception.delete')
+      .eq('entity_id', `${testDoctorSlug}/${guarded}`)
+      .single();
+    assert.ifError(deleteAudit.error);
+    assert.ok(deleteAudit.data.changes.some(
+      (change) => change.field === 'reason_ar'
+        && change.before === 'سبب اختبار حذف الإجازة' && change.after === null,
+    ));
+    assert.ok(deleteAudit.data.changes.some(
+      (change) => change.field === 'reason_en'
+        && change.before === 'Direct-RPC guard fixture' && change.after === null,
+    ));
+
+    // Anonymous database callers hold no EXECUTE grant on the admin RPCs.
+    const anonClient = createClient(URL, ANON_KEY, { auth: { persistSession: false } });
+    const anonList = await anonClient.rpc('admin_list_doctors');
+    const anonDelete = await anonClient.rpc('admin_delete_schedule_exception', {
+      p_doctor: testDoctorSlug, p_date: guarded,
+    });
+    assert.ok(anonList.error, 'anonymous list RPC must be refused at the grant level');
+    assert.ok(anonDelete.error, 'anonymous delete RPC must be refused at the grant level');
+  });
+
+  test('#69: wrong verbs on the new routes are 405 after the credential gates', async () => {
+    for (const [path, method] of [
+      ['/doctors', 'PUT'],
+      ['/doctors', 'DELETE'],
+      [`/services/${testServiceSlug}`, 'DELETE'],
+      [`/schedule/${testDoctorSlug}/weekly-hours`, 'PUT'],
+      [`/schedule/${testDoctorSlug}/exceptions`, 'POST'],
+      [`/schedule/${testDoctorSlug}/exceptions/${cairoDate(2)}`, 'GET'],
+    ]) {
+      const res = await adminCall(path, { method });
+      assert.equal(res.status, 405, `${method} ${path}`);
+      assert.equal(res.body.error?.code, 'method_not_allowed', `${method} ${path}`);
     }
   });
 });

@@ -1,4 +1,4 @@
-# Public clinic discovery, availability, booking, self-service, staff & administrator API — OpenAPI 3.1 (issues #64-#68).
+# Public clinic discovery, availability, booking, self-service, staff & administrator API — OpenAPI 3.1 (issues #64-#69).
 #
 # Base URL: the Supabase Edge Functions gateway + the function name. On a
 # hosted project: https://<project-ref>.supabase.co/functions/v1/public-clinic-api
@@ -14,7 +14,7 @@
 openapi: 3.1.0
 info:
   title: Pure Smile clinic API
-  version: 1.3.0
+  version: 1.4.0
   description: |
     Versioned patient-facing endpoints (issues #64 and #65):
 
@@ -37,6 +37,12 @@ info:
     token AND the server-side administrator-audience credential (issue #63);
     a compromised audience credential alone is still denied, and the audit
     trail records the acting administrator with before/after values.
+    Administrator doctor, service, eligibility, and schedule administration
+    (issue #69) run on the same function and the same two credentials: doctors
+    and services are created/updated by slug, eligibility pairs govern which
+    services a doctor offers, and recurring weekly hours plus date-specific
+    leave/closure/adjusted-hour exceptions feed the SAME availability
+    computation the public booking API and patients use.
     Responses are field-allowlisted: patient records, appointment history,
     auth/role/finance data, appointment UUIDs, phone numbers, administrative
     notes, publication/active flags, and other private columns are never emitted.
@@ -55,6 +61,9 @@ tags:
   - name: patient-appointments
   - name: staff-appointments
   - name: admin-clinic-settings
+  - name: admin-doctors
+  - name: admin-services
+  - name: admin-schedule
 paths:
   /v1/services:
     get:
@@ -753,6 +762,724 @@ paths:
         '503':
           $ref: '#/components/responses/Unavailable'
 
+  # -------------------------------------------------------------------------
+  # Doctor, service, eligibility & schedule administration (issue #69).
+  # Every route sits on the same admin-clinic-api function as the settings
+  # route and requires the same TWO credentials (administrator JWT +
+  # x-admin-audience). All mutations are validated server-side, applied
+  # atomically, and recorded — with the acting administrator — in the
+  # append-only clinic_admin_audit trail.
+  # -------------------------------------------------------------------------
+
+  /v1/admin/doctors:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    get:
+      tags: [admin-doctors]
+      operationId: listAdminDoctors
+      summary: List every doctor's allowlisted profile (administrator only)
+      description: >-
+        Returns ALL doctors (active and inactive) in the administrator
+        projection — slug, both names, both specialties, bios, experience,
+        image, and the `is_active` flag the public catalog filters on.
+        Nothing else (created_at, internal columns) is ever emitted.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      responses:
+        '200':
+          description: The full administrator doctor list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorListResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [admin-doctors]
+      operationId: createAdminDoctor
+      summary: Create a doctor (administrator only)
+      description: >-
+        Creates one doctor from the allowlisted fields (slug + Arabic/English
+        name + specialty are required). Unknown fields, missing required
+        fields, and out-of-bounds values are refused without any partial
+        application; the creation and the acting administrator are recorded in
+        the audit trail with the full value set. Duplicate slugs answer 409.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminDoctorCreateRequest' }
+      responses:
+        '201':
+          description: The created doctor (allowlisted projection) and the change list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorMutationResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: A doctor with the same slug already exists.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/doctors/{slug}:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    patch:
+      tags: [admin-doctors]
+      operationId: updateAdminDoctor
+      summary: Update one doctor's allowlisted fields (administrator only)
+      description: >-
+        Field-allowlisted partial update for an existing doctor. The slug in
+        the path IS the identity: it can never be patched here, and
+        deactivated doctors (`is_active: false`) drop out of the public
+        doctor catalog immediately. Unknown fields and empty updates are 400;
+        failing values are 422; unknown doctors are 404.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminDoctorUpdateRequest' }
+      responses:
+        '200':
+          description: The updated doctor snapshot and the changes actually applied.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorMutationResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/services:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    get:
+      tags: [admin-services]
+      operationId: listAdminServices
+      summary: List every service's allowlisted configuration (administrator only)
+      description: >-
+        Returns ALL services (active and inactive) including scheduling
+        configuration: `duration_minutes`, `buffer_minutes`, and `pain_level`.
+        A `null` duration means the service is explicitly unbookable until
+        staff configure it; validation on every write keeps the values in
+        their contract ranges.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      responses:
+        '200':
+          description: The full administrator service list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminServiceListResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [admin-services]
+      operationId: createAdminService
+      summary: Create a service (administrator only)
+      description: >-
+        Creates one service (slug + Arabic/English name required).
+        `duration_minutes` (1..1440) and `buffer_minutes` (0..1440) are
+        re-validated on every write and may be explicitly `null` to keep the
+        service unbookable until configured. Use the eligibility routes to
+        make it bookable with one or more doctors. Duplicate slugs answer 409.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminServiceCreateRequest' }
+      responses:
+        '201':
+          description: The created service (allowlisted projection) and the change list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminServiceMutationResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: A service with the same slug already exists.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/services/{slug}:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    patch:
+      tags: [admin-services]
+      operationId: updateAdminService
+      summary: Update one service's allowlisted fields (administrator only)
+      description: >-
+        Field-allowlisted partial update for an existing service. The slug in
+        the path can never be patched. Duration/buffer edits re-validate the
+        full contract (duration 1..1440; buffer 0..1440; each may be `null`
+        to keep the service unbookable). Deactivated services stop being
+        offered and bookable immediately. Unknown services are 404.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminServiceUpdateRequest' }
+      responses:
+        '200':
+          description: The updated service snapshot and the changes actually applied.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminServiceMutationResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/doctor-services:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    get:
+      tags: [admin-doctors]
+      operationId: listAdminDoctorServices
+      summary: List one doctor's service-eligibility pairs (administrator only)
+      description: >-
+        Returns the services this doctor is eligible to perform (all
+        eligibility rows, including inactive services, with the service's
+        `is_active` flag). The `doctor` query parameter is required; unknown
+        query parameters and unknown doctors are refused.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      responses:
+        '200':
+          description: The doctor and its eligibility rows.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorServiceResponse' }
+        '400':
+          description: Missing required query parameter or unknown query parameter.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [admin-doctors]
+      operationId: addAdminDoctorService
+      summary: Grant one doctor eligibility for one service (administrator only)
+      description: >-
+        Creates exactly one eligibility pair so the service surfaces on the
+        doctor in the public catalog and in availability. Both doctor and
+        service must exist; duplicates answer 409. The change is recorded in
+        the audit trail.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminDoctorServicePair' }
+      responses:
+        '201':
+          description: The eligibility pair exists.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorServiceCreatedResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: The doctor is already eligible for the service.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/doctor-services/{doctor}/{service}:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    delete:
+      tags: [admin-doctors]
+      operationId: deleteAdminDoctorService
+      summary: Revoke one doctor's eligibility for one service (administrator only)
+      description: >-
+        Removes the eligibility pair so the service stops surfacing on the
+        doctor in the public catalog and availability. The operation is
+        idempotent: an absent pair answers 200 with `deleted: false` and is
+        NOT audited again; an actual removal IS audited with the acting
+        administrator.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: service
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      responses:
+        '200':
+          description: Whether the pair existed before this call.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorServiceDeletedResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: The doctor or service slug fails validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/schedule/{doctor}/weekly-hours:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    get:
+      tags: [admin-schedule]
+      operationId: listAdminWeeklyHours
+      summary: List one doctor's recurring weekly hours (administrator only)
+      description: >-
+        Returns the recurring weekly availability windows (weekday 0 = Sunday
+        .. 6 = Saturday, Africa/Cairo local HH:MM times, `ends_at_local`
+        strictly after `starts_at_local`) that drive the published
+        bookable-slot grid. Unknown doctors are 404.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      responses:
+        '200':
+          description: The doctor and its weekly-hour windows.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminWeeklyHoursResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [admin-schedule]
+      operationId: addAdminWeeklyHours
+      summary: Add one recurring weekly availability window (administrator only)
+      description: >-
+        Adds one recurring window that must NOT overlap another window already
+        stored for the same doctor and weekday (checked transactionally after
+        the doctor row lock, with half-open intervals in Africa/Cairo local
+        HH:MM time — windows that merely touch, e.g. 09:00–10:00 and
+        10:00–12:00, are still allowed, and an exact duplicate answers `409
+        duplicate` while a crossing window answers `409 overlapping_window`).
+        The check keeps the published bookable-slot grid free of duplicated
+        slot starts. The published schedule and the bookable slots update
+        immediately.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminWeeklyHourRequest' }
+      responses:
+        '201':
+          description: The window was added; the full weekly snapshot is returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminWeeklyHoursCreatedResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: >-
+            The window overlaps an existing same-doctor/same-weekday window
+            (`overlapping_window`; half-open intervals, so adjacent windows
+            that merely touch are allowed) or exactly duplicates one
+            (`duplicate`). Nothing is inserted and nothing is audited.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/schedule/{doctor}/weekly-hours/{id}:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    delete:
+      tags: [admin-schedule]
+      operationId: deleteAdminWeeklyHours
+      summary: Remove one recurring weekly availability window (administrator only)
+      description: >-
+        Deletes one window by UUID (the doctor in the path must own it).
+        Unknown windows answer 404; published availability reflects the change
+        immediately.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: id
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminUuid' }
+      responses:
+        '200':
+          description: The window was removed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDeletedResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '422':
+          description: The id is not a UUID or the doctor slug fails validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/schedule/{doctor}/exceptions:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    get:
+      tags: [admin-schedule]
+      operationId: listAdminScheduleExceptions
+      summary: List one doctor's date-specific schedule exceptions (administrator only)
+      description: >-
+        Returns every date-specific override for the doctor: full-day
+        closures and leave (`kind: closed`), and adjusted-hour days
+        (`kind: hours` with an explicit local window that replaces the
+        recurring one), each with optional Arabic/English reasons.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      responses:
+        '200':
+          description: The doctor and its schedule exceptions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminScheduleExceptionsResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/schedule/{doctor}/exceptions/{date}:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    put:
+      tags: [admin-schedule]
+      operationId: setAdminScheduleException
+      summary: Set (create or replace) one date's schedule exception (administrator only)
+      description: >-
+        Replacement semantics for one doctor-day: `kind: closed` closes the
+        whole day (leave/public holiday — NO window may be provided) and
+        removes that day's bookable slots entirely; `kind: hours` requires a
+        complete `starts_at_local`/`ends_at_local` window (HH:MM, end strictly
+        after start) that replaces the recurring window for that date. An
+        existing row on that date is fully replaced; the row and the acting
+        administrator are recorded in the audit trail. Dates are calendar
+        dates (YYYY-MM-DD), so e.g. 2026-02-30 is 422.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: date
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminDate' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminScheduleExceptionRequest' }
+      responses:
+        '200':
+          description: The stored exception row and the changes actually applied.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminScheduleExceptionMutationResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value or date fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [admin-schedule]
+      operationId: deleteAdminScheduleException
+      summary: Delete one date's schedule exception (administrator only)
+      description: >-
+        Removes the exception so the recurring weekly availability applies to
+        that date again. An absent exception answers 404 (unlike the
+        idempotent eligibility delete).
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: date
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminDate' }
+      responses:
+        '200':
+          description: The exception was removed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminScheduleExceptionDeletedResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '422':
+          description: The date or doctor slug fails validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
 components:
   securitySchemes:
     StaffBearer:
@@ -929,6 +1656,349 @@ components:
           properties:
             settings: { $ref: '#/components/schemas/AdminSettings' }
             changes: { type: array, items: { $ref: '#/components/schemas/AdminSettingsChange' } }
+    AdminSlug:
+      type: string
+      pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$'
+      maxLength: 120
+      description: URL identity of a doctor or service (user-safe slug of Arabic text).
+    AdminUuid:
+      type: string
+      format: uuid
+      description: Identity of one recurring weekly-hour window.
+    AdminDate:
+      type: string
+      format: date
+      description: A real calendar date (YYYY-MM-DD), Africa/Cairo.
+    AdminLocaltime:
+      type: string
+      pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+      example: '09:00'
+      description: Doctor-local (Africa/Cairo) wall-clock time.
+    AdminChange:
+      type: object
+      required: [field, before, after]
+      description: One moved field with its before/after values (allowlisted fields only).
+      properties:
+        field: { type: string }
+        before: {}
+        after: {}
+    AdminDoctor:
+      type: object
+      additionalProperties: false
+      required: [slug, name_ar, name_en, specialty_ar, specialty_en, is_active]
+      description: >-
+        Allowlisted doctor projection — the identity, display texts, and
+        publication flag. created_at and every other column never cross the
+        API.
+      properties:
+        slug: { $ref: '#/components/schemas/AdminSlug' }
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        specialty_ar: { type: string, minLength: 1, maxLength: 500 }
+        specialty_en: { type: string, minLength: 1, maxLength: 500 }
+        bio_ar: { type: [string, 'null'], maxLength: 1000 }
+        bio_en: { type: [string, 'null'], maxLength: 1000 }
+        years_experience: { type: [integer, 'null'], minimum: 0, maximum: 80 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean, description: When false the doctor is hidden from the public catalog and availability. }
+    AdminDoctorListResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/AdminDoctor' }
+    AdminDoctorCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, name_ar, name_en, specialty_ar, specialty_en]
+      properties:
+        slug: { $ref: '#/components/schemas/AdminSlug' }
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        specialty_ar: { type: string, minLength: 1, maxLength: 500 }
+        specialty_en: { type: string, minLength: 1, maxLength: 500 }
+        bio_ar: { type: string, maxLength: 1000 }
+        bio_en: { type: string, maxLength: 1000 }
+        years_experience: { type: [integer, 'null'], minimum: 0, maximum: 80 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean }
+    AdminDoctorUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: The slug is the identity and can never be patched.
+      properties:
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        specialty_ar: { type: string, minLength: 1, maxLength: 500 }
+        specialty_en: { type: string, minLength: 1, maxLength: 500 }
+        bio_ar: { type: string, maxLength: 1000 }
+        bio_en: { type: string, maxLength: 1000 }
+        years_experience: { type: [integer, 'null'], minimum: 0, maximum: 80 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean }
+    AdminDoctorMutationResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, changes]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminDoctor' }
+            changes: { type: array, items: { $ref: '#/components/schemas/AdminChange' } }
+    AdminService:
+      type: object
+      additionalProperties: false
+      required: [slug, name_ar, name_en, is_active]
+      description: >-
+        Allowlisted service projection. A `null` duration_minutes/buffer_minutes
+        means the service is explicitly unbookable until staff configure it;
+        set values must satisfy duration 1..1440 and buffer 0..1440 minutes.
+      properties:
+        slug: { $ref: '#/components/schemas/AdminSlug' }
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        description_ar: { type: [string, 'null'], maxLength: 2000 }
+        description_en: { type: [string, 'null'], maxLength: 2000 }
+        duration_minutes: { type: [integer, 'null'], minimum: 1, maximum: 1440 }
+        buffer_minutes: { type: [integer, 'null'], minimum: 0, maximum: 1440 }
+        pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+        icon: { type: [string, 'null'], maxLength: 200 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean, description: When false the service is hidden and unbookable. }
+    AdminServiceListResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/AdminService' }
+    AdminServiceCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, name_ar, name_en]
+      properties:
+        slug: { $ref: '#/components/schemas/AdminSlug' }
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        description_ar: { type: string, maxLength: 2000 }
+        description_en: { type: string, maxLength: 2000 }
+        duration_minutes: { type: [integer, 'null'], minimum: 1, maximum: 1440 }
+        buffer_minutes: { type: [integer, 'null'], minimum: 0, maximum: 1440 }
+        pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+        icon: { type: [string, 'null'], minLength: 1, maxLength: 200 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean }
+    AdminServiceUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: The slug is the identity and can never be patched.
+      properties:
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        description_ar: { type: string, maxLength: 2000 }
+        description_en: { type: string, maxLength: 2000 }
+        duration_minutes: { type: [integer, 'null'], minimum: 1, maximum: 1440 }
+        buffer_minutes: { type: [integer, 'null'], minimum: 0, maximum: 1440 }
+        pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+        icon: { type: [string, 'null'], minLength: 1, maxLength: 200 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean }
+    AdminServiceMutationResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [service, changes]
+          properties:
+            service: { $ref: '#/components/schemas/AdminService' }
+            changes: { type: array, items: { $ref: '#/components/schemas/AdminChange' } }
+    AdminDoctorServiceRow:
+      type: object
+      additionalProperties: false
+      required: [service_slug, service_name_ar, service_name_en, service_is_active]
+      description: One eligibility row projected with the service's display texts.
+      properties:
+        service_slug: { $ref: '#/components/schemas/AdminSlug' }
+        service_name_ar: { type: string }
+        service_name_en: { type: string }
+        service_is_active: { type: boolean }
+    AdminDoctorServiceResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, eligibility]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            eligibility:
+              type: array
+              items: { $ref: '#/components/schemas/AdminDoctorServiceRow' }
+    AdminDoctorServicePair:
+      type: object
+      additionalProperties: false
+      required: [doctor, service]
+      properties:
+        doctor: { $ref: '#/components/schemas/AdminSlug' }
+        service: { $ref: '#/components/schemas/AdminSlug' }
+    AdminDoctorServiceCreatedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, service]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            service: { $ref: '#/components/schemas/AdminSlug' }
+    AdminDoctorServiceDeletedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, service, deleted]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            service: { $ref: '#/components/schemas/AdminSlug' }
+            deleted:
+              type: boolean
+              description: >-
+                True when the pair existed and was removed (audited); false
+                when nothing was there (idempotent, not audited again).
+    AdminWeeklyHour:
+      type: object
+      additionalProperties: false
+      required: [id, weekday, starts_at_local, ends_at_local]
+      description: One recurring weekly availability window (doctor-local Africa/Cairo time).
+      properties:
+        id: { $ref: '#/components/schemas/AdminUuid' }
+        weekday: { type: integer, minimum: 0, maximum: 6, description: 0 = Sunday .. 6 = Saturday. }
+        starts_at_local: { $ref: '#/components/schemas/AdminLocaltime' }
+        ends_at_local: { $ref: '#/components/schemas/AdminLocaltime' }
+    AdminDeletedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+    AdminWeeklyHoursResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, weekly_hours]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            weekly_hours:
+              type: array
+              items: { $ref: '#/components/schemas/AdminWeeklyHour' }
+    AdminWeeklyHourRequest:
+      type: object
+      additionalProperties: false
+      required: [weekday, starts_at_local, ends_at_local]
+      properties:
+        weekday: { type: integer, minimum: 0, maximum: 6 }
+        starts_at_local: { $ref: '#/components/schemas/AdminLocaltime' }
+        ends_at_local:
+          allOf: [{ $ref: '#/components/schemas/AdminLocaltime' }]
+          description: Must be strictly after starts_at_local (else 422 invalid_window).
+    AdminWeeklyHoursCreatedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, weekly_hours]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            weekly_hours:
+              type: array
+              description: The full weekly snapshot AFTER the addition.
+              items: { $ref: '#/components/schemas/AdminWeeklyHour' }
+    AdminScheduleException:
+      type: object
+      additionalProperties: false
+      required: [id, exception_date, kind]
+      description: >-
+        One date-specific override for one doctor. `kind: closed` closes the
+        whole day (starts/ends are null); `kind: hours` replaces the
+        recurring window with the explicit one.
+      properties:
+        id: { $ref: '#/components/schemas/AdminUuid' }
+        exception_date: { $ref: '#/components/schemas/AdminDate' }
+        kind: { type: string, enum: [closed, hours] }
+        starts_at_local:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/AdminLocaltime' }
+        ends_at_local:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/AdminLocaltime' }
+        reason_ar: { type: [string, 'null'], maxLength: 500 }
+        reason_en: { type: [string, 'null'], maxLength: 500 }
+    AdminScheduleExceptionsResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, exceptions]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            exceptions:
+              type: array
+              items: { $ref: '#/components/schemas/AdminScheduleException' }
+    AdminScheduleExceptionRequest:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: >-
+        Replacement body for one doctor-day. `kind: closed` must NOT carry a
+        window; `kind: hours` MUST carry a complete HH:MM window with
+        ends_at_local strictly after starts_at_local.
+      properties:
+        kind: { type: string, enum: [closed, hours] }
+        starts_at_local:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/AdminLocaltime' }
+        ends_at_local:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/AdminLocaltime' }
+        reason_ar: { type: [string, 'null'], maxLength: 500 }
+        reason_en: { type: [string, 'null'], maxLength: 500 }
+    AdminScheduleExceptionMutationResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [exception, changes]
+          properties:
+            exception: { $ref: '#/components/schemas/AdminScheduleException' }
+            changes: { type: array, items: { $ref: '#/components/schemas/AdminChange' } }
+    AdminScheduleExceptionDeletedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, exception_date]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            exception_date: { $ref: '#/components/schemas/AdminDate' }
     StaffPatientResponse:
       type: object
       required: [data]

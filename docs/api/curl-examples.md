@@ -627,3 +627,387 @@ Other codes: `400 empty_update`/`invalid_body`, `401 unauthorized`,
 `invalid_address`, `invalid_phone`, `invalid_working_hours`, `invalid_url`,
 `invalid_is_published`, and `503 backend_not_configured` when the audience
 secret (or platform wiring) is missing on the deployment.
+
+## Administrator doctors, services, and schedule (issue #69)
+
+Same function and same credentials as the settings routes above (`$ADMIN_BASE`,
+`$SUPABASE_ANON_KEY`, `$ADMIN_ACCESS_TOKEN`, `x-admin-audience:
+$ADMIN_API_AUDIENCE`). Doctors and services are addressed by slug; every
+mutation is validated server-side, applied atomically, and recorded in the
+append-only audit trail with the acting administrator. Receptionist, patient,
+and anonymous callers receive `403 forbidden` / `401 unauthorized` on ALL
+routes below — at the HTTP boundary and again at the database RPC boundary.
+
+### GET /v1/admin/doctors — list every doctor
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/doctors" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE"
+```
+
+```json
+{
+  "data": [
+    {
+      "slug": "dr-mariam-ahmed",
+      "name_ar": "د. مريم أحمد",
+      "name_en": "Dr. Mariam Ahmed",
+      "specialty_ar": "تقويم الأسنان",
+      "specialty_en": "Orthodontist",
+      "bio_ar": null,
+      "bio_en": "Placeholder bio text.",
+      "years_experience": 8,
+      "image_url": "https://images.example/doctors/mariam.jpeg",
+      "is_active": true
+    }
+  ]
+}
+```
+
+Inactive doctors appear too — `is_active` is the flag the public catalog
+filters on.
+
+### POST /v1/admin/doctors — create a doctor
+
+`slug`, `name_ar`, `name_en`, `specialty_ar`, and `specialty_en` are required.
+Optional: `bio_ar`, `bio_en` (≤ 1000 chars), `years_experience` (0–80 or
+`null`), `image_url` (absolute http(s) URL or `null`), `is_active`.
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/doctors" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "slug":"dr-new-doctor",
+    "name_ar":"د. جديد",
+    "name_en":"Dr. New",
+    "specialty_ar":"تجميل",
+    "specialty_en":"Cosmetic Dentistry"
+  }'
+```
+
+Success is `201` with `{ "data": { "doctor": { ... }, "changes": [ ... ] } }`.
+A duplicate Slug is `409 duplicate`; a bad slug is `422 invalid_slug`; missing
+required fields are `422 invalid_name_ar` etc.; unknown fields are
+`400 unknown_field`.
+
+### PATCH /v1/admin/doctors/{slug} — update one doctor
+
+Send only the fields being changed. The Slug in the path IS the identity: it
+can never be patched (`400 unknown_field` if you try). Setting
+`"is_active": false` hides the doctor from the public catalog and stops new
+bookability immediately.
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/doctors/dr-new-doctor" -X PATCH \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{"bio_en":"Updated bio text.","years_experience":5}'
+```
+
+Unknown doctors answer `404 not_found`.
+
+### GET /v1/admin/services — list every service
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/services" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE"
+```
+
+```json
+{
+  "data": [
+    {
+      "slug": "teeth-cleaning",
+      "name_ar": "تنظيف الأسنان",
+      "name_en": "Teeth Cleaning",
+      "description_ar": "تنظيف لطيف لإزالة الجير والبلاك.",
+      "description_en": "A gentle cleaning to remove plaque and tartar.",
+      "duration_minutes": 45,
+      "buffer_minutes": 10,
+      "pain_level": "painless",
+      "icon": "Sparkles",
+      "image_url": "https://images.example/teeth-cleaning.jpeg",
+      "is_active": true
+    }
+  ]
+}
+```
+
+`duration_minutes: null` means the service is explicitly unbookable until
+staff configure it.
+
+### POST /v1/admin/services — create a service
+
+`slug`, `name_ar`, `name_en` are required. `duration_minutes` must be 1–1440
+or `null`; `buffer_minutes` must be 0–1440 or `null`; `pain_level` is one of
+`painless`, `mild`, `moderate`, or `null`; `icon` is a short label; URLs must
+be absolute http(s).
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/services" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "slug":"teeth-whitening",
+    "name_ar":"تبييض الأسنان",
+    "name_en":"Teeth Whitening",
+    "duration_minutes":60,
+    "buffer_minutes":15,
+    "pain_level":"mild"
+  }'
+```
+
+Success is `201`. `422 invalid_duration`, `invalid_buffer`, or
+`invalid_pain_level` for failing values; `409 duplicate` for an existing slug.
+
+### PATCH /v1/admin/services/{slug} — update one service
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/services/teeth-whitening" -X PATCH \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{"duration_minutes":45,"buffer_minutes":0,"is_active":true}'
+```
+
+### GET /v1/admin/doctor-services?doctor={slug} — eligibility pairs
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/doctor-services?doctor=dr-mariam-ahmed" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE"
+```
+
+```json
+{
+  "data": {
+    "doctor": "dr-mariam-ahmed",
+    "eligibility": [
+      {
+        "service_slug": "teeth-cleaning",
+        "service_name_ar": "تنظيف الأسنان",
+        "service_name_en": "Teeth Cleaning",
+        "service_is_active": true
+      }
+    ]
+  }
+}
+```
+
+The `doctor` query parameter is required; other query parameters are
+`400 unknown_query_parameter`.
+
+### POST /v1/admin/doctor-services — grant eligibility
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/doctor-services" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{"doctor":"dr-mariam-ahmed","service":"teeth-whitening"}'
+```
+
+Success is `201`
+`{ "data": { "doctor": "dr-mariam-ahmed", "service": "teeth-whitening" } }`.
+After this, the service appears on the doctor in the public
+`GET /v1/clinic/doctors` catalog and becomes bookable for that doctor.
+Repeating the same pair returns `409 duplicate`.
+
+### DELETE /v1/admin/doctor-services/{doctor}/{service} — revoke eligibility
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/doctor-services/dr-mariam-ahmed/teeth-whitening" -X DELETE \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE"
+```
+
+Response: `{ "data": { "doctor": "...", "service": "...", "deleted": true } }`.
+This operation is idempotent — an absent pair answers `deleted: false` (and
+writes a second audit row only when something was actually removed).
+
+### GET /v1/admin/schedule/{doctor}/weekly-hours — recurring windows
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/weekly-hours" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE"
+```
+
+```json
+{
+  "data": {
+    "doctor": "dr-mariam-ahmed",
+    "weekly_hours": [
+      { "id": "0f9db6c8-4dea-4de6-8b61-61f668c49b3a", "weekday": 0,
+        "starts_at_local": "09:00", "ends_at_local": "17:00" }
+    ]
+  }
+}
+```
+
+`weekday` is `0` (Sunday) through `6` (Saturday); times are Africa/Cairo
+local `HH:MM`.
+
+### POST /v1/admin/schedule/{doctor}/weekly-hours — add a window
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/weekly-hours" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{"weekday":6,"starts_at_local":"10:00","ends_at_local":"14:00"}'
+```
+
+Success is `201` with the full weekly snapshot (`data.weekly_hours`).
+`ends_at_local` must be strictly after `starts_at_local` (`422
+invalid_window`); anything but `HH:MM` is `422 invalid_time`; weekday outside
+0–6 is `422 invalid_weekday`. A window that crosses any existing window for
+the same doctor and weekday is refused transactionally (`409
+overlapping_window`); an exact duplicate is `409 duplicate`. Windows that
+merely touch (e.g. `09:00-10:00` and `10:00-12:00`) are allowed — half-open
+intervals — and the refused call inserts nothing and writes no audit row. The
+published bookable-slot grid (same `available_slots` the booking API uses)
+reflects the window immediately and keeps unique slot starts.
+
+### DELETE /v1/admin/schedule/{doctor}/weekly-hours/{id} — remove a window
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/weekly-hours/0f9db6c8-4dea-4de6-8b61-61f668c49b3a" -X DELETE \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE"
+```
+
+Response: `{ "data": { "doctor": "dr-mariam-ahmed" } }`. Unknown windows are
+`404 not_found`; a non-UUID id is `422 invalid_id`.
+
+### GET /v1/admin/schedule/{doctor}/exceptions — date-specific overrides
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/exceptions" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE"
+```
+
+```json
+{
+  "data": {
+    "doctor": "dr-mariam-ahmed",
+    "exceptions": [
+      { "id": "8e9fb6c8-4dea-4de6-8b61-61f668c49b3a", "exception_date": "2026-06-18",
+        "kind": "closed", "starts_at_local": null, "ends_at_local": null,
+        "reason_ar": "إجازة", "reason_en": "Approved leave" }
+    ]
+  }
+}
+```
+
+### PUT /v1/admin/schedule/{doctor}/exceptions/{date} — set one day
+
+Replacement semantics for one doctor-day: `kind: closed` closes the whole day
+(leave, public holiday — no window fields allowed) and removes that day's
+bookable slots entirely; `kind: hours` requires BOTH window fields and
+replaces the recurring window for that date. An existing row on the date is
+fully replaced.
+
+```sh
+# Approved leave — the whole day is closed
+curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/exceptions/2026-06-18" -X PUT \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{"kind":"closed","reason_en":"Approved leave","reason_ar":"إجازة"}'
+```
+
+```json
+{
+  "data": {
+    "exception": {
+      "id": "8e9fb6c8-4dea-4de6-8b61-61f668c49b3a",
+      "exception_date": "2026-06-18",
+      "kind": "closed",
+      "starts_at_local": null,
+      "ends_at_local": null,
+      "reason_ar": "إجازة",
+      "reason_en": "Approved leave"
+    },
+    "changes": [ { "field": "kind", "before": null, "after": "closed" } ]
+  }
+}
+```
+
+```sh
+# Adjusted hours — the Ramadan-style short window replaces the normal one
+curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/exceptions/2026-06-18" -X PUT \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{"kind":"hours","starts_at_local":"10:00","ends_at_local":"14:00"}'
+```
+
+`422` codes: `invalid_date` (not a real calendar date, e.g. 2026-02-30),
+`invalid_kind`, `invalid_time`, and `invalid_window` (a window with a `closed`
+day, an `hours` day without both fields, or `ends_at_local <=
+starts_at_local`). Unknown doctor is `404 not_found`.
+
+### DELETE /v1/admin/schedule/{doctor}/exceptions/{date}
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/exceptions/2026-06-18" -X DELETE \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE"
+```
+
+Response: `{ "data": { "doctor": "dr-mariam-ahmed", "exception_date":
+"2026-06-18" } }`. The recurring weekly schedule applies to that date again.
+An absent exception is `404 not_found`.
+
+### Schedule effects and role denials
+
+```sh
+# Confirm the change through the public seam patients actually use
+curl -sS "$PUBLIC_BASE/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&from=2026-06-18&to=2026-06-18" \
+  -H "apikey: $SUPABASE_ANON_KEY"
+# -> the closed day reports data.days[].code == "closed" and slots == []
+
+# Receptionist/patient/admin-audience-less callers are denied everywhere
+curl -sS -i "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/weekly-hours" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $RECEPTIONIST_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" -H "Content-Type: application/json" \
+  -d '{"weekday":6,"starts_at_local":"10:00","ends_at_local":"14:00"}'
+# -> HTTP 403  { "error": { "code": "forbidden" } }
+```
+
+Other codes: `400 empty_update`/`invalid_body`/`unknown_field`,
+`401 unauthorized`, `404 not_found`, `405 method_not_allowed`,
+`409 duplicate`/`overlapping_window`, `413 payload_too_large`,
+`415 invalid_content_type`,
+`422 invalid_slug`/`invalid_name_ar`/`invalid_name_en`/`invalid_specialty_ar`/
+`invalid_specialty_en`/`invalid_bio_ar`/`invalid_bio_en`/
+`invalid_years_experience`/`invalid_image_url`/`invalid_is_active`/
+`invalid_description_ar`/`invalid_description_en`/`invalid_duration`/
+`invalid_buffer`/`invalid_pain_level`/`invalid_icon`/`invalid_weekday`/
+`invalid_time`/`invalid_window`/`invalid_date`/`invalid_kind`/
+`invalid_reason`/`invalid_id`, and `503 backend_not_configured` when the
+audience secret (or platform wiring) is missing on the deployment.
