@@ -1,4 +1,4 @@
-# Public clinic discovery, availability, booking & self-service API — OpenAPI 3.1 (issues #64-#65).
+# Public clinic discovery, availability, booking, self-service, staff & administrator API — OpenAPI 3.1 (issues #64-#68).
 #
 # Base URL: the Supabase Edge Functions gateway + the function name. On a
 # hosted project: https://<project-ref>.supabase.co/functions/v1/public-clinic-api
@@ -14,7 +14,7 @@
 openapi: 3.1.0
 info:
   title: Pure Smile clinic API
-  version: 1.2.0
+  version: 1.3.0
   description: |
     Versioned patient-facing endpoints (issues #64 and #65):
 
@@ -32,6 +32,11 @@ info:
     optional confirmation e-mail; Booking ID alone is never authorization.
     Staff appointment operations use a separate authenticated Edge Function
     and require an active receptionist or administrator access token.
+    Administrator clinic settings use a dedicated authenticated Edge Function
+    gated by TWO independent credentials: the active administrator access
+    token AND the server-side administrator-audience credential (issue #63);
+    a compromised audience credential alone is still denied, and the audit
+    trail records the acting administrator with before/after values.
     Responses are field-allowlisted: patient records, appointment history,
     auth/role/finance data, appointment UUIDs, phone numbers, administrative
     notes, publication/active flags, and other private columns are never emitted.
@@ -49,6 +54,7 @@ tags:
   - name: availability
   - name: patient-appointments
   - name: staff-appointments
+  - name: admin-clinic-settings
 paths:
   /v1/services:
     get:
@@ -648,6 +654,105 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/StaffApiError' }
 
+  /v1/admin/clinic-settings:
+    servers:
+      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
+        variables:
+          project-ref:
+            default: example
+      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
+    get:
+      tags: [admin-clinic-settings]
+      operationId: getAdminClinicSettings
+      summary: Read the clinic settings (administrator only)
+      description: >-
+        Returns the allowlisted singleton clinic settings (the same display
+        values the public discovery API publishes for a published row, plus
+        `updated_at`). Requires BOTH an active administrator access token and
+        the dedicated administrator-audience credential
+        (`x-admin-audience` header, an Edge Function secret never known to
+        patients or staff). Receptionists, patients, inactive staff, and
+        callers missing either credential are refused.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      responses:
+        '200':
+          description: The allowlisted settings snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminSettingsResponse' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: The settings row does not exist.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    patch:
+      tags: [admin-clinic-settings]
+      operationId: updateAdminClinicSettings
+      summary: Update allowed clinic settings (administrator only)
+      description: >-
+        Field-allowlisted partial update: unknown fields, empty patches, and
+        out-of-bounds values are refused without any partial application; only
+        provided fields move. The update, its ordered
+        `{field, before, after}` change list, and the acting administrator are
+        recorded together in the append-only clinic settings audit trail —
+        no tokens or credentials are ever stored or returned.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminSettingsUpdateRequest' }
+      responses:
+        '200':
+          description: The updated settings snapshot and the changes actually applied
+            (empty when nothing moved).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminSettingsUpdateResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: The settings row does not exist.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
 components:
   securitySchemes:
     StaffBearer:
@@ -655,6 +760,22 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: Supabase access token for an active receptionist or clinic administrator.
+    AdminBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Supabase access token for an active clinic administrator (receptionists
+        and patients are always refused).
+    adminAudience:
+      type: apiKey
+      in: header
+      name: x-admin-audience
+      description: >-
+        The dedicated administrator-audience credential from issue #63,
+        configured only as an Edge Function secret
+        (`supabase secrets set ADMIN_API_AUDIENCE=...`, e.g. `openssl rand
+        -hex 32`). It is never returned by any endpoint and is checked with a
+        constant-time comparison; a wrong or missing value is a generic 401.
     anonKey:
       type: apiKey
       in: header
@@ -715,6 +836,99 @@ components:
               type: array
               description: Safe patient profile matches returned with duplicate_contact only.
               items: { $ref: '#/components/schemas/StaffPatient' }
+    WorkingHoursEntry:
+      type: object
+      additionalProperties: false
+      required: [day, dayEn, time, timeEn]
+      description: One display row of the clinic's working hours (presentation data).
+      properties:
+        day: { type: string, minLength: 1, maxLength: 200, description: Arabic day label. }
+        dayEn: { type: string, minLength: 1, maxLength: 200, description: English day label. }
+        time: { type: string, minLength: 1, maxLength: 200, description: Arabic hours label. }
+        timeEn: { type: string, minLength: 1, maxLength: 200, description: English hours label. }
+    AdminSettings:
+      type: object
+      required: [name, is_published, updated_at]
+      description: Allowlisted clinic settings; nothing else is ever emitted.
+      properties:
+        name: { type: string, maxLength: 200 }
+        name_en: { type: [string, 'null'], maxLength: 200 }
+        tagline: { type: [string, 'null'], maxLength: 500 }
+        tagline_en: { type: [string, 'null'], maxLength: 500 }
+        phone: { type: [string, 'null'], minLength: 5, maxLength: 32 }
+        whatsapp: { type: [string, 'null'], minLength: 5, maxLength: 32 }
+        email: { type: [string, 'null'], maxLength: 200, format: email }
+        address: { type: [string, 'null'], maxLength: 500 }
+        address_en: { type: [string, 'null'], maxLength: 500 }
+        working_hours:
+          type: array
+          maxItems: 10
+          items: { $ref: '#/components/schemas/WorkingHoursEntry' }
+        map_embed_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        facebook_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        instagram_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        twitter_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        youtube_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_published: { type: boolean, description: When true, the public discovery API publishes these settings. }
+        updated_at: { type: string, format: date-time }
+    AdminSettingsResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [settings]
+          properties:
+            settings: { $ref: '#/components/schemas/AdminSettings' }
+    AdminSettingsUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      maxProperties: 16
+      description: >-
+        Field-allowlisted partial update; every provided field is validated
+        server-side (unknown fields and empty patches are 400, failing values
+        are 422) and NOTHING is applied when any field fails. URL fields may
+        be `null` to clear them; they must otherwise be absolute http(s)
+        URLs.
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        tagline: { type: string, maxLength: 500 }
+        tagline_en: { type: string, maxLength: 500 }
+        phone: { type: string, minLength: 5, maxLength: 32 }
+        whatsapp: { type: string, minLength: 5, maxLength: 32 }
+        email: { type: string, maxLength: 200, format: email }
+        address: { type: string, maxLength: 500 }
+        address_en: { type: string, maxLength: 500 }
+        working_hours:
+          type: array
+          maxItems: 10
+          items: { $ref: '#/components/schemas/WorkingHoursEntry' }
+        map_embed_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        facebook_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        instagram_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        twitter_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        youtube_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_published: { type: boolean }
+    AdminSettingsChange:
+      type: object
+      required: [field, before, after]
+      description: One moved settings field with its before/after values (public display values only).
+      properties:
+        field: { type: string }
+        before: {}
+        after: {}
+    AdminSettingsUpdateResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [settings, changes]
+          properties:
+            settings: { $ref: '#/components/schemas/AdminSettings' }
+            changes: { type: array, items: { $ref: '#/components/schemas/AdminSettingsChange' } }
     StaffPatientResponse:
       type: object
       required: [data]

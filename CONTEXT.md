@@ -135,6 +135,7 @@ and settled decisions below; the glossary holds the complete term list.
    in n8n's credential store.
 - **Issue #49 (clinic finance ledger)** — [ADR-0005](docs/adr/0005-auditable-finance-ledger.md): administrators maintain an RLS-protected EGP ledger of collected revenue and paid expenses, dated in the Africa/Cairo business calendar. Revenue may reference an appointment; corrections preserve creator/creation time and stamp updater/time without changing appointment history. Receptionists and anonymous callers cannot access the ledger.
 - **Issue #64 (public clinic discovery & availability API)** — [ADR-0006](docs/adr/0006-public-clinic-discovery-api.md): one read-only Edge Function (`public-clinic-api`) serves versioned `/v1` routes for doctors, services, clinic info, FAQs, and availability. Catalog and availability reads use the anon key so RLS stays the access authority, and each response is narrowed further to handler-side field allowlists, so ids, timestamps, patient or appointment data can never cross the boundary. Availability reuses `available_slots` unchanged (Cairo clock, published schedule, duration + buffer, 2-hour lead, 30-day horizon); method and route shape are rejected before the rate limiter so malformed paths never consume budget, while every accepted route request — including invalid query inputs — spends one rate-limit unit before query validation or data processing, and limiting is a Postgres fixed-window limiter (per-client via salted gateway `x-forwarded-for`, plus a global key) invoked with the function's own service-role credential — its EXECUTE privilege is granted to `service_role` only, so anonymous callers can never drive the counters directly — that fails closed with 503 if unreachable.
+- **Issue #68 (administrator clinic settings API)** — [ADR-0007](docs/adr/0007-administrator-api-audience.md): the administrator-only `admin-clinic-api` Edge Function gates `GET/PATCH /v1/admin/clinic-settings` behind TWO independent credentials — the caller's Supabase access token re-verified server-side by SECURITY DEFINER RPCs, and the dedicated `ADMIN_API_AUDIENCE` Edge Function secret presented in the `x-admin-audience` header and compared in constant time — so a leaked access token alone can never change the clinic's public configuration. Updates are strictly field-allowlisted (unknown fields and out-of-bounds values refused, nothing partially applied), recorded in an append-only `clinic_settings_audit` table with the acting administrator and before/after values, and surfaced through the public discovery seam only when the row is published.
 
 ## Code map
 
@@ -176,6 +177,11 @@ and settled decisions below; the glossary holds the complete term list.
   clinic info, FAQs, and slot availability with field allowlists and
   Postgres-backed rate limiting; `handler.js` shared core, `index.ts` the
   Deno entry.
+- `supabase/functions/admin-clinic-api/` — the administrator-only clinic
+  settings API (issue #68, ADR-0007): `GET/PATCH /v1/admin/clinic-settings`
+  behind the bearer token plus the administrator-audience secret, with
+  strict field allowlists and the append-only settings audit trail;
+  `handler.js` shared core, `index.ts` the Deno entry.
 - `docs/api/openapi.yaml`, `docs/api/curl-examples.md` — the `/v1` public
   API contract (OpenAPI 3.1) and runnable request examples.
 - `supabase/n8n/appointment-whatsapp-delivery.workflow.json` — the importable
