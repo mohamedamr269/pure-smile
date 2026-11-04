@@ -93,15 +93,23 @@ const GENERIC_PATCH = {
 
 /** HTTP call against the deployed admin function with the exact credential
  *  header set production callers must present (or deliberately not). */
-const apiCall = async (pathSuffix = '', {
-  method = 'GET',
-  body,
-  token = undefined, // defaults to the active administrator token
-  audience = ADMIN_AUDIENCE,
-} = {}) => {
+const apiCall = async (pathSuffix = '', options = {}) => {
+  // Existing settings tests pass options as the first argument; accept that
+  // shorthand while keeping path-specific calls available for compatibility.
+  if (typeof pathSuffix === 'object' && pathSuffix !== null) {
+    options = pathSuffix;
+    pathSuffix = '';
+  }
+  const {
+    method = 'GET',
+    body,
+    token = undefined, // defaults to the active administrator token
+    audience = ADMIN_AUDIENCE,
+  } = options;
+  const effectiveToken = token === undefined ? adminToken : token;
   const headers = {
     apikey: ANON_KEY,
-    ...(token ? { authorization: `Bearer ${token}` } : {}),
+    ...(effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}),
     ...(audience !== null ? { 'x-admin-audience': audience } : {}),
     ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
   };
@@ -347,6 +355,17 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     let agentServiceSlug = null;
 
     t.after(async () => {
+      if (appointmentId === null && trackedBookingReference !== null) {
+        const orphan = await service.from('appointments').select('id')
+          .eq('booking_reference', trackedBookingReference).maybeSingle();
+        assert.ifError(orphan.error);
+        if (orphan.data) {
+          await service.from('appointment_services').delete().eq('appointment_id', orphan.data.id);
+          await service.from('appointment_access_tokens').delete().eq('appointment_id', orphan.data.id);
+          const removed = await service.from('appointments').delete().eq('id', orphan.data.id);
+          assert.ifError(removed.error);
+        }
+      }
       if (appointmentId !== null) {
         await service.from('appointment_services').delete().eq('appointment_id', appointmentId);
         await service.from('appointment_access_tokens').delete().eq('appointment_id', appointmentId);
@@ -366,6 +385,14 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
       if (patientRecordId !== null) {
         const removed = await service.from('patient_records').delete().eq('id', patientRecordId);
         assert.ifError(removed.error);
+      } else {
+        const orphanPatient = await service.from('patient_records').select('id')
+          .eq('email', patientEmail).maybeSingle();
+        assert.ifError(orphanPatient.error);
+        if (orphanPatient.data) {
+          const removed = await service.from('patient_records').delete().eq('id', orphanPatient.data.id);
+          assert.ifError(removed.error);
+        }
       }
       if (agentDoctorSlug !== null) {
         const removed = await service.from('doctors').delete().eq('slug', agentDoctorSlug);
@@ -453,8 +480,10 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     assert.equal(sameSlotBody.code, 'conflict');
     assert.equal(JSON.stringify(sameSlotBody).includes(SERVICE_KEY), false);
 
+    const normalizedPhone = await service.rpc('normalize_phone', { p_phone: patientPhone });
+    assert.ifError(normalizedPhone.error);
     const linkedProfile = await service.from('patient_records').select('id')
-      .eq('full_name', publicPatient.full_name).eq('phone', patientPhone).single();
+      .eq('full_name', publicPatient.full_name).eq('phone', normalizedPhone.data).single();
     assert.ifError(linkedProfile.error);
     patientRecordId = linkedProfile.data.id;
     const appointmentRow = await service.from('appointments').select('id, patient_record_id, booking_reference')
