@@ -400,6 +400,8 @@ paths:
           project-ref: { default: example }
       - { url: http://127.0.0.1:54321/functions/v1/staff-patient-api, description: Local Supabase stack }
     get:
+      tags: [staff-patients]
+      operationId: searchStaffPatients
       summary: Search patient records (staff only)
       description: Requires an authenticated receptionist or administrator access token. Search matches patient name, phone digits, e-mail, and partial Patient ID. Results are paginated and contain booking-profile fields only.
       security: [{ StaffBearer: [], anonKey: [] }]
@@ -419,6 +421,8 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/Unavailable' }
     post:
+      tags: [staff-patients]
+      operationId: createStaffPatient
       summary: Create a patient record (staff only)
       security: [{ StaffBearer: [], anonKey: [] }]
       requestBody:
@@ -443,7 +447,11 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/StaffApiError' }
-        '422': { description: Invalid patient fields. }
+        '422':
+          description: Invalid patient fields.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
   /v1/staff/patients/{patientId}:
     servers:
       - url: https://{project-ref}.supabase.co/functions/v1/staff-patient-api
@@ -453,6 +461,8 @@ paths:
     parameters:
       - { name: patientId, in: path, required: true, schema: { type: string, format: uuid } }
     get:
+      tags: [staff-patients]
+      operationId: getStaffPatient
       summary: Read a patient booking profile (staff only)
       security: [{ StaffBearer: [], anonKey: [] }]
       responses:
@@ -464,8 +474,14 @@ paths:
         '405': { $ref: '#/components/responses/RequestError' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { description: Patient record not found. }
+        '404':
+          description: Patient record not found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
     patch:
+      tags: [staff-patients]
+      operationId: updateStaffPatient
       summary: Update allowed patient profile fields (staff only)
       security: [{ StaffBearer: [], anonKey: [] }]
       requestBody:
@@ -485,8 +501,16 @@ paths:
         '415': { $ref: '#/components/responses/RequestError' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { description: Patient record not found. }
-        '422': { description: Invalid patient fields. }
+        '404':
+          description: Patient record not found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: Invalid patient fields.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
 
   /v1/staff/appointments:
     servers:
@@ -609,6 +633,15 @@ paths:
       summary: Cancel an active appointment
       description: Cancels pending or confirmed appointments. Patient cancellation cutoffs do not restrict staff.
       security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 500, description: Accepted for compatibility; currently not persisted. }
       responses:
         '200':
           description: Appointment cancelled.
@@ -636,6 +669,37 @@ paths:
       tags: [staff-appointments]
       operationId: updateStaffAppointmentStatus
       summary: Update an allowed appointment status
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffAppointmentStatusRequest' }
+      responses:
+        '200':
+          description: Status updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentStatusResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: Confirming the appointment conflicts with an existing reservation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: Invalid status transition or schedule.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+    post:
+      tags: [staff-appointments]
+      operationId: updateStaffAppointmentStatusViaPost
+      summary: Update an appointment status (POST compatibility alias)
+      description: Uses the same validation, authorization, and response as PATCH; PATCH is preferred for new clients.
       security: [{ StaffBearer: [], anonKey: [] }]
       requestBody:
         required: true

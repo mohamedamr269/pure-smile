@@ -1,4 +1,4 @@
-# curl examples — clinic APIs (issues #64-#68)
+# curl examples — clinic APIs (issues #64-#70)
 
 Base URL on a local stack (edge functions are served when the API is up):
 
@@ -20,6 +20,34 @@ function; send it as the gateway expects:
 ```sh
 export ANON=<supabase anon key>
 ```
+
+## Using the APIs from an agent
+
+Call these endpoints from a trusted agent backend. The browser should call only
+the patient-facing discovery and booking routes. Keep each edge function base
+URL separate: `BASE` is `public-clinic-api`, `STAFF_BASE` is
+`staff-patient-api`, `STAFF_APPOINTMENT_BASE` is `staff-appointment-api`, and
+`ADMIN_BASE` is `admin-clinic-api`.
+
+- **Patient:** use the project's anon key for discovery, availability, and
+  booking. Send a stable, unique `Idempotency-Key` for each logical booking.
+  Lookup, rescheduling, and cancellation require the unguessable token from
+  the confirmation link; a Booking ID alone never authorizes access. Keep that
+  patient token out of logs and prompts, and never ask the patient to send a
+  Booking ID as proof of identity.
+- **Receptionist:** obtain a Supabase access token through the application's
+  staff sign-in flow. Send it as the bearer token with the anon key to the
+  patient-record and appointment routes. Do not use the service-role key for
+  agent calls.
+- **Administrator:** send an active administrator access token and the
+  `x-admin-audience` secret to the admin routes. Store the audience only in the
+  trusted server/Edge Function secret store; never expose it, the service-role
+  key, or a database credential to a browser, model prompt, or patient. The
+  database checks the admin role again for every operation.
+
+Use the endpoint-specific descriptions and runnable request examples below as
+the agent tool contract. Do not let an agent construct arbitrary URLs, SQL, or
+database RPC names; expose only the operations and fields documented here.
 
 ---
 
@@ -485,10 +513,23 @@ schedule/window refusals return `422`.
 
 ### POST /v1/staff/appointments/{appointmentId}/cancel
 
+The JSON body may be omitted. For compatibility, an optional `reason` string
+is accepted but currently is not persisted.
+
 ```sh
 curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments/3b09dc79-99f3-4e89-a590-b97cbb139580/cancel" -X POST \
   -H "apikey: $SUPABASE_ANON_KEY" \
   -H "Authorization: Bearer $STAFF_ACCESS_TOKEN"
+```
+
+Or provide the optional reason:
+
+```sh
+curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments/3b09dc79-99f3-4e89-a590-b97cbb139580/cancel" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"Patient called the clinic"}'
 ```
 
 This cancels a pending or confirmed appointment and returns
@@ -502,6 +543,19 @@ reconfirm a booking, availability and overlap checks run inside the database.
 
 ```sh
 curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments/3b09dc79-99f3-4e89-a590-b97cbb139580/status" -X PATCH \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"status":"completed"}'
+```
+
+### POST /v1/staff/appointments/{appointmentId}/status — compatibility alias
+
+`POST` is accepted for existing callers and has the same authorization,
+validation, and response as `PATCH`. Use `PATCH` for new integrations.
+
+```sh
+curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments/3b09dc79-99f3-4e89-a590-b97cbb139580/status" -X POST \
   -H "apikey: $SUPABASE_ANON_KEY" \
   -H "Authorization: Bearer $STAFF_ACCESS_TOKEN" \
   -H "Content-Type: application/json" \
