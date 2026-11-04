@@ -26,8 +26,9 @@
 //   SUPABASE_TEST_ANON_KEY            - that stack's anon key
 //   SUPABASE_TEST_ADMIN_API_AUDIENCE  - the stack's ADMIN_API_AUDIENCE secret
 //
-// If not configured, every test is SKIPPED plus one explicit unavailability
-// failure at the end, mirroring the other suites' honest-reporting contract.
+// If not configured, this test file fails at load time. It never reports the
+// integration coverage as skipped or passed. The Supabase API URL must be
+// loopback; a hosted project is never driven.
 // The Supabase API URL must be loopback; a hosted project is never driven.
 
 import { test, describe, before, after } from 'node:test';
@@ -52,7 +53,15 @@ const stackHost = (() => {
 const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(stackHost);
 const tested = Boolean(URL && SERVICE_KEY && ANON_KEY && ADMIN_AUDIENCE) && loopback;
 
-const describeHelper = tested ? describe : describe.skip;
+if (!tested) {
+  const allSet = [URL, SERVICE_KEY, ANON_KEY, ADMIN_AUDIENCE]
+    .every((value) => Boolean(value));
+  const reason = !allSet
+    ? 'SUPABASE_TEST_URL / SUPABASE_TEST_SERVICE_KEY / SUPABASE_TEST_ANON_KEY '
+      + '/ SUPABASE_TEST_ADMIN_API_AUDIENCE are not set'
+    : `SUPABASE_TEST_URL '${URL}' is not loopback; a hosted project must never be driven`;
+  throw new Error(`Integration environment unavailable: ${reason}.`);
+}
 
 const RUN_TAG = crypto.randomBytes(6).toString('hex');
 const FUNCTION_BASE = `${URL}/functions/v1/admin-clinic-api/v1/admin/clinic-settings`;
@@ -84,15 +93,23 @@ const GENERIC_PATCH = {
 
 /** HTTP call against the deployed admin function with the exact credential
  *  header set production callers must present (or deliberately not). */
-const apiCall = async (pathSuffix = '', {
-  method = 'GET',
-  body,
-  token = undefined, // defaults to the active administrator token
-  audience = ADMIN_AUDIENCE,
-} = {}) => {
+const apiCall = async (pathSuffix = '', options = {}) => {
+  // Existing settings tests pass options as the first argument; accept that
+  // shorthand while keeping path-specific calls available for compatibility.
+  if (typeof pathSuffix === 'object' && pathSuffix !== null) {
+    options = pathSuffix;
+    pathSuffix = '';
+  }
+  const {
+    method = 'GET',
+    body,
+    token = undefined, // defaults to the active administrator token
+    audience = ADMIN_AUDIENCE,
+  } = options;
+  const effectiveToken = token === undefined ? adminToken : token;
   const headers = {
     apikey: ANON_KEY,
-    ...(token ? { authorization: `Bearer ${token}` } : {}),
+    ...(effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}),
     ...(audience !== null ? { 'x-admin-audience': audience } : {}),
     ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
   };
@@ -183,7 +200,26 @@ const adminUserIds = []; // active admins whose audit rows this run may create
 
 // Exact pre-suite state of the singleton settings row.
 let settingsSnapshot = null;
+let rateLimitSnapshot = null;
 const suiteStartedAt = new Date().toISOString();
+
+const snapshotAndResetRateLimits = async () => {
+  const rows = await service.from('public_api_rate_limits').select('*');
+  assert.ifError(rows.error);
+  rateLimitSnapshot = rows.data ?? [];
+  const cleared = await service.from('public_api_rate_limits').delete().not('client_key', 'is', null);
+  assert.ifError(cleared.error);
+};
+
+const restoreRateLimits = async () => {
+  if (rateLimitSnapshot === null) return;
+  const cleared = await service.from('public_api_rate_limits').delete().not('client_key', 'is', null);
+  assert.ifError(cleared.error);
+  if (rateLimitSnapshot.length > 0) {
+    const restored = await service.from('public_api_rate_limits').insert(rateLimitSnapshot);
+    assert.ifError(restored.error);
+  }
+};
 
 const snapshotSettings = async () => {
   const row = await service.from('clinic_info').select('*').eq('id', 1).maybeSingle();
@@ -221,6 +257,12 @@ const cleanupAudit = async () => {
   assert.ifError(removed.error);
 };
 
+const cleanupAdminAudit = async () => {
+  const removed = await service.from('clinic_admin_audit').delete()
+    .gt('created_at', suiteStartedAt);
+  assert.ifError(removed.error);
+};
+
 const provisionStaff = async ({ role, isActive }) => {
   const email = `${role}-${isActive ? 'active' : 'inactive'}-${RUN_TAG}@clinic-test.local`;
   const { data: user, error } = await service.auth.admin.createUser({
@@ -247,9 +289,10 @@ const provisionStaff = async ({ role, isActive }) => {
   return { userId: user.user.id, token: session.session.access_token };
 };
 
-describeHelper('administrator clinic settings API (issue #68) on isolated Supabase', () => {
+describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolated Supabase', () => {
   before(async () => {
     service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    await snapshotAndResetRateLimits();
     settingsSnapshot = await snapshotSettings();
 
     const admin = await provisionStaff({ role: 'administrator', isActive: true });
@@ -281,11 +324,12 @@ describeHelper('administrator clinic settings API (issue #68) on isolated Supaba
 
   after(async () => {
     if (!service) return;
+    await cleanupAudit();
+    await cleanupAdminAudit();
     for (const uid of createdUserIds) {
       await service.from('staff_members').delete().eq('user_id', uid);
       await service.auth.admin.deleteUser(uid);
     }
-    await cleanupAudit();
     // #69 fixtures: schedule rows cascade from the doctor row.
     if (testDoctorSlug !== null) {
       const removedDoctor = await service.from('doctors').delete().eq('slug', testDoctorSlug);
@@ -295,10 +339,535 @@ describeHelper('administrator clinic settings API (issue #68) on isolated Supaba
       const removedService = await service.from('services').delete().eq('slug', testServiceSlug);
       assert.ifError(removedService.error);
     }
-    const removedAdminAudit = await service.from('clinic_admin_audit').delete()
-      .gt('created_at', suiteStartedAt);
-    assert.ifError(removedAdminAudit.error);
     await restoreSettings();
+    await restoreRateLimits();
+  });
+
+  test('#70: one HTTP workflow composes patient, receptionist, and administrator tools with role isolation', async (t) => {
+    const patientPhone = `+20109${RUN_TAG.slice(0, 7)}`;
+    const patientEmail = `agent-${RUN_TAG}@clinic-test.local`;
+    let patientRecordId = null;
+    let appointmentId = null;
+    let staffAppointmentId = null;
+    let staffPatientRecordId = null;
+    let trackedBookingReference = null;
+    let agentDoctorSlug = null;
+    let agentServiceSlug = null;
+
+    t.after(async () => {
+      if (appointmentId === null && trackedBookingReference !== null) {
+        const orphan = await service.from('appointments').select('id')
+          .eq('booking_reference', trackedBookingReference).maybeSingle();
+        assert.ifError(orphan.error);
+        if (orphan.data) {
+          await service.from('appointment_services').delete().eq('appointment_id', orphan.data.id);
+          await service.from('appointment_access_tokens').delete().eq('appointment_id', orphan.data.id);
+          const removed = await service.from('appointments').delete().eq('id', orphan.data.id);
+          assert.ifError(removed.error);
+        }
+      }
+      if (appointmentId !== null) {
+        await service.from('appointment_services').delete().eq('appointment_id', appointmentId);
+        await service.from('appointment_access_tokens').delete().eq('appointment_id', appointmentId);
+        const removed = await service.from('appointments').delete().eq('id', appointmentId);
+        assert.ifError(removed.error);
+      }
+      if (staffAppointmentId !== null) {
+        await service.from('appointment_services').delete().eq('appointment_id', staffAppointmentId);
+        await service.from('appointment_access_tokens').delete().eq('appointment_id', staffAppointmentId);
+        const removed = await service.from('appointments').delete().eq('id', staffAppointmentId);
+        assert.ifError(removed.error);
+      }
+      if (staffPatientRecordId !== null && staffPatientRecordId !== patientRecordId) {
+        const removed = await service.from('patient_records').delete().eq('id', staffPatientRecordId);
+        assert.ifError(removed.error);
+      }
+      if (patientRecordId !== null) {
+        const removed = await service.from('patient_records').delete().eq('id', patientRecordId);
+        assert.ifError(removed.error);
+      } else {
+        const orphanPatient = await service.from('patient_records').select('id')
+          .eq('email', patientEmail).maybeSingle();
+        assert.ifError(orphanPatient.error);
+        if (orphanPatient.data) {
+          const removed = await service.from('patient_records').delete().eq('id', orphanPatient.data.id);
+          assert.ifError(removed.error);
+        }
+      }
+      if (agentDoctorSlug !== null) {
+        const removed = await service.from('doctors').delete().eq('slug', agentDoctorSlug);
+        assert.ifError(removed.error);
+      }
+      if (agentServiceSlug !== null) {
+        const removed = await service.from('services').delete().eq('slug', agentServiceSlug);
+        assert.ifError(removed.error);
+      }
+    });
+
+    // The public patient flow uses only HTTP discovery/availability/booking.
+    const services = await globalThis.fetch(`${URL}/functions/v1/public-clinic-api/v1/services`, {
+      headers: { authorization: `Bearer ${ANON_KEY}` },
+    });
+    assert.equal(services.status, 200);
+    assert.ok(services.headers.get('x-ratelimit-limit') || services.headers.get('ratelimit-limit'));
+    assert.ok(!JSON.stringify(await services.clone().json()).match(/service.?role|secret|admin.?audience/i));
+
+    const doctors = await globalThis.fetch(`${URL}/functions/v1/public-clinic-api/v1/doctors`, {
+      headers: { authorization: `Bearer ${ANON_KEY}` },
+    });
+    assert.equal(doctors.status, 200);
+    assert.ok(doctors.headers.get('x-ratelimit-limit') || doctors.headers.get('ratelimit-limit'));
+
+    const from = cairoDate(1);
+    const to = cairoDate(3);
+    const availability = await globalThis.fetch(
+      `${URL}/functions/v1/public-clinic-api/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&from=${from}&to=${to}`,
+      { headers: { authorization: `Bearer ${ANON_KEY}` } },
+    );
+    assert.equal(availability.status, 200);
+    assert.ok(availability.headers.get('x-ratelimit-limit') || availability.headers.get('ratelimit-limit'));
+    const dayWithSlot = (await availability.json()).data.days.find((day) =>
+      (day.slots ?? []).some((slot) => Date.parse(slot.start) > Date.now() + 3 * 60 * 60 * 1000));
+    assert.ok(dayWithSlot, 'public availability must include a future server-approved slot');
+    const slot = dayWithSlot.slots.find((candidate) => Date.parse(candidate.start) > Date.now() + 3 * 60 * 60 * 1000);
+
+    const publicPatient = {
+      full_name: `Agent Patient ${RUN_TAG}`,
+      phone: patientPhone,
+      email: patientEmail,
+    };
+    const bookingPayload = {
+      doctor: 'dr-mariam-ahmed',
+      services: ['teeth-cleaning'],
+      start: slot.start,
+      ...publicPatient,
+    };
+    const bookingKey = `agent-${RUN_TAG}`;
+    const booking = await globalThis.fetch(`${URL}/functions/v1/public-clinic-api/v1/appointments/booking`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${ANON_KEY}`,
+        'content-type': 'application/json',
+        'idempotency-key': bookingKey,
+      },
+      body: JSON.stringify(bookingPayload),
+    });
+    assert.equal(booking.status, 200);
+    const booked = await booking.json();
+    trackedBookingReference = booked.data.booking_reference;
+    assert.equal(booked.ok, true);
+    assert.match(trackedBookingReference, /^[A-Z2-9]{8}$/);
+    assert.equal('id' in booked.data, false, 'public booking must not return the internal appointment UUID');
+    assert.equal(JSON.stringify(booked).includes(ANON_KEY), false, 'API response never echoes the anon key');
+    assert.equal(JSON.stringify(booked).includes(SERVICE_KEY), false, 'API response never leaks service-role credentials');
+
+    const sameSlotConflict = await globalThis.fetch(`${URL}/functions/v1/public-clinic-api/v1/appointments/booking`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${ANON_KEY}`,
+        'content-type': 'application/json',
+        'idempotency-key': `agent-conflict-${RUN_TAG}`,
+      },
+      body: JSON.stringify({
+        ...bookingPayload,
+        full_name: `Other Agent Patient ${RUN_TAG}`,
+        phone: `+20107${RUN_TAG.slice(0, 7)}`,
+        email: `other-agent-${RUN_TAG}@clinic-test.local`,
+      }),
+    });
+    assert.equal(sameSlotConflict.status, 409, 'a second logical booking for the occupied slot returns documented conflict');
+    const sameSlotBody = await sameSlotConflict.json();
+    assert.equal(sameSlotBody.code, 'conflict');
+    assert.equal(JSON.stringify(sameSlotBody).includes(SERVICE_KEY), false);
+
+    const normalizedPhone = await service.rpc('normalize_phone', { p_phone: patientPhone });
+    assert.ifError(normalizedPhone.error);
+    const linkedProfile = await service.from('patient_records').select('id')
+      .eq('full_name', publicPatient.full_name).eq('phone', normalizedPhone.data).single();
+    assert.ifError(linkedProfile.error);
+    patientRecordId = linkedProfile.data.id;
+    const appointmentRow = await service.from('appointments').select('id, patient_record_id, booking_reference')
+      .eq('booking_reference', trackedBookingReference).single();
+    assert.ifError(appointmentRow.error);
+    appointmentId = appointmentRow.data.id;
+    assert.equal(appointmentRow.data.patient_record_id, patientRecordId);
+
+    // Request retry must be idempotent; concurrent copies must converge on one result.
+    const retry = async () => globalThis.fetch(
+      `${URL}/functions/v1/public-clinic-api/v1/appointments/booking`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${ANON_KEY}`,
+          'content-type': 'application/json',
+          'idempotency-key': bookingKey,
+        },
+        body: JSON.stringify(bookingPayload),
+      },
+    );
+    const replay = await retry();
+    assert.equal(replay.status, 200);
+    const replayBody = await replay.json();
+    assert.equal(replayBody.data.booking_reference, trackedBookingReference);
+    assert.equal(replayBody.data.replayed, true);
+    const concurrent = await Promise.all([retry(), retry()]);
+    for (const response of concurrent) {
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).data.booking_reference, trackedBookingReference);
+    }
+    const oneAppointment = await service.from('appointments').select('id', { count: 'exact', head: true })
+      .eq('id', appointmentId);
+    assert.ifError(oneAppointment.error);
+    assert.equal(oneAppointment.count, 1);
+
+    // A booking reference is never an access credential. A valid-shaped but
+    // fabricated secure token also cannot discover the referenced booking.
+    const lookupByReference = await globalThis.fetch(
+      `${URL}/functions/v1/public-clinic-api/v1/appointments/lookup`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${ANON_KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ token: trackedBookingReference }),
+      },
+    );
+    assert.equal(lookupByReference.status, 400);
+    const lookupByUuid = await globalThis.fetch(
+      `${URL}/functions/v1/public-clinic-api/v1/appointments/lookup`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${ANON_KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ token: appointmentId }),
+      },
+    );
+    assert.equal(lookupByUuid.status, 404);
+
+    // The receptionist can locate the reusable record, create an appointment
+    // for it through the staff HTTP API, and search the resulting Booking ID.
+    const patientSearch = await globalThis.fetch(
+      `${URL}/functions/v1/staff-patient-api/v1/staff/patients?query=${encodeURIComponent(patientPhone.slice(-6))}`,
+      {
+        headers: {
+          apikey: ANON_KEY,
+          authorization: `Bearer ${receptionistToken}`,
+        },
+      },
+    );
+    assert.equal(patientSearch.status, 200);
+    const patientSearchBody = await patientSearch.json();
+    const selected = patientSearchBody.data.items.find((patient) => patient.id === patientRecordId);
+    assert.ok(selected, 'staff search should return the public booking-created patient record');
+    assert.deepEqual(Object.keys(selected).sort(), [
+      'created_at', 'date_of_birth', 'email', 'full_name', 'gender', 'id',
+      'patient_code', 'phone', 'updated_at',
+    ].sort());
+    assert.equal(JSON.stringify(patientSearchBody).includes(SERVICE_KEY), false);
+    assert.equal(JSON.stringify(patientSearchBody).includes(ADMIN_AUDIENCE), false);
+
+    const staffRoster = await globalThis.fetch(
+      `${URL}/functions/v1/staff-appointment-api/v1/staff/appointments?all_dates=true&query=${encodeURIComponent(trackedBookingReference)}`,
+      {
+        headers: {
+          apikey: ANON_KEY,
+          authorization: `Bearer ${receptionistToken}`,
+        },
+      },
+    );
+    assert.equal(staffRoster.status, 200);
+    const rosterBody = await staffRoster.json();
+    assert.ok(rosterBody.data.items.some((item) => item.id === appointmentId
+      || item.booking_reference === trackedBookingReference));
+    assert.equal(JSON.stringify(rosterBody).includes(SERVICE_KEY), false);
+    assert.equal(JSON.stringify(rosterBody).includes(ADMIN_AUDIENCE), false);
+
+    const patientStaffDenied = await globalThis.fetch(
+      `${URL}/functions/v1/staff-patient-api/v1/staff/patients?query=${encodeURIComponent(patientPhone.slice(-6))}`,
+      { headers: { apikey: ANON_KEY, authorization: `Bearer ${patientToken}` } },
+    );
+    assert.equal(patientStaffDenied.status, 403);
+    const patientAdminDenied = await adminCall('/doctors', { token: patientToken });
+    assert.equal(patientAdminDenied.status, 403);
+
+    const newPatient = await globalThis.fetch(`${URL}/functions/v1/staff-patient-api/v1/staff/patients`, {
+      method: 'POST',
+      headers: {
+        apikey: ANON_KEY,
+        authorization: `Bearer ${receptionistToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ full_name: `Receptionist Agent ${RUN_TAG}`, phone: `+20108${RUN_TAG.slice(0, 7)}` }),
+    });
+    assert.equal(newPatient.status, 201);
+    const createdProfile = (await newPatient.json()).data.patient;
+    staffPatientRecordId = createdProfile.id;
+    assert.equal(JSON.stringify(createdProfile).includes(SERVICE_KEY), false);
+
+    const staffDate = cairoDate(2);
+    const staffAvailabilityResponse = await globalThis.fetch(
+      `${URL}/functions/v1/public-clinic-api/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&from=${staffDate}&to=${staffDate}`,
+      { headers: { authorization: `Bearer ${ANON_KEY}` } },
+    );
+    assert.equal(staffAvailabilityResponse.status, 200);
+    const staffAvailability = await staffAvailabilityResponse.json();
+    const staffSlot = staffAvailability.data.days.flatMap((day) => day.slots ?? [])
+      .find((candidate) => Date.parse(candidate.start) > Date.now() + 3 * 60 * 60 * 1000);
+    assert.ok(staffSlot, 'availability must offer a distinct future slot for receptionist-created booking');
+
+    const staffBookingResponse = await globalThis.fetch(
+      `${URL}/functions/v1/staff-appointment-api/v1/staff/appointments`,
+      {
+        method: 'POST',
+        headers: {
+          apikey: ANON_KEY,
+          authorization: `Bearer ${receptionistToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          patient_id: staffPatientRecordId,
+          doctor: 'dr-mariam-ahmed',
+          services: ['teeth-cleaning'],
+          start: staffSlot.start,
+        }),
+      },
+    );
+    assert.equal(staffBookingResponse.status, 201);
+    const staffBooking = (await staffBookingResponse.json()).data.appointment;
+    staffAppointmentId = staffBooking.id;
+    assert.match(staffBooking.booking_reference, /^[A-Z2-9]{8}$/);
+
+    const samePatientConflict = await globalThis.fetch(
+      `${URL}/functions/v1/staff-appointment-api/v1/staff/appointments`,
+      {
+        method: 'POST',
+        headers: {
+          apikey: ANON_KEY,
+          authorization: `Bearer ${receptionistToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          patient_id: patientRecordId,
+          doctor: 'dr-mariam-ahmed',
+          services: ['teeth-cleaning'],
+          start: slot.start,
+        }),
+      },
+    );
+    assert.equal(samePatientConflict.status, 409, 'a patient cannot hold overlapping bookings through a second API surface');
+    assert.equal((await samePatientConflict.json()).error.code, 'conflict');
+
+    // Exercise the valid patient self-service lifecycle over HTTP. The raw
+    // token is a fixture secret; only its digest is persisted, matching the
+    // confirmation flow's storage contract.
+    const patientAccessToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = crypto.createHash('sha256').update(patientAccessToken).digest('hex');
+    const insertedToken = await service.from('appointment_access_tokens').insert({
+      token_hash: tokenHash,
+      appointment_id: appointmentId,
+    });
+    assert.ifError(insertedToken.error);
+
+    const selfServiceLookup = async () => globalThis.fetch(
+      `${URL}/functions/v1/public-clinic-api/v1/appointments/lookup`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${ANON_KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ token: patientAccessToken }),
+      },
+    );
+    const validLookup = await selfServiceLookup();
+    assert.equal(validLookup.status, 200);
+    const validLookupBody = await validLookup.json();
+    assert.equal(validLookupBody.data.appointment.booking_reference, trackedBookingReference);
+    assert.equal(JSON.stringify(validLookupBody).includes(patientAccessToken), false);
+    assert.equal(JSON.stringify(validLookupBody).includes(patientPhone), false);
+
+    const patientRescheduleDay = cairoDate(5);
+    const patientRescheduleAvailability = await globalThis.fetch(
+      `${URL}/functions/v1/public-clinic-api/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&from=${patientRescheduleDay}&to=${patientRescheduleDay}`,
+      { headers: { authorization: `Bearer ${ANON_KEY}` } },
+    );
+    assert.equal(patientRescheduleAvailability.status, 200);
+    const patientRescheduleSlot = (await patientRescheduleAvailability.json()).data.days
+      .flatMap((day) => day.slots ?? [])
+      .find((candidate) => candidate.start !== slot.start
+        && Date.parse(candidate.start) > Date.now() + 3 * 60 * 60 * 1000);
+    assert.ok(patientRescheduleSlot, 'patient self-service must have another valid future slot');
+
+    const patientReschedule = await globalThis.fetch(
+      `${URL}/functions/v1/public-clinic-api/v1/appointments/reschedule`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${ANON_KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ token: patientAccessToken, start: patientRescheduleSlot.start }),
+      },
+    );
+    assert.equal(patientReschedule.status, 200, JSON.stringify(await patientReschedule.clone().json()));
+    const afterReschedule = await selfServiceLookup();
+    assert.equal(afterReschedule.status, 200);
+    assert.equal((await afterReschedule.json()).data.appointment.starts_at, patientRescheduleSlot.start);
+
+    const patientCancel = await globalThis.fetch(
+      `${URL}/functions/v1/public-clinic-api/v1/appointments/cancel`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${ANON_KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ token: patientAccessToken }),
+      },
+    );
+    assert.equal(patientCancel.status, 200);
+    assert.equal((await patientCancel.json()).data.cancelled, true);
+    assert.equal((await selfServiceLookup()).status, 404, 'cancellation invalidates the patient self-service token');
+
+    // Admin schedule management is part of the same agent workflow: provision
+    // an isolated doctor/service, publish weekly hours, and verify that the
+    // patient availability API consumes the resulting schedule.
+    agentDoctorSlug = `dr-70-${RUN_TAG}`;
+    agentServiceSlug = `svc-70-${RUN_TAG}`;
+    const createdAgentDoctor = await adminCall('/doctors', {
+      method: 'POST',
+      body: {
+        slug: agentDoctorSlug,
+        name_ar: `طبيب وكيل ${RUN_TAG}`,
+        name_en: `Agent Doctor ${RUN_TAG}`,
+        specialty_ar: 'اختبار',
+        specialty_en: 'Integration Testing',
+      },
+    });
+    assert.equal(createdAgentDoctor.status, 201, JSON.stringify(createdAgentDoctor.body));
+    const createdAgentService = await adminCall('/services', {
+      method: 'POST',
+      body: {
+        slug: agentServiceSlug,
+        name_ar: 'خدمة وكيل',
+        name_en: 'Agent Service',
+        duration_minutes: 30,
+        buffer_minutes: 0,
+      },
+    });
+    assert.equal(createdAgentService.status, 201, JSON.stringify(createdAgentService.body));
+    const linkedAgentService = await adminCall('/doctor-services', {
+      method: 'POST',
+      body: { doctor: agentDoctorSlug, service: agentServiceSlug },
+    });
+    assert.equal(linkedAgentService.status, 201, JSON.stringify(linkedAgentService.body));
+
+    const scheduleDay = cairoDate(10);
+    const scheduleWeekday = new Date(`${scheduleDay}T12:00:00Z`).getUTCDay();
+    const weeklyHours = await adminCall(`/schedule/${agentDoctorSlug}/weekly-hours`, {
+      method: 'POST',
+      body: { weekday: scheduleWeekday, starts_at_local: '09:00', ends_at_local: '17:00' },
+    });
+    assert.equal(weeklyHours.status, 201, JSON.stringify(weeklyHours.body));
+    const scheduleAvailabilityUrl = `${URL}/functions/v1/public-clinic-api/v1/availability`
+      + `?doctor=${agentDoctorSlug}&services=${agentServiceSlug}&from=${scheduleDay}&to=${scheduleDay}`;
+    const scheduleAvailability = await publicApiGet(scheduleAvailabilityUrl);
+    assert.equal(scheduleAvailability.status, 200);
+    assert.equal(scheduleAvailability.body.data.days[0].code, null);
+    assert.ok(scheduleAvailability.body.data.days[0].slots.length > 0,
+      'administrator-published weekly hours must be reflected in patient availability');
+
+    const scheduleException = await adminCall(`/schedule/${agentDoctorSlug}/exceptions/${scheduleDay}`, {
+      method: 'PUT',
+      body: { kind: 'closed', reason_en: 'Agent integration closure' },
+    });
+    assert.equal(scheduleException.status, 200, JSON.stringify(scheduleException.body));
+    const closedScheduleAvailability = await publicApiGet(scheduleAvailabilityUrl);
+    assert.equal(closedScheduleAvailability.body.data.days[0].code, 'closed');
+    assert.equal(closedScheduleAvailability.body.data.days[0].slots.length, 0);
+
+    const staffBookingSearch = await globalThis.fetch(
+      `${URL}/functions/v1/staff-appointment-api/v1/staff/appointments?all_dates=true&query=${staffBooking.booking_reference.slice(1, 5)}`,
+      { headers: { apikey: ANON_KEY, authorization: `Bearer ${receptionistToken}` } },
+    );
+    assert.equal(staffBookingSearch.status, 200);
+    const staffBookingSearchBody = await staffBookingSearch.json();
+    assert.ok(staffBookingSearchBody.data.items.some((item) => item.id === staffAppointmentId
+      || item.booking_reference === staffBooking.booking_reference));
+    assert.equal(JSON.stringify(staffBookingSearchBody).includes(SERVICE_KEY), false);
+    assert.equal(JSON.stringify(staffBookingSearchBody).includes(ADMIN_AUDIENCE), false);
+
+    const rescheduleDay = cairoDate(5);
+    const rescheduleAvailability = await globalThis.fetch(
+      `${URL}/functions/v1/public-clinic-api/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&from=${rescheduleDay}&to=${rescheduleDay}`,
+      { headers: { authorization: `Bearer ${ANON_KEY}` } },
+    );
+    assert.equal(rescheduleAvailability.status, 200);
+    const rescheduleSlot = (await rescheduleAvailability.json()).data.days
+      .flatMap((day) => day.slots ?? [])
+      .find((candidate) => Date.parse(candidate.start) > Date.now() + 3 * 60 * 60 * 1000);
+    assert.ok(rescheduleSlot, 'availability must have a second slot for staff rescheduling');
+    const staffReschedule = await globalThis.fetch(
+      `${URL}/functions/v1/staff-appointment-api/v1/staff/appointments/${staffAppointmentId}/reschedule`,
+      {
+        method: 'POST',
+        headers: {
+          apikey: ANON_KEY,
+          authorization: `Bearer ${receptionistToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ start: rescheduleSlot.start }),
+      },
+    );
+    assert.equal(staffReschedule.status, 200, JSON.stringify(await staffReschedule.clone().json()));
+    const staffCancel = await globalThis.fetch(
+      `${URL}/functions/v1/staff-appointment-api/v1/staff/appointments/${staffAppointmentId}/cancel`,
+      {
+        method: 'POST',
+        headers: { apikey: ANON_KEY, authorization: `Bearer ${receptionistToken}` },
+      },
+    );
+    assert.equal(staffCancel.status, 200);
+
+    // Admin can make an audited clinic-setting change; this shared settings
+    // row is snapshotted in before() and restored in after().
+    const adminRead = await apiCall();
+    assert.equal(adminRead.status, 200);
+    assert.ok(!JSON.stringify(adminRead.body).match(/service.?role|admin.?audience/i));
+    const changedTagline = `Agent workflow ${RUN_TAG}`;
+    const adminWrite = await apiCall({ method: 'PATCH', body: { tagline: changedTagline } });
+    assert.equal(adminWrite.status, 200);
+    assert.equal(adminWrite.body.data.settings.tagline, changedTagline);
+    const adminAudit = await service.from('clinic_settings_audit').select('actor_user_id,changes')
+      .eq('actor_user_id', adminUserIds[0])
+      .gte('created_at', suiteStartedAt)
+      .order('created_at', { ascending: false }).limit(1).single();
+    assert.ifError(adminAudit.error);
+    assert.ok(adminAudit.data.changes.some((change) => change.field === 'tagline'
+      && change.after === changedTagline));
+
+    const receptionistAdminRead = await adminCall('/doctors', { token: receptionistToken });
+    assert.equal(receptionistAdminRead.status, 403);
+    const receptionistAdminWrite = await adminCall('/doctors', {
+      method: 'POST',
+      token: receptionistToken,
+      body: {
+        slug: `unauthorized-${RUN_TAG}`,
+        name_ar: 'غير مصرح',
+        name_en: 'Unauthorized',
+        specialty_ar: 'اختبار',
+        specialty_en: 'Test',
+      },
+    });
+    assert.equal(receptionistAdminWrite.status, 403);
+    assert.equal(receptionistAdminWrite.body.error.code, 'forbidden');
+    assert.ok(!JSON.stringify(receptionistAdminWrite.body).match(/service.?role|admin.?audience|token/i));
+
+    const unauthorizedAdminChange = await apiCall({
+      method: 'PATCH', token: receptionistToken, body: { tagline: `Denied ${RUN_TAG}` },
+    });
+    assert.equal(unauthorizedAdminChange.status, 403);
+    const unchangedSettings = await apiCall();
+    assert.equal(unchangedSettings.body.data.settings.tagline, changedTagline);
+
+    const administratorStaffSearch = await globalThis.fetch(
+      `${URL}/functions/v1/staff-patient-api/v1/staff/patients?query=${encodeURIComponent(patientPhone.slice(-6))}`,
+      { headers: { apikey: ANON_KEY, authorization: `Bearer ${adminToken}` } },
+    );
+    assert.equal(administratorStaffSearch.status, 200,
+      'an administrator can also perform receptionist patient workflows');
+
+    // The database still owns durable workflow state, while the HTTP API
+    // keeps credentials out of response bodies.
+    assert.ok(trackedBookingReference);
   });
 
   test('function has the audience secret configured on the stack under test', async () => {
@@ -954,15 +1523,3 @@ describeHelper('administrator clinic settings API (issue #68) on isolated Supaba
     }
   });
 });
-
-if (!tested) {
-  test('integration environment not configured -> UNAVAILABLE (reported as a failure, never a skip or pass)', () => {
-    const allSet = [URL, SERVICE_KEY, ANON_KEY, ADMIN_AUDIENCE]
-      .every((value) => Boolean(value));
-    const reason = !allSet
-      ? 'SUPABASE_TEST_URL / SUPABASE_TEST_SERVICE_KEY / SUPABASE_TEST_ANON_KEY '
-        + '/ SUPABASE_TEST_ADMIN_API_AUDIENCE are not set'
-      : `SUPABASE_TEST_URL '${URL}' is not loopback; a hosted project must never be driven`;
-    throw new Error(`Integration environment unavailable: ${reason}.`);
-  });
-}
