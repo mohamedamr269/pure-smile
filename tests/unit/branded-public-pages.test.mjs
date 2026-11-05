@@ -52,6 +52,15 @@ describe('Arabic public branding (issue #36)', () => {
     assert.ok(!INDEX_HTML.includes('ابتسامة القاهرة'), 'old brand name is gone from page metadata');
   });
 
+  test('social link previews use Pure Smile website imagery instead of builder branding', () => {
+    const siteImage = 'https://images.pexels.com/photos/5355920/pexels-photo-5355920.jpeg';
+    assert.ok(INDEX_HTML.includes('property="og:image"'), 'Open Graph image is configured');
+    assert.ok(INDEX_HTML.includes('name="twitter:image"'), 'Twitter image is configured');
+    assert.ok(INDEX_HTML.includes(siteImage), 'preview image comes from an image already used on the website');
+    assert.ok(!INDEX_HTML.toLowerCase().includes('bolt.new'), 'builder branding is absent from page metadata');
+    assert.ok(INDEX_HTML.includes('property="og:url" content="https://pure-smile-clinic-egypt.vercel.app/"'));
+  });
+
   test('document titles in language.tsx use the Arabic brand name', () => {
     assert.ok(LANGUAGE_TSX.includes(`${ARABIC_NAME} لطب الأسنان | القاهرة الجديدة`));
   });
