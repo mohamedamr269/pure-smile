@@ -45,14 +45,14 @@ const appointmentRecord = {
   internal_secret: 'must never cross boundary',
 };
 
-function setup(respond) {
+function setup(respond, { waitUntil } = {}) {
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
     const payload = await respond(calls.at(-1));
     return new Response(JSON.stringify(payload.body), { status: payload.status ?? 200 });
   };
-  return { handler: makeHandler({ env: ENV, fetchImpl }), calls };
+  return { handler: makeHandler({ env: ENV, fetchImpl, waitUntil }), calls };
 }
 
 test('requires a bearer token before any staff appointment operation', async () => {
@@ -120,9 +120,10 @@ test('roster query rejects invalid dates, status, pagination, and unknown params
 });
 
 test('create appointment validates patient record UUID, services, and doctor', async () => {
+  const scheduled = [];
   const { handler, calls } = setup(() => ({
     body: { ok: true, id: appointmentRecord.id, booking_reference: '7KQ2XH3M' },
-  }));
+  }), { waitUntil: (promise) => scheduled.push(promise) });
   const body = {
     patient_id: appointmentRecord.patient_record_id,
     doctor: 'dr-mariam-ahmed',
@@ -135,7 +136,6 @@ test('create appointment validates patient record UUID, services, and doctor', a
     body: JSON.stringify(body),
   }));
   assert.equal(response.status, 201);
-  assert.equal(calls.length, 1);
   assert.equal(calls[0].url.endsWith('/rpc/staff_create_appointment'), true);
   assert.deepEqual(calls[0].body, {
     p_doctor: 'dr-mariam-ahmed',
@@ -149,6 +149,13 @@ test('create appointment validates patient record UUID, services, and doctor', a
   const result = await response.json();
   assert.equal(result.data.appointment.id, appointmentRecord.id);
   assert.equal(result.data.appointment.booking_reference, '7KQ2XH3M');
+  assert.equal(scheduled.length, 1, 'new reception bookings schedule the best-effort webhook after commit');
+  await Promise.all(scheduled);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].url.endsWith('/functions/v1/appointment-webhook'));
+  assert.equal(calls[1].headers.authorization, `Bearer ${JWT}`);
+  assert.equal(calls[1].headers.apikey, ENV.SUPABASE_ANON_KEY);
+  assert.deepEqual(calls[1].body, { appointmentId: appointmentRecord.id });
 });
 
 test('create appointment surfaces conflict codes and validation refusals', async () => {

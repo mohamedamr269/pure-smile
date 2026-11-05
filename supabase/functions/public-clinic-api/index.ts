@@ -10,9 +10,14 @@
 // internal service-role RPC is the rate-limit counter).
 import { makeHandler } from './handler.js';
 
+const edgeRuntime = (globalThis as typeof globalThis & {
+  EdgeRuntime?: { waitUntil: (promise: Promise<unknown>) => void };
+}).EdgeRuntime;
+
 Deno.serve(
   makeHandler({
     env: Deno.env.toObject(),
     fetchImpl: fetch,
+    waitUntil: edgeRuntime?.waitUntil.bind(edgeRuntime),
   }),
 );

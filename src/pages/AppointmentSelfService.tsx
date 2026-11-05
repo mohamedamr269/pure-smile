@@ -25,7 +25,7 @@ import {
   type SlotDay,
 } from '../lib/onlineBooking';
 
-// Patient self-service opens only through the secure e-mailed token link.
+// Patient self-service opens only through the secure webhook-delivered token link.
 // A booking ID alone — the readable reference or the appointment UUID — can no
 // longer look up or manage an appointment (issue #32); tracking by Booking ID
 // is a staff-only capability in the authenticated staff panel.
@@ -135,8 +135,8 @@ export default function AppointmentSelfService() {
         title={bilingual(language, heading.ar, heading.en)}
         subtitle={bilingual(
           language,
-          'استخدم الرابط الآمن الوارد في بريد التأكيد لعرض موعدك أو تعديله أو إلغائه. رقم الحجز وحده لا يفتح هذه الصفحة، والتعديل متاح حتى بدء الموعد، والإلغاء الذاتي حتى ٣ ساعات قبله.',
-          'Use the secure link from your confirmation e-mail to view, reschedule, or cancel your appointment. A booking ID alone cannot open this page; rescheduling stays open until the visit starts, and online cancellation until 3 hours before.',
+          'استخدم الرابط الآمن الوارد في رسالة تأكيد الحجز لعرض موعدك أو تعديله أو إلغائه. رقم الحجز وحده لا يفتح هذه الصفحة، والتعديل متاح حتى بدء الموعد، والإلغاء الذاتي حتى ٣ ساعات قبله.',
+          'Use the secure link from your booking confirmation message to view, reschedule, or cancel your appointment. A booking ID alone cannot open this page; rescheduling stays open until the visit starts, and online cancellation until 3 hours before.',
         )}
         crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'موعدك', 'Your Appointment') }]}
       />
@@ -156,12 +156,12 @@ export default function AppointmentSelfService() {
                 <p className="text-sm text-neutral-700 leading-relaxed">
                   {bilingual(
                     language,
-                    'لا حاجة لإدخال أي رقم هنا. استخدم رابط الخدمة الذاتية داخل بريد تأكيد الحجز لعرض موعدك، أو تعديله حتى بدء الموعد، أو إلغائه حتى ٣ ساعات قبله.',
-                    'There is nothing to type here. Use the self-service link inside your booking confirmation e-mail to view your appointment, reschedule it until the visit starts, or cancel it until 3 hours before.',
+                    'لا حاجة لإدخال أي رقم هنا. استخدم رابط الخدمة الذاتية داخل رسالة تأكيد الحجز لعرض موعدك، أو تعديله حتى بدء الموعد، أو إلغائه حتى ٣ ساعات قبله.',
+                    'There is nothing to type here. Use the self-service link inside your booking confirmation message to view your appointment, reschedule it until the visit starts, or cancel it until 3 hours before.',
                   )}
                 </p>
                 <p className="text-sm text-neutral-500">
-                  {bilingual(language, 'لم يصلك البريد أو نسيت الرابط؟ تواصل معنا', 'Did not receive the e-mail or lost the link? Contact us')}{' '}
+                  {bilingual(language, 'لم يصلك الرابط أو ضاع؟ تواصل معنا', 'Did not receive the link or lost it? Contact us')}{' '}
                   <a href={`tel:${clinicInfo.phone}`} className="text-primary-600 font-medium">{clinicInfo.phone}</a>
                 </p>
               </div>

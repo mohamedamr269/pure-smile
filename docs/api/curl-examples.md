@@ -69,7 +69,8 @@ Role boundaries and credentials:
   The API is rate limited server-side; treat `429` as retry-later with
   `Retry-After`.
 - **Secure patient token:** lookup, cancellation, and rescheduling require
-  the unguessable token delivered through the optional confirmation e-mail;
+  the unguessable token delivered inside the clinic's booking webhook event
+  (the clinic forwards it to the patient over its own trusted channel);
   a Booking ID alone never authorizes access. Treat the token as a
   credential: keep it out of logs, prompts, and analytics, send it only in
   the JSON body (never a URL or query string), and stop using it once the
@@ -353,8 +354,9 @@ curl -sS -i "$BASE/v1/services"
 
 Use a stable, unique `Idempotency-Key` for one logical attempt. Reuse that
 same value after a timeout or network retry; use a new value for a new choice
-of slot. The API rechecks the slot atomically. Email is optional, and sending
-the confirmation email never determines whether the appointment is confirmed.
+of slot. The API rechecks the slot atomically. Booking confirmation never
+depends on the booking webhook: delivery failure only means the clinic
+contacts the patient manually.
 
 ```sh
 curl -sS "$BASE/v1/appointments/booking" \
@@ -390,7 +392,7 @@ curl -sS "$BASE/v1/appointments/lookup" \
   -H "apikey: $ANON" \
   -H "Authorization: Bearer $ANON" \
   -H "Content-Type: application/json" \
-  -d '{"token":"<unguessable-token-from-confirmation-email>"}'
+  -d '{"token":"<unguessable-token-from-the-booking-confirmation>"}'
 ```
 
 The response contains a minimal appointment view; it omits the appointment
@@ -404,7 +406,7 @@ curl -sS "$BASE/v1/appointments/reschedule" \
   -H "apikey: $ANON" \
   -H "Authorization: Bearer $ANON" \
   -H "Content-Type: application/json" \
-  -d '{"token":"<unguessable-token-from-confirmation-email>","start":"2026-11-06T08:30:00Z"}'
+  -d '{"token":"<unguessable-token-from-the-booking-confirmation>","start":"2026-11-06T08:30:00Z"}'
 ```
 
 The server revalidates schedule, service duration and buffer, lead time,
@@ -418,7 +420,7 @@ curl -sS "$BASE/v1/appointments/cancel" \
   -H "apikey: $ANON" \
   -H "Authorization: Bearer $ANON" \
   -H "Content-Type: application/json" \
-  -d '{"token":"<unguessable-token-from-confirmation-email>"}'
+  -d '{"token":"<unguessable-token-from-the-booking-confirmation>"}'
 ```
 
 Cancellation is allowed only more than three hours before the appointment.

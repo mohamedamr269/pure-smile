@@ -1,4 +1,4 @@
-# Booking rollout: staff accounts, schedule entry, and e-mail (issue #1)
+# Booking rollout: staff accounts, schedule entry, and booking webhook (issue #1)
 
 > Demo/showcase setup for the fictional demo clinic is documented separately
 > in [DEMO-SETUP.md](DEMO-SETUP.md). Real clinic onboarding starts here.
@@ -78,37 +78,59 @@ simultaneous bookings. The database enforces overlap prevention (exclusion
 constraint), so two concurrent reservations for the same doctor can never
 both succeed.
 
-## 3. Configure confirmation e-mail (optional but recommended)
+## 3. Configure the booking webhook (optional; clinic-owned WhatsApp workflow)
 
-E-mail is delivered by the `appointment-confirmation` Supabase Edge
-Function; see `supabase/functions/appointment-confirmation/README.md`. In
-short:
+The confirmed-booking notification is delivered by the `appointment-webhook`
+Supabase Edge Function, which POSTs a minimal booking event to a
+**clinic-owned webhook endpoint** (see
+`supabase/functions/appointment-webhook/README.md` and
+[ADR-0008](adr/0008-booking-webhook-delivery.md)). The endpoint owner is the
+clinic — typically the clinic's own WhatsApp workflow builder (e.g. an n8n
+webhook node). **This repository ships no workflow**: the clinic builds,
+imports, and activates its own workflow outside the repo, and supplies the
+endpoint and its auth material AFTER implementation:
 
 ```bash
-supabase functions deploy appointment-confirmation
+supabase functions deploy appointment-webhook
 supabase secrets set \
-  RESEND_API_KEY='<provider key>' \
-  APPOINTMENT_EMAIL_FROM='Clinic <appointments@your-domain.eg>' \
+  APPOINTMENT_WEBHOOK_URL='https://your-n8n-host/webhook/appointment-created' \
+  APPOINTMENT_WEBHOOK_AUTH_HEADER='x-webhook-secret' \
+  APPOINTMENT_WEBHOOK_AUTH_VALUE='<clinic-owned secret>' \
   PUBLIC_APP_URL='https://your-site-domain'
 ```
 
-Behavior note: patients' e-mail is **optional**. When an e-mail is present
-and this function is configured, the patient receives the confirmation plus
-a secure self-service link (`/appointment/<token>`) for rescheduling or
-cancelling: rescheduling is possible until the visit starts, while patient
-cancellation (issue #33) is possible only until **3 hours before** the start
-and is rejected server-side at exactly 3 hours. When no e-mail is given, or
-the e-mail setup is missing/failed, the booking **stays confirmed**, the site
-shows the confirmation on screen, and the patient is directed to contact the
-clinic by phone for changes. The raw self-service token is only sent by
-e-mail; only its SHA-256 hash is stored server-side. The link can be used to
-view the appointment, while patient changes follow the cutoffs above. Cancelling the appointment invalidates the link.
+When retiring the old email delivery, remove the deployed
+`appointment-confirmation` Edge Function and unset its `RESEND_API_KEY` and
+`APPOINTMENT_EMAIL_FROM` secrets in the connected Supabase project. Removing
+the source folder alone does not remove a function or secrets already deployed.
 
-E-mail delivery is fire-and-forget on the site: the browser calls the Edge
-Function after the booking is already confirmed and never lets a slow or
-failed send delay, undo, or fake a booking result. Staff appointments
-(reschedule/confirm/cancel in the panel) trigger **no** automatic e-mail —
-employees notify patients manually by phone/WhatsApp.
+The secrets are never committed to this repository, written into client code,
+or logged; the auth header and its value are optional but must be set
+together.
+
+Behavior note: every confirmed online or receptionist-created booking fires an event
+(`appointment.created`), carrying a stable event ID, booking reference, patient name and
+phone (e-mail only if the patient entered one), the doctor and itemized
+services with bilingual display names, the Cairo wall-clock date/time, and
+the secure self-service link (`/appointment/<token>`) for viewing,
+rescheduling (until the visit starts), and cancelling (until **3 hours**
+before the start — issue #33; rejected server-side inside that window).
+Repeated or concurrent requests are suppressed where delivery is known to
+have succeeded. The same stable ID is sent in the `Idempotency-Key` header so
+the receiving workflow can deduplicate retries if an HTTP timeout leaves the
+delivery result uncertain.
+
+When the webhook is not configured, or a delivery fails, the booking **stays
+confirmed**: the site shows the on-screen confirmation with the Booking ID,
+and the patient is directed to contact the clinic by phone/WhatsApp for
+changes. The raw self-service token only ever travels inside the webhook
+event; only its SHA-256 hash is stored server-side. Cancelling the
+appointment invalidates the link.
+
+Delivery is fire-and-forget: neither the browser nor the booking APIs
+lets a slow or failed delivery delay, undo, or fake a booking result. Staff
+appointments (reschedule/confirm/cancel in the panel) trigger **no**
+automatic webhook — employees notify patients manually by phone/WhatsApp.
 
 ## 4. Privacy and access model
 

@@ -425,8 +425,8 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.equal(bad.status, 400);
   });
 
-  test('self-service access: lookup, reschedule and cancel open ONLY with the e-mailed token', async () => {
-    // Book a visit, then mint the token exactly like the confirmation e-mail
+  test('self-service access: lookup, reschedule and cancel open ONLY with the delivered token', async () => {
+    // Book a visit, then mint the token exactly like the booking webhook
     // function would (raw token NEVER enters any API response).
     const { body: booked } = await bookViaApi({
       doctor: DOCTOR,
