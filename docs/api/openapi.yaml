@@ -43,8 +43,8 @@ info:
       30-day horizon, server-side overlap checks).
 
     Booking uses Idempotency-Key to make retries safe. Lookup, cancellation,
-    and rescheduling require the unguessable token delivered through the
-    optional confirmation e-mail; Booking ID alone is never authorization.
+    and rescheduling require the unguessable token delivered inside the
+    clinic's booking webhook event; Booking ID alone is never authorization.
     Staff appointment operations use a separate authenticated Edge Function
     and require an active receptionist or administrator access token.
     Administrator clinic settings use a dedicated authenticated Edge Function
@@ -266,7 +266,7 @@ paths:
       operationId: createPatientAppointment
       tags: [patient-appointments]
       summary: Atomically book a patient appointment
-      description: Booking is immediately confirmed when the requested interval remains available. Identical retries replay; a changed payload with the same key is rejected. Confirmation e-mail and its secure self-service link are optional and never undo a booking.
+      description: Booking is immediately confirmed when the requested interval remains available. Identical retries replay; a changed payload with the same key is rejected. The booking webhook event and its secure self-service link are optional and never undo a booking.
       parameters:
         - name: Idempotency-Key
           in: header

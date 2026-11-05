@@ -11,7 +11,6 @@ import {
   ChevronRight,
   Clock,
   Phone,
-  Mail,
 } from 'lucide-react';
 import { doctors as staticDoctors, whatsappLink, clinicInfo } from '../data/clinic';
 import { isDemoMode } from '../lib/supabase';
@@ -21,7 +20,7 @@ import {
   fetchBookingCatalog,
   fetchSlots,
   bookAppointment,
-  sendConfirmationEmail,
+  sendBookingWebhook,
   cairoToday,
   addCairoDays,
   formatSlotLabel,
@@ -76,7 +75,7 @@ export default function Booking() {
   const [success, setSuccess] = useState(false);
   const [appointmentReference, setAppointmentReference] = useState<string | null>(null);
   const [referenceCopied, setReferenceCopied] = useState(false);
-  const [emailDelivered, setEmailDelivered] = useState<boolean | null>(null);
+  const [webhookDelivered, setWebhookDelivered] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [waitlistSubmitting, setWaitlistSubmitting] = useState(false);
   const [waitlistNotice, setWaitlistNotice] = useState<string | null>(null);
@@ -295,7 +294,7 @@ export default function Booking() {
     setError(null);
 
     try {
-      const { outcome, emailFollowup } = await attemptBooking({
+      const { outcome, webhookFollowup } = await attemptBooking({
         input: {
           doctor: form.doctor_slug,
           services: form.service_slugs,
@@ -306,7 +305,7 @@ export default function Booking() {
           notes: form.notes.trim() ? form.notes.trim() : null,
         },
         book: bookAppointment,
-        send: sendConfirmationEmail,
+        send: sendBookingWebhook,
         onRetry: () => {
           // Conflict/outside hours: send the patient back to step 2 so they
           // can choose another time from fresh availability.
@@ -321,19 +320,20 @@ export default function Booking() {
       }
 
       // Reservation confirmed immediately! Show success without waiting for
-      // email (the followup resolves independently whenever it settles).
-      // Prefer the readable booking reference (#26); the UUID remains a
-      // display fallback wherever the server did not hand back a reference.
-      // The Booking ID is for staff-assisted tracking only (issue #32): public
-      // self-service works solely through the secure e-mailed token link.
+      // the webhook event (the followup resolves independently whenever it
+      // settles). Prefer the readable booking reference (#26); the UUID
+      // remains a display fallback wherever the server did not hand back a
+      // reference. The Booking ID is for staff-assisted tracking only
+      // (issue #32): public self-service works solely through the secure
+      // webhook-delivered token link.
       setAppointmentReference(outcome.bookingReference ?? outcome.appointmentId);
       setSuccess(true);
       setSubmitting(false);
 
-      if (emailFollowup) {
-        emailFollowup.then((state) => setEmailDelivered(state === 'notified'));
+      if (webhookFollowup) {
+        webhookFollowup.then((state) => setWebhookDelivered(state === 'notified'));
       } else {
-        setEmailDelivered(false);
+        setWebhookDelivered(false);
       }
     } catch (err) {
       console.error('Booking submission error:', err);
@@ -413,25 +413,25 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                 <p className="text-xs text-neutral-500 mt-2">
                   {bilingual(
                     language,
-                    'إدارة الموعد ذاتياً (التعديل أو الإلغاء) تتم عبر الرابط الآمن في بريد التأكيد فقط؛ رقم الحجز لا يفتح هذه الصفحة.',
-                    'Self-service changes (reschedule or cancel) happen only through the secure link in your confirmation e-mail; a booking ID cannot open it.',
+                    'إدارة الموعد ذاتياً (التعديل أو الإلغاء) تتم عبر الرابط الآمن في رسالة تأكيد الحجز فقط؛ رقم الحجز لا يفتح هذه الصفحة.',
+                    'Self-service changes (reschedule or cancel) happen only through the secure link in your booking confirmation message; a booking ID cannot open it.',
                   )}
                 </p>
               </div>
             )}
 
-            {emailDelivered ? (
+            {webhookDelivered ? (
               <div className="p-4 mb-6 rounded-xl bg-primary-50 border border-primary-200 text-sm text-primary-900 text-left rtl:text-right flex items-start gap-3">
-                <Mail className="w-5 h-5 text-primary-600 flex-shrink-0 mt-0.5" />
+                <MessageCircle className="w-5 h-5 text-primary-600 flex-shrink-0 mt-0.5" />
                 <div>
                   <p className="font-semibold mb-1">
-                    {bilingual(language, 'تم إرسال بريد التأكيد الإلكتروني', 'Confirmation Email Sent')}
+                    {bilingual(language, 'تم إرسال بيانات الحجز للعيادة', 'Booking Notification Accepted')}
                   </p>
                   <p className="text-neutral-600 leading-relaxed">
                     {bilingual(
                       language,
-                      `تم إرسال رابط الخدمة الذاتية الآمن إلى ${form.email}. يمكنك استخدامه لتعديل موعدك حتى بدء الزيارة، وإلغائه حتى ٣ ساعات قبل موعده.`,
-                      `A secure self-service link was sent to ${form.email}. You can use it to reschedule your visit until it starts, and to cancel it until 3 hours before the start.`,
+                      `وصلت بيانات حجزك إلى نظام إشعارات العيادة. إذا كان إرسال واتساب مفعّلًا، ترقّب رسالة على ${form.phone} تتضمن رابطًا آمنًا لإدارة الموعد.`,
+                      `The clinic's notification service accepted your booking details. If WhatsApp delivery is active, watch for a message at ${form.phone} with your secure appointment link.`,
                     )}
                   </p>
                 </div>
@@ -446,8 +446,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   <p className="text-neutral-600 leading-relaxed">
                     {bilingual(
                       language,
-                      'موعدك مؤكد. احتفظ برقم الحجز أعلاه؛ يعتمد عليه موظفو العيادة لتتبّع موعدك. للتعديل أو الإلغاء ذاتياً استخدم رابط بريد التأكيد، أو تواصل مع العيادة.',
-                      'Your appointment is confirmed. Keep the booking ID above; clinic staff rely on it to track your appointment. For self-service changes use the link in the confirmation e-mail, or contact the clinic.',
+                      'موعدك مؤكد. احتفظ برقم الحجز أعلاه؛ يعتمد عليه موظفو العيادة لتتبّع موعدك. للتعديل أو الإلغاء ذاتياً استخدم رابط رسالة التأكيد، أو تواصل مع العيادة.',
+                      'Your appointment is confirmed. Keep the booking ID above; clinic staff rely on it to track your appointment. For self-service changes use the link in the confirmation message, or contact the clinic.',
                     )}
                   </p>
                 </div>
@@ -851,8 +851,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   <label className="text-sm font-semibold text-neutral-700 mb-2 block">
                     {bilingual(
                       language,
-                      'البريد الإلكتروني (اختياري - لاستلام رابط التعديل والإلغاء)',
-                      'Email (optional - to receive self-service management link)',
+                      'البريد الإلكتروني (اختياري)',
+                      'Email (optional)',
                     )}
                   </label>
                   <input
@@ -865,8 +865,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   <p className="text-xs text-neutral-400 mt-1">
                     {bilingual(
                       language,
-                      'إذا أدخلت بريدك، ستصلك رسالة تحتوي على رابط خاص لتعديل موعدك حتى بدء الزيارة، وإلغائه حتى ٣ ساعات قبله.',
-                      'If provided, you will receive an email with a secure link to reschedule your visit until it starts, and to cancel it until 3 hours before.',
+                      'اختياري للتواصل معك، ولا يؤثر على تأكيد الحجز. يصلك رابط التعديل والإلغاء على واتساب حتى بدء الزيارة، والإلغاء حتى ٣ ساعات قبله.',
+                      'Optional contact detail only; booking confirmation is unaffected. You receive the reschedule link on WhatsApp until the visit starts, and cancellation is open until 3 hours before.',
                     )}
                   </p>
                 </div>

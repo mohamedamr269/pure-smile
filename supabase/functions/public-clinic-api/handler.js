@@ -140,10 +140,11 @@ export const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
 // parsing (413).
 export const MAX_BODY_JSON_BYTES = 16384;
 
-// Self-service token: delivered by e-mail as base64url of 32 random bytes
-// (see appointment-confirmation). The boundary accepts only that class of
-// string; the SHA-256 join against `appointment_access_tokens` stays the
-// authoritative resolution inside the RPC.
+// Self-service token: delivered inside the booking webhook event as
+// base64url of 32 random bytes (see appointment-webhook). The boundary
+// accepts only that class of string; the SHA-256 join against
+// `appointment_access_tokens` stays the authoritative resolution inside the
+// RPC.
 export const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,200}$/;
 export const MAX_TOKEN_LENGTH = 200;
 
@@ -292,6 +293,7 @@ const clampInt = (raw, fallback) => {
 export function makeHandler(deps = {}) {
   const env = deps.env ?? {};
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const waitUntil = deps.waitUntil ?? ((promise) => { void promise; });
   const nowMs = deps.nowMs ?? (() => Date.now());
 
   const perLimit = clampInt(env.PUBLIC_API_RATE_LIMIT, DEFAULT_RATE_LIMIT);
@@ -699,21 +701,27 @@ export function makeHandler(deps = {}) {
     return trimmed;
   };
 
-  /** Best-effort reuse of the existing secure-link delivery flow. Email is
-   *  optional and its failure must never undo an already committed booking.
-   *  The confirmation function owns token generation/storage and never
-   *  returns the raw token to this API. */
-  const sendConfirmationEmail = async (appointmentId) => {
-    try {
-      await fetchImpl(`${String(env.SUPABASE_URL).replace(/\/+$/, '')}/functions/v1/appointment-confirmation`, {
+  /** Best-effort dispatch of the booking webhook. Every confirmed booking is
+   *  dispatched (patients without an e-mail still get the phone-based
+   *  WhatsApp workflow), and its failure must never undo an already
+   *  committed booking. The webhook function owns token generation/storage
+   *  and never returns the raw token to this API. */
+  const dispatchBookingWebhook = (appointmentId) => {
+    const delivery = Promise.resolve()
+      .then(() => fetchImpl(`${String(env.SUPABASE_URL).replace(/\/+$/, '')}/functions/v1/appointment-webhook`, {
         method: 'POST',
         headers: anonHeaders(),
         body: JSON.stringify({ appointmentId }),
         signal: AbortSignal.timeout(5000),
-      });
+      }))
+      .then(() => undefined, () => undefined);
+    // Supabase may stop an Edge Function after its response unless background
+    // work is registered with EdgeRuntime.waitUntil. Keep delivery alive
+    // without making the already-confirmed booking response wait for it.
+    try {
+      waitUntil(delivery);
     } catch {
-      // Booking is committed already. The clinic can contact the patient
-      // manually when e-mail delivery is unavailable.
+      // A waitUntil failure must not change the already-confirmed booking.
     }
   };
 
@@ -773,7 +781,7 @@ export function makeHandler(deps = {}) {
         || typeof result.replayed !== 'boolean') {
         throw new BackendUnavailable('booking verdict');
       }
-      if (email) await sendConfirmationEmail(result.id);
+      dispatchBookingWebhook(result.id);
       return okData({ booking_reference: reference, replayed: result.replayed });
     }
     // Business verdict (conflict, cutoff, validation, key reuse, ...).

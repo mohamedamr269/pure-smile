@@ -24,12 +24,14 @@ and settled decisions below; the glossary holds the complete term list.
   (roster: Booking ID, Patient ID, name, phone, e-mail). A booking ID is
   **not** a public self-service key (issue #32): it commands no read and no
   manage for anonymous callers.
-- **Self-service link** — an email-only link carrying the SHA-256-hashed
+- **Self-service link** — a confirmation-delivered link carrying the SHA-256-hashed
   self-service token; the token remains usable for viewing and eligible
   changes: rescheduling until the appointment starts, and patient
   cancellation until **3 hours** before it (issue #33; the superseded single
   24-hour cutoff is retired). Cancellation (public or staff) deletes
-  the token rows, making the link single-use.
+  the token rows, making the link single-use. The delivery channel is the
+  clinic's own booking webhook (issue #7, [ADR-0008](docs/adr/0008-booking-webhook-delivery.md));
+  the earlier e-mail-only channel is retired.
 - **Patient record** — a staff-only record containing a patient's booking
   contact details (name, phone, email) and optional demographics (date of
   birth, gender), accompanied by append-only administrative notes and contact
@@ -46,10 +48,11 @@ and settled decisions below; the glossary holds the complete term list.
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
   booking displays its booking ID (random UUID, readable reference since
   issue #26) for staff-assisted tracking, while public self-service runs
-  solely through the secure e-mailed token link (issue #32) with the
+  solely through the secure webhook-delivered token link (issues #32 and #7,
+  ADR-0008) with the
   patient cutoffs of issue #33 — rescheduling until the visit starts,
-  cancellation until 3 hours before it; optional
-  bilingual confirmation e-mail remains independent of booking success;
+  cancellation until 3 hours before it; delivery remains independent of
+  booking success;
   staff appointment changes are manual-notification-only.
 - **Issue #2 (schedules & atomic availability)** — staff-only management via
   RLS; deterministic legacy-migration contract (recognized names mapped,
@@ -58,7 +61,8 @@ and settled decisions below; the glossary holds the complete term list.
   slot listings.
 - **Issue #3 (patient booking confirmation & self-service)** — browser flow:
   doctor first → eligible services → real available times → instant on-page
-  confirmation; e-mail is fire-and-forget with a bounded budget; conflicts
+  confirmation; the booking webhook is fire-and-forget with a bounded
+  budget; conflicts
   are retryable (patient chooses another time).
 - **Issue #11 (two showcase staff roles)** — [ADR-0002](docs/adr/0002-two-showcase-staff-roles.md):
   operator-provisioned **receptionist** and **clinic administrator** roles,
@@ -133,6 +137,22 @@ and settled decisions below; the glossary holds the complete term list.
    and retry/attempt limits stay in the database RPCs. The importable n8n
    workflow ships inactive with placeholders; provider credentials live only
    in n8n's credential store.
+- **Issue #7 (booking webhook delivery)** —
+  [ADR-0008](docs/adr/0008-booking-webhook-delivery.md): the confirmation
+  e-mail channel is retired; every confirmed patient booking posts one
+  best-effort `appointment.created` event to the clinic's own webhook
+  endpoint configured through the dedicated `APPOINTMENT_WEBHOOK_URL` plus
+  optional auth-header Edge Function secrets (the clinic owner supplies them
+  later; nothing is committed or shipped in client code, and no n8n workflow
+  is created by this repository). The event carries the booking reference,
+  patient name/phone (+ e-mail only when present), doctor and itemized
+  services with bilingual display names, Cairo-local date/time, and the
+  secure self-service link whose raw token is persisted hash-only exactly as
+  before. Booking success, token security, and the patient cutoffs are
+  unchanged; delivery stays fail-safe, bounded, and idempotent (the single
+  live `appointment_access_tokens` row per appointment prevents duplicate
+  events on replays and concurrent requests, and a failed POST drops the
+  undelivered token so a retry can still deliver once).
 - **Issue #49 (clinic finance ledger)** — [ADR-0005](docs/adr/0005-auditable-finance-ledger.md): administrators maintain an RLS-protected EGP ledger of collected revenue and paid expenses, dated in the Africa/Cairo business calendar. Revenue may reference an appointment; corrections preserve creator/creation time and stamp updater/time without changing appointment history. Receptionists and anonymous callers cannot access the ledger.
 - **Issue #64 (public clinic discovery & availability API)** — [ADR-0006](docs/adr/0006-public-clinic-discovery-api.md): one read-only Edge Function (`public-clinic-api`) serves versioned `/v1` routes for doctors, services, clinic info, FAQs, and availability. Catalog and availability reads use the anon key so RLS stays the access authority, and each response is narrowed further to handler-side field allowlists, so ids, timestamps, patient or appointment data can never cross the boundary. Availability reuses `available_slots` unchanged (Cairo clock, published schedule, duration + buffer, 2-hour lead, 30-day horizon); method and route shape are rejected before the rate limiter so malformed paths never consume budget, while every accepted route request — including invalid query inputs — spends one rate-limit unit before query validation or data processing, and limiting is a Postgres fixed-window limiter (per-client via salted gateway `x-forwarded-for`, plus a global key) invoked with the function's own service-role credential — its EXECUTE privilege is granted to `service_role` only, so anonymous callers can never drive the counters directly — that fails closed with 503 if unreachable.
 - **Issue #68 (administrator clinic settings API)** — [ADR-0007](docs/adr/0007-administrator-api-audience.md): the administrator-only `admin-clinic-api` Edge Function gates `GET/PATCH /v1/admin/clinic-settings` behind TWO independent credentials — the caller's Supabase access token re-verified server-side by SECURITY DEFINER RPCs, and the dedicated `ADMIN_API_AUDIENCE` Edge Function secret presented in the `x-admin-audience` header and compared in constant time — so a leaked access token alone can never change the clinic's public configuration. Updates are strictly field-allowlisted (unknown fields and out-of-bounds values refused, nothing partially applied), recorded in an append-only `clinic_settings_audit` table with the acting administrator and before/after values, and surfaced through the public discovery seam only when the row is published.
@@ -143,7 +163,7 @@ and settled decisions below; the glossary holds the complete term list.
 - `src/lib/onlineBooking.ts` — typed RPC bindings for booking/slots,
   self-service, patient records, staff actions; bilingual code-to-message map.
 - `src/lib/bookingFlow.ts` — pure orchestration of the final booking step
-  (confirmed outcome surfaces before the optional e-mail resolves).
+  (confirmed outcome surfaces before the optional webhook event resolves).
 - `src/pages/Booking.tsx`, `src/pages/AppointmentSelfService.tsx` — patient
   flows; `src/pages/Staff.tsx` — staff scheduling panel (role-aware:
   receptionists render the shared appointment & patient workflow, administrators
@@ -166,8 +186,11 @@ and settled decisions below; the glossary holds the complete term list.
 - `supabase/demo/setup-demo-clinic.mjs` — guarded operator provisioning of
   the showcase clinic, including the two showcase role accounts.
 - `supabase/migrations/` — server-authoritative schema, RPCs, RLS, grants.
-- `supabase/functions/appointment-confirmation/` — deployment-only e-mail
-  Edge Function (`handler.js` is the shared, dependency-injected core run
+- `supabase/functions/appointment-webhook/` — deployment-only booking webhook
+  Edge Function (issue #7, ADR-0008): one best-effort `appointment.created`
+  POST per confirmed booking to the clinic's own WhatsApp workflow endpoint,
+  with the single-use self-service token, fail-safe/idempotent delivery, and
+  bounded timeout (`handler.js` is the shared, dependency-injected core run
   under Deno in production and under Node 22 in unit tests).
 - `supabase/functions/notification-delivery/` — the worker-facing
   notification delivery boundary (issue #35): claim/report only, worker
@@ -195,7 +218,7 @@ and settled decisions below; the glossary holds the complete term list.
   binding, import/configuration, activation, safe verification.
 - `tests/integration/` — API-boundary suites against an isolated Supabase
   stack (missing config fails the run; it is never a passing skip).
-- `tests/unit/` — Node 22 unit tests for the e-mail handler, the
+- `tests/unit/` — Node 22 unit tests for the booking webhook handler, the
   notification delivery boundary, the workflow definition, the public
   clinic API handler, booking orchestration seam, and patient record
   helpers.

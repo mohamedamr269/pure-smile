@@ -958,7 +958,7 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     }
   });
 
-  test('email is optional and delivery failure does not undo confirmation', async () => {
+  test('booking confirms without an e-mail; the data layer mints no token on its own', async () => {
     const day = addDays(cairoToday(), 1);
     const { data: listing } = await anon.rpc('available_slots', {
       p_doctor: DOCTOR, p_service: SERVICE, p_day: day,
@@ -972,16 +972,16 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     assert.ifError(result.error);
     assert.equal(result.data.ok, true, 'a booking without an email still confirms');
 
-    // Email-absent behavior at the data layer: nothing may have created a
-    // self-service access token for this appointment (only the deployed
-    // confirmation Edge Function creates tokens, and only when an email was
-    // given). The patient manages this booking by contacting the clinic.
+    // Data-layer behavior: nothing here creates a self-service access token
+    // (only the deployed booking webhook Edge Function creates tokens, fired
+    // from the booking flow — never from the booking RPC itself). The patient
+    // manages this data-layer-only booking by contacting the clinic.
     const { data: tokRows, error: tokErr } = await service
       .from('appointment_access_tokens')
       .select('appointment_id')
       .eq('appointment_id', result.data.id);
     assert.ifError(tokErr);
-    assert.equal(tokRows.length, 0, 'no self-service token exists for an email-less booking');
+    assert.equal(tokRows.length, 0, 'the booking RPC alone never mints a self-service token');
   });
 
   test('2-hour lead time is enforced at booking time', async () => {

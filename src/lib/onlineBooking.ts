@@ -247,13 +247,13 @@ export async function bookAppointment(input: {
   return { ok: Boolean(parsed.ok), code: parsed.code ?? null, id: parsed.id, booking_reference: parsed.booking_reference };
 }
 
-// Fire-and-forget confirmation e-mail (optional, deployment-only). This must
+// Fire-and-forget booking webhook (optional, deployment-only). This must
 // never affect the booking result: a `sent: false` means the patient simply
 // contacts the clinic for changes.
-export async function sendConfirmationEmail(appointmentId: string): Promise<boolean> {
+export async function sendBookingWebhook(appointmentId: string): Promise<boolean> {
   if (!supabase) return false;
   try {
-    const { data: fn } = await supabase.functions.invoke('appointment-confirmation', {
+    const { data: fn } = await supabase.functions.invoke('appointment-webhook', {
       body: { appointmentId },
     });
     return Boolean(fn && typeof fn === 'object' && 'sent' in fn && fn.sent);
@@ -262,12 +262,12 @@ export async function sendConfirmationEmail(appointmentId: string): Promise<bool
   }
 }
 
-// --- Self-service (secure e-mailed token only, issue #32) -------------------
+// --- Self-service (secure webhook-delivered token only, issues #32/#7) ------
 //
 // A booking ID alone — readable reference or appointment UUID — is never a
 // public self-service key; the server resolves callers exclusively through the
 // SHA-256-hashed token stored in `appointment_access_tokens` and delivered
-// only inside the confirmation e-mail. Booking-ID tracking lives in the
+// only inside the booking webhook event. Booking-ID tracking lives in the
 // authenticated staff roster (`fetchStaffRoster`).
 
 export type SelectedServiceInfo = {

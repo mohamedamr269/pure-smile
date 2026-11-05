@@ -160,12 +160,12 @@ describe('patient booking API boundary (Node 22, mocked HTTP)', () => {
       { body: bookingBody({ start: 'not-a-date' }), code: 'invalid_input' },
       { body: bookingBody({ start: 12345 }), code: 'invalid_input' },
       // Contact data problems.
-      { body: bookingBody({ full_name: 'S' }), code: 'invalid_input' },
-      { body: bookingBody({ full_name: 'a'.repeat(201) }), code: 'invalid_input' },
-      { body: bookingBody({ phone: '12' }), code: 'invalid_input' },
-      { body: bookingBody({ phone: 'b'.repeat(33) }), code: 'invalid_input' },
-      { body: bookingBody({ email: 'not-an-email' }), code: 'invalid_input' },
-      { body: bookingBody({ email: 'a'.repeat(201) + '@mail.eg' }), code: 'invalid_input' },
+      { body: bookingBody({ full_name: 'S' }), code: 'invalid_name' },
+      { body: bookingBody({ full_name: 'a'.repeat(201) }), code: 'invalid_name' },
+      { body: bookingBody({ phone: '12' }), code: 'invalid_phone' },
+      { body: bookingBody({ phone: 'b'.repeat(33) }), code: 'invalid_phone' },
+      { body: bookingBody({ email: 'not-an-email' }), code: 'invalid_email' },
+      { body: bookingBody({ email: 'a'.repeat(201) + '@mail.eg' }), code: 'invalid_email' },
       { body: bookingBody({ notes: 'n'.repeat(1001) }), code: 'invalid_input' },
     ];
 
@@ -246,7 +246,7 @@ describe('patient booking API boundary (Node 22, mocked HTTP)', () => {
           replayed: false,
         },
       })),
-      ['/functions/v1/appointment-confirmation', (_n, _url, init) => {
+      ['/functions/v1/appointment-webhook', (_n, _url, init) => {
         assert.equal(init.method, 'POST');
         assert.equal(init.headers.Authorization, `Bearer ${ANON_KEY}`);
         assert.equal(JSON.parse(init.body).appointmentId, 'e1f44d55-1111-4b1a-9ab1-1c34d129a7d1');
@@ -279,8 +279,8 @@ describe('patient booking API boundary (Node 22, mocked HTTP)', () => {
       p_email: 'sara@example.com',
       p_notes: 'window seat',
     });
-    assert.equal(fetchImpl.calls.filter((c) => c.url.includes('/functions/v1/appointment-confirmation')).length, 1,
-      'successful bookings with an e-mail request the existing secure-link delivery');
+    assert.equal(fetchImpl.calls.filter((c) => c.url.includes('/functions/v1/appointment-webhook')).length, 1,
+      'successful bookings request the booking webhook delivery');
   });
 
   test('booking verdict -> documented HTTP statuses', async () => {
