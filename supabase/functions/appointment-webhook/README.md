@@ -1,7 +1,9 @@
 # Supabase Edge Function: appointment-webhook
 
-Delivers a confirmed booking as an HTTP POST ("booking event") to a
-clinic-configured webhook endpoint after a patient or receptionist creates it.
+Delivers confirmed booking lifecycle events as HTTP POST requests to a
+clinic-configured webhook endpoint. A new booking is sent after creation;
+reschedules and cancellations are queued by a database trigger and sent after
+the successful patient or staff operation.
 The endpoint owner is the clinic — it is expected to feed the clinic's own
 WhatsApp workflow builder (e.g. an n8n webhook node). **No workflow is created
 or configured by this repository**: the clinic builds and owns it.
@@ -55,7 +57,7 @@ Notes:
 ## Required configuration (fail-safe)
 
 The function is a no-op (`{ sent: false, reason: 'webhook_not_configured' }`)
-when not configured, so a missing webhook never undoes a confirmed booking:
+when not configured, so a missing webhook never undoes a booking change:
 
 - `APPOINTMENT_WEBHOOK_URL` — the clinic's POST endpoint (HTTPS strongly
   recommended; `http:` is accepted only for local testing).
@@ -89,19 +91,38 @@ the platform and must never be set manually in code.
   trigger delivery, so the function cannot be replayed endlessly against
   arbitrary appointment ids.
 
+## Lifecycle event types
+
+The webhook keeps the existing creation contract and adds two event types:
+
+- `appointment.created` — a newly confirmed booking. `status` is `confirmed`;
+  includes the one-time secure `self_service.url` as before.
+- `appointment.rescheduled` — emitted when a patient or staff member changes
+  the appointment start. Includes `previous_schedule` and the new `schedule`.
+- `appointment.cancelled` — emitted when a patient or staff member cancels the
+  appointment. Includes the appointment's last schedule and `status: cancelled`.
+
+Every event includes `event_id`, `event`, and `type`. The receiving workflow
+should branch on `event` (or `type`) and deduplicate by `Idempotency-Key` /
+`event_id`. Change events contain the patient phone, optional email, doctor,
+services and schedule snapshot, but never the patient self-service token.
+
+Change snapshots are written transactionally to
+`public.appointment_webhook_events` by the migration
+`20261106120000_appointment_change_webhook_events.sql`. Delivery is triggered
+by the patient/staff API after the database operation succeeds. The function
+requires either the patient secure token or the same authenticated staff user
+that performed the change; a booking reference or appointment ID alone cannot
+authorize a delivery. Events use compare-and-set claiming and retain their
+delivery status/attempt count. The receiver should deduplicate because a
+network timeout can happen after it accepts a message.
+
 ## Browser access (CORS / preflight)
 
 The function answers `OPTIONS` preflight requests directly and returns
 permissive CORS headers plus `Access-Control-Allow-Origin: *` on every
 response, so `supabase.functions.invoke('appointment-webhook', ...)` works
 from the browser as part of the booking flow.
-
-## Staff appointment changes are manual notification only
-
-Staff reschedules and cancellations made in the staff panel do **not** fire
-this webhook. If the clinic changes a booking there, the employee contacts
-the patient directly. A newly created receptionist booking does trigger the
-same webhook event.
 
 ## Setup (operator, after implementation)
 
@@ -118,4 +139,7 @@ supabase secrets set \
 ```
 
 Verify once with a controlled test booking (never a real patient), then rely
-on the on-page confirmation as the source of truth.
+on the on-page confirmation as the source of truth. After applying the new
+migration and deploying this function, test one booking, one reschedule, and
+one cancellation with a controlled test appointment. The n8n workflow should
+branch on `event` and send the matching approved WhatsApp template.

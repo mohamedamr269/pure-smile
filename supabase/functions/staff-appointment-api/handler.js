@@ -103,7 +103,7 @@ export function makeHandler(deps = {}) {
   const base = String(env.SUPABASE_URL ?? '').replace(/\/+$/, '');
   const apiKey = env.SUPABASE_ANON_KEY;
 
-  const dispatchBookingWebhook = (appointmentId, token) => {
+  const dispatchWebhook = (appointmentId, token, deliveryType = 'booking') => {
     const delivery = Promise.resolve()
       .then(() => fetchImpl(`${base}/functions/v1/appointment-webhook`, {
         method: 'POST',
@@ -112,7 +112,9 @@ export function makeHandler(deps = {}) {
           authorization: `Bearer ${token}`,
           'content-type': 'application/json',
         },
-        body: JSON.stringify({ appointmentId }),
+        body: JSON.stringify(deliveryType === 'changes'
+          ? { appointmentId, delivery: 'changes' }
+          : { appointmentId }),
         signal: AbortSignal.timeout(5000),
       }))
       .then(() => undefined, () => undefined);
@@ -122,6 +124,9 @@ export function makeHandler(deps = {}) {
       // Notification delivery never changes an already-confirmed appointment.
     }
   };
+
+  const dispatchBookingWebhook = (appointmentId, token) => dispatchWebhook(appointmentId, token);
+  const dispatchAppointmentChangeWebhook = (appointmentId, token) => dispatchWebhook(appointmentId, token, 'changes');
 
   const rpc = async (name, body, token) => {
     let response;
@@ -364,6 +369,7 @@ export function makeHandler(deps = {}) {
 
         const resched = await rpc('staff_reschedule', { p_id: appointmentId, p_start: body.start }, token);
         verdict(resched);
+        dispatchAppointmentChangeWebhook(appointmentId, token);
 
         return send({
           data: {
@@ -387,6 +393,7 @@ export function makeHandler(deps = {}) {
 
         const cancelled = await rpc('staff_cancel_appointment', { p_id: appointmentId }, token);
         verdict(cancelled);
+        dispatchAppointmentChangeWebhook(appointmentId, token);
 
         return send({ data: { cancelled: true } });
       }
@@ -405,6 +412,7 @@ export function makeHandler(deps = {}) {
         const statusValue = body.status.trim().toLowerCase();
         const updated = await rpc('staff_update_appointment_status', { p_id: appointmentId, p_status: statusValue }, token);
         verdict(updated);
+        if (statusValue === 'cancelled') dispatchAppointmentChangeWebhook(appointmentId, token);
 
         return send({ data: { appointment: { id: appointmentId, status: statusValue } } });
       }

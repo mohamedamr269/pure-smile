@@ -221,6 +221,7 @@ export async function staffCancelAppointment(id: string): Promise<{ ok: boolean;
   if (!supabase) return { ok: false, code: 'unavailable' };
   const { data, error } = await supabase.rpc('staff_cancel_appointment', { p_id: id });
   if (error || !data) return { ok: false, code: 'unavailable' };
+  if (data.ok) await dispatchAppointmentChangeWebhook({ appointmentId: id });
   return { ok: Boolean(data.ok), code: data.code ?? null };
 }
 
@@ -320,6 +321,7 @@ export async function selfServiceCancel(token: string): Promise<{ ok: boolean; c
   if (!supabase) return { ok: false, code: 'unavailable' };
   const { data, error } = await supabase.rpc('self_service_cancel', { p_token: token });
   if (error || !data) return { ok: false, code: 'unavailable' };
+  if (data.ok) await dispatchAppointmentChangeWebhook({ token });
   return { ok: Boolean(data.ok), code: data.code ?? null };
 }
 
@@ -333,6 +335,7 @@ export async function selfServiceReschedule(
     p_start: start,
   });
   if (error || !data) return { ok: false, code: 'unavailable' };
+  if (data.ok) await dispatchAppointmentChangeWebhook({ token });
   return { ok: Boolean(data.ok), code: data.code ?? null };
 }
 
@@ -348,7 +351,23 @@ export async function staffReschedule(
     p_start: start,
   });
   if (error || !data) return { ok: false, code: 'unavailable' };
+  if (data.ok) await dispatchAppointmentChangeWebhook({ appointmentId: id });
   return { ok: Boolean(data.ok), code: data.code ?? null };
+}
+
+/** Notify the configured clinic webhook after the database transaction has
+ *  queued a reschedule/cancellation snapshot. Delivery is best effort, never
+ *  changes the committed appointment result, and the Edge Function verifies
+ *  either the patient token or the authenticated staff actor. */
+async function dispatchAppointmentChangeWebhook(input: { appointmentId?: string; token?: string }): Promise<void> {
+  if (!supabase) return;
+  try {
+    await supabase.functions.invoke('appointment-webhook', {
+      body: { delivery: 'changes', ...input },
+    });
+  } catch {
+    // Webhook delivery is separate from the successful appointment change.
+  }
 }
 
 // --- Staff appointment roster (issue #28) ----------------------------------
