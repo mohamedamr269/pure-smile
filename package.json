@@ -7,6 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
+    "api:lint": "npx --yes @redocly/cli@2.75.0 lint docs/api/openapi.yaml",
+    "test:api-contract": "node --experimental-strip-types --test --test-concurrency=1 tests/unit/agent-api-contract.test.mjs tests/unit/vercel-api-gateway.test.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
     "demo:clinic": "node supabase/demo/setup-demo-clinic.mjs plan",
