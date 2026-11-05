@@ -72,9 +72,11 @@ for a missing or wrong token. Without this setting the deployment fails every
 worker request with a gateway JWT error before the token check is ever
 reached.
 
-The function URL is
-`https://<project-ref>.supabase.co/functions/v1/notification-delivery`.
-Keep the generated token for Step 4; it is the value n8n authenticates with.
+Use the stable production gateway URL from n8n:
+`https://pure-smile-clinic-egypt.vercel.app/api/v1/notification-delivery`.
+Vercel forwards the POST body and `Authorization` header to the Supabase Edge
+Function. The upstream Supabase URL remains an internal destination; keep the
+generated token for Step 4 as the value n8n authenticates with.
 Details of the two operations: `supabase/functions/notification-delivery/README.md`.
 
 ## Step 3 — n8n instance (operator-supplied)

@@ -37,7 +37,7 @@ const PUBLIC_PHONE = '01558629998';
 // Local-format public phone upgraded to its international tel: form.
 const TEL_LINK = 'tel:+201558629998';
 const FACEBOOK_URL = 'https://www.facebook.com/PureSmileTestv01';
-const INSTAGRAM_URL = 'https://www.instagram.com/';
+const INSTAGRAM_URL = 'https://www.instagram.com/puresmile218/';
 const CHATBOT_ICON_PATH = '/pure-smile-chatbot-icon.jpeg';
 
 describe('Arabic public branding (issue #36)', () => {

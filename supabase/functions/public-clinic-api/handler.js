@@ -153,7 +153,12 @@ export const MAX_NAME_LENGTH = 200;
 export const MAX_PHONE_LENGTH = 32;
 export const MAX_EMAIL_LENGTH = 200;
 export const MAX_NOTES_LENGTH = 1000;
-export const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/;
+export const EMAIL_PATTERN = /^(?:[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)(?:\.(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?))+$/i;
+const isPlausiblePhone = (phone) => {
+  if (typeof phone !== 'string' || !/^\+?[0-9][0-9\s().-]*$/.test(phone.trim())) return false;
+  const digits = phone.replace(/\D/g, '');
+  return digits.length >= 10 && digits.length <= 15 && !/^([0-9])\1+$/.test(digits);
+};
 
 // ISO-8601 instant with explicit timezone (Z or offset) — the exact shape
 // the availability route returns for its slot `start` values.
@@ -747,6 +752,7 @@ export function makeHandler(deps = {}) {
     const phone = requireString(body, 'phone', {
       min: 6, max: MAX_PHONE_LENGTH, errorCode: 'invalid_phone',
     });
+    if (!isPlausiblePhone(phone)) throw new RequestError('invalid_phone', 400);
     let email = null;
     if (body['email'] !== undefined && body['email'] !== null) {
       email = requireString(body, 'email', {

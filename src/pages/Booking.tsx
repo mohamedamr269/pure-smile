@@ -25,6 +25,7 @@ import {
   addCairoDays,
   formatSlotLabel,
   bookingCodeMessage,
+  validatePatientContact,
   type Catalog,
   type CatalogEntry,
   type SlotDay,
@@ -271,11 +272,24 @@ export default function Booking() {
 
   const canProceedStep1 = Boolean(form.doctor_slug && form.service_slugs.length > 0 && form.duration_minutes > 0);
   const canProceedStep2 = Boolean(form.appointment_date && form.start);
-  const canSubmit = Boolean(form.full_name.trim().length >= 2 && form.phone.trim().length >= 6);
+  const canSubmit = validatePatientContact({
+    fullName: form.full_name,
+    phone: form.phone,
+    email: form.email || null,
+  }).valid;
 
   const handleSubmit = async () => {
-    if (!canSubmit) {
-      setError(bilingual(language, 'من فضلك أدخل الاسم ورقم الهاتف.', 'Please enter your name and phone number.'));
+    const contact = validatePatientContact({
+      fullName: form.full_name,
+      phone: form.phone,
+      email: form.email || null,
+    });
+    if (!contact.valid) {
+      setError(bilingual(
+        language,
+        contact.code === 'invalid_email' ? 'أدخل بريدًا إلكترونيًا صحيحًا أو اتركه فارغًا.' : 'أدخل اسمًا ورقم هاتف صحيحين.',
+        contact.code === 'invalid_email' ? 'Enter a valid email address or leave it blank.' : 'Enter a valid name and phone number.',
+      ));
       return;
     }
 

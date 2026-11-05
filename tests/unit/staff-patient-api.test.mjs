@@ -40,6 +40,16 @@ test('staff search uses caller JWT, bounded pagination, and allowlisted fields',
   assert.equal(Object.hasOwn(result.data.items[0], 'medical_history'), false);
 });
 
+test('SQL-injection-shaped patient search remains one bound RPC parameter', async () => {
+  const query = "x') OR 1=1; DROP TABLE patient_records; --";
+  const { handler, calls } = setup(() => ({ body: { ok: true, items: [], total: 0, limit: 20, offset: 0 } }));
+  const response = await handler(new Request(`${BASE}?query=${encodeURIComponent(query)}`, { headers: { authorization: `Bearer ${JWT}` } }));
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `${ENV.SUPABASE_URL}/rest/v1/rpc/staff_search_patient_records`);
+  assert.deepEqual(calls[0].body, { p_query: query, p_limit: 20, p_offset: 0 });
+});
+
 test('non-staff role is denied by the database RPC and surfaced as 403', async () => {
   const { handler, calls } = setup(() => ({ body: { ok: false, code: 'forbidden' } }));
   const response = await handler(new Request(`${BASE}?query=sa`, { headers: { authorization: `Bearer ${JWT}` } }));
@@ -56,6 +66,20 @@ test('create rejects unsupported fields and forwards valid fields to staff RPC',
   assert.equal(response.status, 201);
   assert.equal(calls[0].url.endsWith('/rpc/staff_create_patient_profile'), true);
   assert.deepEqual(calls[0].body, { p_full_name: 'Sara Example', p_phone: '0123456789', p_email: 'sara@example.com', p_date_of_birth: null, p_gender: null });
+});
+
+test('patient profile create rejects implausible phone numbers and malformed email before RPC', async () => {
+  const { handler, calls } = setup(() => assert.fail('invalid contacts must not reach the patient RPC'));
+  const headers = { authorization: `Bearer ${JWT}`, 'content-type': 'application/json' };
+  for (const body of [
+    { full_name: 'Sara Example', phone: '12345' },
+    { full_name: 'Sara Example', phone: '0000000000' },
+    { full_name: 'Sara Example', phone: '0123456789', email: 'person@localhost' },
+  ]) {
+    const response = await handler(new Request(BASE, { method: 'POST', headers, body: JSON.stringify(body) }));
+    assert.equal(response.status, 422);
+  }
+  assert.equal(calls.length, 0);
 });
 
 test('create persists optional demographics instead of silently dropping them', async () => {

@@ -3,7 +3,12 @@
 // authorization authority. Never use the service-role key in this function.
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/;
+const EMAIL = /^(?:[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)(?:\.(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?))+$/i;
+const isPlausiblePhone = (phone) => {
+  if (typeof phone !== 'string' || !/^\+?[0-9][0-9\s().-]*$/.test(phone.trim())) return false;
+  const digits = phone.replace(/\D/g, '');
+  return digits.length >= 10 && digits.length <= 15 && !/^([0-9])\1+$/.test(digits);
+};
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_BODY = 8192;
@@ -307,7 +312,7 @@ export function makeHandler(deps = {}) {
 
           let phone = null;
           if (body.phone !== undefined && body.phone !== null) {
-            if (typeof body.phone !== 'string' || body.phone.trim().length < 6 || body.phone.trim().length > 32) {
+            if (typeof body.phone !== 'string' || body.phone.trim().length > 32 || !isPlausiblePhone(body.phone)) {
               throw new ApiError('invalid_phone', 422);
             }
             phone = body.phone.trim();
