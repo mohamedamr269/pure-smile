@@ -730,6 +730,25 @@ export function makeHandler(deps = {}) {
     }
   };
 
+  /** Change events are captured transactionally by the database trigger. This
+   *  best-effort call only asks the Edge Function to deliver the queued row;
+   *  the secure patient token is used as proof for self-service changes. */
+  const dispatchAppointmentChangeWebhook = ({ appointmentId, token }) => {
+    const delivery = Promise.resolve()
+      .then(() => fetchImpl(`${String(env.SUPABASE_URL).replace(/\/+$/, '')}/functions/v1/appointment-webhook`, {
+        method: 'POST',
+        headers: anonHeaders(),
+        body: JSON.stringify({ delivery: 'changes', ...(appointmentId ? { appointmentId } : {}), ...(token ? { token } : {}) }),
+        signal: AbortSignal.timeout(5000),
+      }))
+      .then(() => undefined, () => undefined);
+    try {
+      waitUntil(delivery);
+    } catch {
+      // The appointment mutation is already committed and remains successful.
+    }
+  };
+
   /** A booking: valid doctor, eligible selected services, patient contact
    *  data, and an available time, reserved atomically through the UNCHANGED
    *  `book_appointment` seam. The Idempotency-Key (header) makes retries
@@ -858,6 +877,7 @@ export function makeHandler(deps = {}) {
     const token = requireToken(body);
     const result = await restRpc('self_service_cancel', { p_token: token });
     if (result.ok !== true) throwSelfServiceVerdict(result.code);
+    dispatchAppointmentChangeWebhook({ token });
     return okData({ cancelled: true });
   };
 
@@ -875,6 +895,7 @@ export function makeHandler(deps = {}) {
       p_start: start,
     });
     if (result.ok !== true) throwSelfServiceVerdict(result.code);
+    dispatchAppointmentChangeWebhook({ token });
     return okData({ rescheduled: true });
   };
 

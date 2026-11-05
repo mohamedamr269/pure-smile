@@ -183,12 +183,32 @@ export function makeHandler(deps = {}) {
     }
 
     let appointmentId;
+    let delivery;
+    let patientToken;
     try {
       const body = await req.json();
       appointmentId = body?.appointmentId;
+      delivery = body?.delivery;
+      patientToken = body?.token;
     } catch {
       appointmentId = undefined;
     }
+
+    if (delivery === 'changes') {
+      return deliverChangeEvents({
+        appointmentId,
+        patientToken,
+        req,
+        env,
+        fetchImpl,
+        nowMs,
+        webhookUrl,
+        authHeader,
+        authValue: APPOINTMENT_WEBHOOK_AUTH_VALUE,
+        webhookTimeoutMs,
+      });
+    }
+
     if (!appointmentId || typeof appointmentId !== 'string') {
       return json({ sent: false, reason: 'bad_request' }, 400);
     }
@@ -334,6 +354,137 @@ export function makeHandler(deps = {}) {
       return json({ sent: false, reason: 'error' });
     }
   };
+}
+
+/** Deliver database-triggered change snapshots. The trigger records either the
+ * patient token hash or the authenticated staff user ID, so knowing an
+ * appointment ID alone can never authorize delivery. */
+async function deliverChangeEvents({
+  appointmentId,
+  patientToken,
+  req,
+  env,
+  fetchImpl,
+  nowMs,
+  webhookUrl,
+  authHeader,
+  authValue,
+  webhookTimeoutMs,
+}) {
+  const serviceHeaders = {
+    apikey: env.SUPABASE_SERVICE_ROLE_KEY,
+    Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+  };
+  const filters = [];
+
+  if (typeof patientToken === 'string' && patientToken.length >= 20 && patientToken.length <= 4096) {
+    const tokenHash = await sha256Hex(patientToken);
+    filters.push(`authorization_hash=eq.${encodeURIComponent(tokenHash)}`);
+  } else {
+    const bearer = req.headers.get('authorization') ?? '';
+    const match = /^Bearer\s+([A-Za-z0-9._~-]{20,4096})$/i.exec(bearer);
+    if (!match) return json({ sent: false, reason: 'unauthorized' }, 401);
+    try {
+      const userResponse = await fetchImpl(`${env.SUPABASE_URL}/auth/v1/user`, {
+        headers: { apikey: env.SUPABASE_ANON_KEY, Authorization: `Bearer ${match[1]}` },
+      });
+      if (!userResponse.ok) return json({ sent: false, reason: 'unauthorized' }, 401);
+      const user = await userResponse.json();
+      if (typeof user?.id !== 'string') return json({ sent: false, reason: 'unauthorized' }, 401);
+      filters.push(`actor_user_id=eq.${encodeURIComponent(user.id)}`);
+    } catch {
+      return json({ sent: false, reason: 'unauthorized' }, 401);
+    }
+  }
+
+  if (typeof appointmentId === 'string' && appointmentId.length <= 100) {
+    filters.push(`appointment_id=eq.${encodeURIComponent(appointmentId)}`);
+  }
+
+  const query = new URLSearchParams({
+    select: 'id,payload,attempts',
+    status: 'in.(pending,failed)',
+    attempts: 'lt.5',
+    order: 'created_at.asc',
+    limit: '20',
+  });
+  for (const filter of filters) {
+    const [key, value] = filter.split('=');
+    query.set(key, value);
+  }
+
+  let events;
+  try {
+    const response = await fetchImpl(
+      `${env.SUPABASE_URL}/rest/v1/appointment_webhook_events?${query}`,
+      { headers: serviceHeaders },
+    );
+    if (!response.ok) return json({ sent: false, reason: 'event_lookup_failed' });
+    events = await response.json();
+  } catch {
+    return json({ sent: false, reason: 'event_lookup_failed' });
+  }
+
+  if (!Array.isArray(events)) return json({ sent: false, reason: 'event_lookup_failed' });
+  let delivered = 0;
+  let failed = 0;
+
+  for (const eventRow of events) {
+    if (typeof eventRow?.id !== 'string' || !eventRow.payload || typeof eventRow.payload !== 'object') continue;
+
+    // Compare-and-set claim prevents simultaneous UI/API retries from sending
+    // the same event twice. The receiver should still dedupe by event_id for
+    // the unavoidable timeout-after-acceptance case.
+    let claim;
+    try {
+      claim = await fetchImpl(
+        `${env.SUPABASE_URL}/rest/v1/appointment_webhook_events?id=eq.${encodeURIComponent(eventRow.id)}&status=in.(pending,failed)&attempts=lt.5`,
+        {
+          method: 'PATCH',
+          headers: { ...serviceHeaders, 'content-type': 'application/json', Prefer: 'return=representation' },
+          body: JSON.stringify({ status: 'processing', attempts: Number(eventRow.attempts ?? 0) + 1 }),
+        },
+      );
+      if (!claim.ok || (await claim.json()).length === 0) continue;
+    } catch {
+      failed += 1;
+      continue;
+    }
+
+    let sent = false;
+    try {
+      const headers = { 'content-type': 'application/json', 'Idempotency-Key': eventRow.payload.event_id };
+      if (authHeader) headers[authHeader] = authValue.trim();
+      const response = await fetchImpl(webhookUrl.toString(), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(eventRow.payload),
+        signal: AbortSignal.timeout(webhookTimeoutMs),
+      });
+      sent = response.ok;
+    } catch {
+      sent = false;
+    }
+
+    try {
+      await fetchImpl(
+        `${env.SUPABASE_URL}/rest/v1/appointment_webhook_events?id=eq.${encodeURIComponent(eventRow.id)}&status=eq.processing`,
+        {
+          method: 'PATCH',
+          headers: { ...serviceHeaders, 'content-type': 'application/json', Prefer: 'return=minimal' },
+          body: JSON.stringify({ status: sent ? 'sent' : 'failed', sent_at: sent ? new Date(nowMs()).toISOString() : null }),
+        },
+      );
+    } catch {
+      // A retry may resend an event if delivery succeeded but this status write
+      // failed; Idempotency-Key lets the receiving workflow suppress it.
+    }
+
+    if (sent) delivered += 1;
+    else failed += 1;
+  }
+
+  return json({ sent: failed === 0, delivered, failed });
 }
 
 /** Delete the still-undelivered token row (best-effort, fail-safe). */
