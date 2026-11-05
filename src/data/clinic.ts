@@ -14,7 +14,7 @@ export const clinicInfo = {
   ],
   social: {
     facebook: 'https://www.facebook.com/PureSmileTestv01',
-    instagram: 'https://www.instagram.com/',
+    instagram: 'https://www.instagram.com/puresmile218/',
     twitter: 'https://twitter.com',
     youtube: 'https://youtube.com',
   },

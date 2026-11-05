@@ -30,6 +30,10 @@
       "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/admin-clinic-api/v1/admin/:path*"
     },
     {
+      "source": "/api/v1/notification-delivery",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/notification-delivery"
+    },
+    {
       "source": "/api/v1",
       "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/public-clinic-api/v1"
     },

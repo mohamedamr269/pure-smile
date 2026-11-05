@@ -2,7 +2,12 @@
 // caller's access token with the anon API key, leaving is_staff()/RLS as the
 // authorization authority. Never use the service-role key in this function.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/;
+const EMAIL = /^(?:[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)(?:\.(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?))+$/i;
+const isPlausiblePhone = (phone) => {
+  if (typeof phone !== 'string' || !/^\+?[0-9][0-9\s().-]*$/.test(phone.trim())) return false;
+  const digits = phone.replace(/\D/g, '');
+  return digits.length >= 10 && digits.length <= 15 && !/^([0-9])\1+$/.test(digits);
+};
 const FIELDS = ['id', 'patient_code', 'full_name', 'phone', 'email', 'date_of_birth', 'gender', 'created_at', 'updated_at'];
 const MAX_BODY = 8192;
 const CORS = {
@@ -49,7 +54,7 @@ function validateProfile(input, partial = false) {
     result.full_name = input.full_name.trim();
   }
   if (!partial || Object.hasOwn(input, 'phone')) {
-    if (typeof input.phone !== 'string' || input.phone.trim().length < 6 || input.phone.trim().length > 32) throw new ApiError('invalid_phone', 422);
+    if (typeof input.phone !== 'string' || input.phone.trim().length > 32 || !isPlausiblePhone(input.phone)) throw new ApiError('invalid_phone', 422);
     result.phone = input.phone.trim();
   }
   if (Object.hasOwn(input, 'email')) {

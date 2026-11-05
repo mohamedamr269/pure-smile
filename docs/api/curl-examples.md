@@ -1,5 +1,34 @@
 # curl examples — clinic APIs (issues #64-#70)
 
+## POST /api/v1/notification-delivery — n8n delivery worker
+
+The authenticated worker uses this Vercel URL; Vercel preserves the POST body
+and bearer header while proxying to Supabase. Set `N8N_DELIVERY_TOKEN` in the
+n8n credential store. Never place it in a browser, patient-facing client, or
+source repository.
+
+```sh
+DELIVERY_URL=https://pure-smile-clinic-egypt.vercel.app/api/v1/notification-delivery
+DELIVERY_TOKEN='<N8N_DELIVERY_TOKEN>'
+
+# Claim due reminders/feedback requests. An empty items array means nothing is due.
+curl -sS "$DELIVERY_URL" -X POST \
+  -H "Authorization: Bearer $DELIVERY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"op":"claim","limit":20}'
+
+# Report a successful provider send. Use the returned item id and provider message id.
+curl -sS "$DELIVERY_URL" -X POST \
+  -H "Authorization: Bearer $DELIVERY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"op":"report","notification_id":"<notification-uuid>","ok":true,"reason":null,"message_id":"<provider-message-id>"}'
+```
+
+For a failed send, report `"ok":false` and an allowlisted safe `reason` such
+as `provider_unavailable`; never send raw provider errors or patient data in
+the reason field. The endpoint tracks notifications and authorizes the worker;
+it does not send WhatsApp itself.
+
 ## Production base URL (canonical)
 
 All route groups share ONE production base — the Vercel API gateway. Every

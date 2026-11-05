@@ -57,6 +57,15 @@ describe('patient records unit tests (issue #15)', () => {
       assert.equal(res.code, 'invalid_phone');
     });
 
+    test('rejects placeholder, repeated-digit, and non-phone values while accepting formatted real-length numbers', () => {
+      for (const phone of ['12345', '0000000000', 'abcdefghij', "' OR 1=1 --"]) {
+        const res = validatePatientContact({ fullName: 'Nour El-Sherif', phone });
+        assert.equal(res.valid, false, `${phone} must be rejected`);
+        assert.equal(res.code, 'invalid_phone');
+      }
+      assert.equal(validatePatientContact({ fullName: 'Nour El-Sherif', phone: '+20 (100) 123-4567' }).valid, true);
+    });
+
     test('rejects invalid email formats', () => {
       const res = validatePatientContact({
         fullName: 'Nour El-Sherif',
@@ -65,6 +74,13 @@ describe('patient records unit tests (issue #15)', () => {
       });
       assert.equal(res.valid, false);
       assert.equal(res.code, 'invalid_email');
+    });
+
+    test('rejects malformed domains and accepts optional empty email', () => {
+      for (const email of ['x@localhost', 'x@-bad.example', 'x@example..com', 'x..y@example.com']) {
+        assert.equal(validatePatientContact({ fullName: 'Nour El-Sherif', phone: '01001234567', email }).code, 'invalid_email');
+      }
+      assert.equal(validatePatientContact({ fullName: 'Nour El-Sherif', phone: '01001234567', email: '' }).valid, true);
     });
 
     test('scope boundary: patient record shape contains booking contact details only', () => {

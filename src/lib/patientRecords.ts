@@ -47,6 +47,19 @@ export function emailsMatch(leftEmail: string | null | undefined, rightEmail: st
   return normalizedLeft !== '' && normalizedLeft === (rightEmail ?? '').trim().toLowerCase();
 }
 
+export function isPlausiblePhone(phone: string): boolean {
+  const value = (phone ?? '').trim();
+  const digits = value.replace(/\D/g, '');
+  return /^\+?[0-9][0-9\s().-]*$/.test(value)
+    && digits.length >= 10
+    && digits.length <= 15
+    && !/^([0-9])\1+$/.test(digits);
+}
+
+export function isValidEmail(email: string): boolean {
+  return /^(?:[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)(?:\.(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?))+$/i.test(email.trim());
+}
+
 /** Return the sole phone-and-name match that staff may explicitly reuse. */
 export function findClearPatientMatch(
   records: PatientRecord[],
@@ -74,11 +87,11 @@ export function validatePatientContact(input: {
   if (!input.fullName || input.fullName.trim().length < 2) {
     return { valid: false, code: 'invalid_name' };
   }
-  if (!input.phone || input.phone.trim().length < 6) {
+  if (!isPlausiblePhone(input.phone)) {
     return { valid: false, code: 'invalid_phone' };
   }
   if (input.email && input.email.trim() !== '') {
-    if (!/^[^@]+@[^@]+\.[^@]+$/.test(input.email.trim())) {
+    if (!isValidEmail(input.email)) {
       return { valid: false, code: 'invalid_email' };
     }
   }

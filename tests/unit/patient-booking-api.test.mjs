@@ -163,8 +163,12 @@ describe('patient booking API boundary (Node 22, mocked HTTP)', () => {
       { body: bookingBody({ full_name: 'S' }), code: 'invalid_name' },
       { body: bookingBody({ full_name: 'a'.repeat(201) }), code: 'invalid_name' },
       { body: bookingBody({ phone: '12' }), code: 'invalid_phone' },
+      { body: bookingBody({ phone: '12345' }), code: 'invalid_phone' },
+      { body: bookingBody({ phone: '0000000000' }), code: 'invalid_phone' },
+      { body: bookingBody({ phone: "' OR 1=1 --" }), code: 'invalid_phone' },
       { body: bookingBody({ phone: 'b'.repeat(33) }), code: 'invalid_phone' },
       { body: bookingBody({ email: 'not-an-email' }), code: 'invalid_email' },
+      { body: bookingBody({ email: 'person@localhost' }), code: 'invalid_email' },
       { body: bookingBody({ email: 'a'.repeat(201) + '@mail.eg' }), code: 'invalid_email' },
       { body: bookingBody({ notes: 'n'.repeat(1001) }), code: 'invalid_input' },
     ];

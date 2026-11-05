@@ -1202,6 +1202,19 @@ export default function Staff() {
                       <Plus className="w-3.5 h-3.5" />
                       {bilingual(language, 'حجز موعد جديد', 'New Appointment')}
                     </button>
+                    <button
+                      type="button"
+                      data-testid="staff-track-booking"
+                      onClick={() => {
+                        const search = document.getElementById('staff-booking-search');
+                        search?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        search?.focus();
+                      }}
+                      className="btn-outline text-xs py-2 px-3"
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                      {bilingual(language, 'تتبّع الحجز', 'Track booking')}
+                    </button>
                     <div className="flex items-center gap-1.5 bg-neutral-100 p-1 rounded-xl text-xs">
                     {(['all', 'pending', 'confirmed', 'cancelled', 'completed'] as const).map((s) => (
                       <button
@@ -1321,6 +1334,7 @@ export default function Staff() {
                   </label>
                   <input
                     type="search"
+                    id="staff-booking-search"
                     data-testid="roster-search"
                     value={rosterFilters.query}
                     onChange={(e) => patchRosterFilters({ query: e.target.value })}
