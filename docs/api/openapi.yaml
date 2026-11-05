@@ -1,8 +1,23 @@
-# Public clinic discovery, availability, booking, self-service, staff & administrator API — OpenAPI 3.1 (issues #64-#69).
+# Public clinic discovery, availability, booking, self-service, staff & administrator API — OpenAPI 3.1 (issues #64-#70).
 #
-# Base URL: the Supabase Edge Functions gateway + the function name. On a
-# hosted project: https://<project-ref>.supabase.co/functions/v1/public-clinic-api
-# On a local stack: http://127.0.0.1:54321/functions/v1/public-clinic-api
+# Production base URL (canonical, every operation below): the Vercel API
+# gateway at https://pure-smile-clinic-egypt.vercel.app/api — e.g.
+# https://pure-smile-clinic-egypt.vercel.app/api/v1/services. The Vercel
+# rewrites in vercel.json proxy each route group to its Supabase Edge
+# Function (Pure Smile project ref ctjexgtwgmubkhxvjuow):
+#   /api/v1/staff/patients...         -> staff-patient-api
+#   /api/v1/staff/appointments...     -> staff-appointment-api
+#   unmatched /api/v1/staff/...       -> staff-appointment-api (staff boundary)
+#   /api/v1/admin/...                 -> admin-clinic-api
+#   remaining /api/v1/... routes      -> public-clinic-api
+# Query strings, request bodies, methods, and caller auth headers
+# (apikey, Authorization, x-admin-audience, Idempotency-Key) are forwarded
+# unchanged, so every request below works against the gateway exactly as
+# it does against a direct Edge Function URL.
+#
+# Direct/local Supabase function URLs are documented in curl-examples.md for
+# testing. They are intentionally not OpenAPI servers: each route group uses a
+# different Edge Function, so a single alternative server would misroute calls.
 #
 # Discovery routes are unauthenticated patient-facing reads; patient
 # appointment writes use the anon role and are bounded by server-side rate
@@ -47,12 +62,11 @@ info:
     auth/role/finance data, appointment UUIDs, phone numbers, administrative
     notes, publication/active flags, and other private columns are never emitted.
 servers:
-  - url: https://{project-ref}.supabase.co/functions/v1/public-clinic-api
-    variables:
-      project-ref:
-        default: example
-  - url: http://127.0.0.1:54321/functions/v1/public-clinic-api
-    description: Local Supabase stack (supabase start)
+  - url: https://pure-smile-clinic-egypt.vercel.app/api
+    description: >-
+      Production API gateway — the canonical base for every /v1 route below
+      (one URL serves all route groups; Vercel external rewrites proxy each
+      group to its Supabase Edge Function).
 security:
   - anonKey: []
 tags:
@@ -394,11 +408,6 @@ paths:
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/staff/patients:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/staff-patient-api
-        variables:
-          project-ref: { default: example }
-      - { url: http://127.0.0.1:54321/functions/v1/staff-patient-api, description: Local Supabase stack }
     get:
       tags: [staff-patients]
       operationId: searchStaffPatients
@@ -453,11 +462,6 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/StaffApiError' }
   /v1/staff/patients/{patientId}:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/staff-patient-api
-        variables:
-          project-ref: { default: example }
-      - { url: http://127.0.0.1:54321/functions/v1/staff-patient-api, description: Local Supabase stack }
     parameters:
       - { name: patientId, in: path, required: true, schema: { type: string, format: uuid } }
     get:
@@ -513,11 +517,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
 
   /v1/staff/appointments:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/staff-appointment-api
-        variables:
-          project-ref: { default: example }
-      - { url: http://127.0.0.1:54321/functions/v1/staff-appointment-api, description: Local Supabase stack }
     get:
       tags: [staff-appointments]
       operationId: listStaffAppointments
@@ -580,11 +579,6 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
 
   /v1/staff/appointments/{appointmentId}/reschedule:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/staff-appointment-api
-        variables:
-          project-ref: { default: example }
-      - { url: http://127.0.0.1:54321/functions/v1/staff-appointment-api, description: Local Supabase stack }
     parameters:
       - { name: appointmentId, in: path, required: true, schema: { type: string, format: uuid } }
     post:
@@ -620,11 +614,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
 
   /v1/staff/appointments/{appointmentId}/cancel:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/staff-appointment-api
-        variables:
-          project-ref: { default: example }
-      - { url: http://127.0.0.1:54321/functions/v1/staff-appointment-api, description: Local Supabase stack }
     parameters:
       - { name: appointmentId, in: path, required: true, schema: { type: string, format: uuid } }
     post:
@@ -658,11 +647,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
 
   /v1/staff/appointments/{appointmentId}/status:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/staff-appointment-api
-        variables:
-          project-ref: { default: example }
-      - { url: http://127.0.0.1:54321/functions/v1/staff-appointment-api, description: Local Supabase stack }
     parameters:
       - { name: appointmentId, in: path, required: true, schema: { type: string, format: uuid } }
     patch:
@@ -728,12 +712,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
 
   /v1/admin/clinic-settings:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     get:
       tags: [admin-clinic-settings]
       operationId: getAdminClinicSettings
@@ -836,12 +814,6 @@ paths:
   # -------------------------------------------------------------------------
 
   /v1/admin/doctors:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     get:
       tags: [admin-doctors]
       operationId: listAdminDoctors
@@ -918,12 +890,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/admin/doctors/{slug}:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     patch:
       tags: [admin-doctors]
       operationId: updateAdminDoctor
@@ -979,12 +945,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/admin/services:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     get:
       tags: [admin-services]
       operationId: listAdminServices
@@ -1062,12 +1022,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/admin/services/{slug}:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     patch:
       tags: [admin-services]
       operationId: updateAdminService
@@ -1123,12 +1077,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/admin/doctor-services:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     get:
       tags: [admin-doctors]
       operationId: listAdminDoctorServices
@@ -1216,12 +1164,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/admin/doctor-services/{doctor}/{service}:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     delete:
       tags: [admin-doctors]
       operationId: deleteAdminDoctorService
@@ -1260,12 +1202,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/admin/schedule/{doctor}/weekly-hours:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     get:
       tags: [admin-schedule]
       operationId: listAdminWeeklyHours
@@ -1362,12 +1298,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/admin/schedule/{doctor}/weekly-hours/{id}:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     delete:
       tags: [admin-schedule]
       operationId: deleteAdminWeeklyHours
@@ -1405,12 +1335,6 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/admin/schedule/{doctor}/exceptions:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     get:
       tags: [admin-schedule]
       operationId: listAdminScheduleExceptions
@@ -1440,12 +1364,6 @@ paths:
         '404': { $ref: '#/components/responses/RequestError' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/admin/schedule/{doctor}/exceptions/{date}:
-    servers:
-      - url: https://{project-ref}.supabase.co/functions/v1/admin-clinic-api
-        variables:
-          project-ref:
-            default: example
-      - { url: http://127.0.0.1:54321/functions/v1/admin-clinic-api, description: Local Supabase stack }
     put:
       tags: [admin-schedule]
       operationId: setAdminScheduleException
@@ -1660,7 +1578,7 @@ components:
         instagram_url: { type: [string, 'null'], maxLength: 500, format: uri }
         twitter_url: { type: [string, 'null'], maxLength: 500, format: uri }
         youtube_url: { type: [string, 'null'], maxLength: 500, format: uri }
-        is_published: { type: boolean, description: When true, the public discovery API publishes these settings. }
+        is_published: { type: boolean, description: 'When true, the public discovery API publishes these settings.' }
         updated_at: { type: string, format: date-time }
     AdminSettingsResponse:
       type: object

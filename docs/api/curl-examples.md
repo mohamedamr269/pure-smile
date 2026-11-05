@@ -1,60 +1,113 @@
 # curl examples — clinic APIs (issues #64-#70)
 
-Base URL on a local stack (edge functions are served when the API is up):
+## Production base URL (canonical)
+
+All route groups share ONE production base — the Vercel API gateway. Every
+`/v1/...` path in the OpenAPI contract resolves by prefixing that base
+unchanged:
 
 ```sh
-BASE=http://127.0.0.1:54321/functions/v1/public-clinic-api
+BASE=https://pure-smile-clinic-egypt.vercel.app/api
+STAFF_BASE=$BASE
+STAFF_APPOINTMENT_BASE=$BASE
+ADMIN_BASE=$BASE
 ```
 
-On a hosted project:
+The gateway routes each group to its Supabase Edge Function (Pure Smile
+project ref `ctjexgtwgmubkhxvjuow`) while preserving the method, path
+suffix, query string, request body, and caller auth headers
+(`apikey`, `Authorization`, `x-admin-audience`, `Idempotency-Key`):
+
+| Canonical URL prefix            | Proxied Edge Function     |
+| ------------------------------- | ------------------------- |
+| `/api/v1/staff/patients...`     | `staff-patient-api`       |
+| `/api/v1/staff/appointments...` | `staff-appointment-api`   |
+| unmatched `/api/v1/staff/...`   | `staff-appointment-api` (keeps unknown staff routes inside the staff boundary) |
+| `/api/v1/admin/...`             | `admin-clinic-api`        |
+| other `/api/v1/...` routes      | `public-clinic-api`       |
+
+## Local/testing alternatives
+
+Direct Edge Function URLs (bypassing the gateway) exist only for local and
+testing work. Do not build integrations against them in production:
 
 ```sh
-BASE=https://<project-ref>.supabase.co/functions/v1/public-clinic-api
+# Local Supabase stack (supabase start):
+# BASE=http://127.0.0.1:54321/functions/v1/public-clinic-api
+# STAFF_BASE=http://127.0.0.1:54321/functions/v1/staff-patient-api
+# STAFF_APPOINTMENT_BASE=http://127.0.0.1:54321/functions/v1/staff-appointment-api
+# ADMIN_BASE=http://127.0.0.1:54321/functions/v1/admin-clinic-api
 ```
 
-All routes are unauthenticated and
-server-side rate limited (default 60 requests per client per minute).
-Hosted deployments still expect the project's anon key to reach the
-function; send it as the gateway expects:
+On a hosted direct-function testing target the same substitutions apply
+with `https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/<function>`.
+
+Public discovery and booking routes use the project's anon key and are
+server-side rate limited (default 60 requests per client per minute). Secure
+patient self-service routes require the patient's unguessable token; staff
+routes require an active staff JWT; admin routes require an active admin JWT
+plus the separate audience secret, as detailed below. Hosted requests send the
+project's anon key as the gateway expects:
 
 ```sh
 export ANON=<supabase anon key>
 ```
 
-## Using the APIs from an agent
+## Using the APIs from an agent (server-side integration & auth guide)
 
-Call these endpoints from a trusted agent backend. The browser should call only
-the patient-facing discovery and booking routes. Keep each edge function base
-URL separate: `BASE` is `public-clinic-api`, `STAFF_BASE` is
-`staff-patient-api`, `STAFF_APPOINTMENT_BASE` is `staff-appointment-api`, and
-`ADMIN_BASE` is `admin-clinic-api`.
+Call these endpoints from a trusted agent backend — never from a browser
+except the patient-facing discovery, availability, and booking routes
+(Staff, admin, and self-service-token routes are server-side only).
+The canonical base `BASE = https://pure-smile-clinic-egypt.vercel.app/api`
+serves every group; the named variables above are aliases for clarity.
 
-- **Patient:** use the project's anon key for discovery, availability, and
-  booking. Send a stable, unique `Idempotency-Key` for each logical booking.
-  Lookup, rescheduling, and cancellation require the unguessable token from
-  the confirmation link; a Booking ID alone never authorizes access. Keep that
-  patient token out of logs and prompts, and never ask the patient to send a
-  Booking ID as proof of identity.
-- **Receptionist:** obtain a Supabase access token through the application's
-  staff sign-in flow. Send it as the bearer token with the anon key to the
-  patient-record and appointment routes. Do not use the service-role key for
-  agent calls.
-- **Administrator:** send an active administrator access token and the
-  `x-admin-audience` secret to the admin routes. Store the audience only in the
-  trusted server/Edge Function secret store; never expose it, the service-role
-  key, or a database credential to a browser, model prompt, or patient. The
-  database checks the admin role again for every operation.
+Role boundaries and credentials:
+
+- **Public patient routes (discovery, availability, booking):** require the
+  project's public anon key only — it is not a secret and may appear in the
+  browser. Send a stable, unique `Idempotency-Key` for each logical booking.
+  The API is rate limited server-side; treat `429` as retry-later with
+  `Retry-After`.
+- **Secure patient token:** lookup, cancellation, and rescheduling require
+  the unguessable token delivered through the optional confirmation e-mail;
+  a Booking ID alone never authorizes access. Treat the token as a
+  credential: keep it out of logs, prompts, and analytics, send it only in
+  the JSON body (never a URL or query string), and stop using it once the
+  appointment is cancelled or rescheduled (the token is invalidated after
+  cancellation).
+- **Staff JWT (receptionist):** obtain a Supabase access token through the
+  application's staff sign-in flow and send it as
+  `Authorization: Bearer $STAFF_ACCESS_TOKEN` with the anon key
+  (`apikey: $SUPABASE_ANON_KEY`). Keep the token server-side (memory or a
+  secret store, never localStorage); refresh it when it expires and discard
+  it at sign-out. Do not use the service-role key for agent calls.
+- **Admin JWT + audience:** admin routes require a valid administrator
+  access token AND the dedicated `x-admin-audience` secret
+  (`ADMIN_API_AUDIENCE`, configured via `supabase secrets set`); a
+  compromised audience credential alone is still denied, and the database
+  re-verifies the administrator role for every operation. Both credentials
+  are server-side secrets: never expose them, the service-role key, or a
+  database credential to a browser, model prompt, or patient.
+- **Secret handling & rotation:** keep staff/admin access tokens as scoped,
+  short-lived server-side session credentials and refresh them through
+  Supabase Auth when they expire. Keep the audience credential in the
+  Supabase Edge Function secret store and the trusted agent backend's secret
+  store. Rotate it immediately after suspected compromise: set the same new
+  value in both trusted environments using `supabase secrets set`, then
+  resume requests with the matching `x-admin-audience` header. Never hard-code
+  credentials into prompts, agent tool definitions, or client bundles.
 
 Use the endpoint-specific descriptions and runnable request examples below as
 the agent tool contract. Do not let an agent construct arbitrary URLs, SQL, or
-database RPC names; expose only the operations and fields documented here.
+database RPC names; expose only the operations and fields documented here,
+through the canonical `api/v1` base.
 
 ---
 
 ## GET /v1/services — active (published) services
 
 ```sh
-curl -sS "$BASE/v1/services" -H "Authorization: Bearer $ANON"
+curl -sS "$BASE/v1/services" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
 ```
 
 ```json
@@ -85,7 +138,7 @@ curl -sS "$BASE/v1/services" -H "Authorization: Bearer $ANON"
 ## GET /v1/doctors — active doctors with eligible services
 
 ```sh
-curl -sS "$BASE/v1/doctors" -H "Authorization: Bearer $ANON"
+curl -sS "$BASE/v1/doctors" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
 ```
 
 ```json
@@ -121,7 +174,7 @@ curl -sS "$BASE/v1/doctors" -H "Authorization: Bearer $ANON"
 ## GET /v1/doctors/{slug} — one doctor
 
 ```sh
-curl -sS "$BASE/v1/doctors/dr-mariam-ahmed" -H "Authorization: Bearer $ANON"
+curl -sS "$BASE/v1/doctors/dr-mariam-ahmed" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
 ```
 
 Success: the same shape as one element of the list response.
@@ -138,7 +191,7 @@ HTTP 404
 ## GET /v1/clinic — published clinic information
 
 ```sh
-curl -sS "$BASE/v1/clinic" -H "Authorization: Bearer $ANON"
+curl -sS "$BASE/v1/clinic" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
 ```
 
 ```json
@@ -178,7 +231,7 @@ HTTP 503
 ## GET /v1/faqs — published FAQs
 
 ```sh
-curl -sS "$BASE/v1/faqs" -H "Authorization: Bearer $ANON"
+curl -sS "$BASE/v1/faqs" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
 ```
 
 ```json
@@ -205,7 +258,7 @@ ones.
 ## GET /v1/availability — bookable slots for a bounded date range
 
 ```sh
-curl -sS "$BASE/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&from=2026-11-04&to=2026-11-05" -H "Authorization: Bearer $ANON"
+curl -sS "$BASE/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&from=2026-11-04&to=2026-11-05" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
 ```
 
 ```json
@@ -305,6 +358,7 @@ the confirmation email never determines whether the appointment is confirmed.
 
 ```sh
 curl -sS "$BASE/v1/appointments/booking" \
+  -H "apikey: $ANON" \
   -H "Authorization: Bearer $ANON" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: patient-flow-20261105-001" \
@@ -333,6 +387,7 @@ or change a patient's booking. Tokens must be sent in the JSON body, never a URL
 
 ```sh
 curl -sS "$BASE/v1/appointments/lookup" \
+  -H "apikey: $ANON" \
   -H "Authorization: Bearer $ANON" \
   -H "Content-Type: application/json" \
   -d '{"token":"<unguessable-token-from-confirmation-email>"}'
@@ -346,6 +401,7 @@ UUID, phone, administrative notes, and the token. A bad/expired token returns
 
 ```sh
 curl -sS "$BASE/v1/appointments/reschedule" \
+  -H "apikey: $ANON" \
   -H "Authorization: Bearer $ANON" \
   -H "Content-Type: application/json" \
   -d '{"token":"<unguessable-token-from-confirmation-email>","start":"2026-11-06T08:30:00Z"}'
@@ -359,6 +415,7 @@ the allowed schedule or booking window returns `422`.
 
 ```sh
 curl -sS "$BASE/v1/appointments/cancel" \
+  -H "apikey: $ANON" \
   -H "Authorization: Bearer $ANON" \
   -H "Content-Type: application/json" \
   -d '{"token":"<unguessable-token-from-confirmation-email>"}'
@@ -370,9 +427,12 @@ after cancellation.
 
 ## Staff patient records (issue #66)
 
-Base URL: `https://<project-ref>.supabase.co/functions/v1/staff-patient-api`.
-For a local stack use `http://127.0.0.1:54321/functions/v1/staff-patient-api`.
-Set `STAFF_BASE` to the selected URL, `SUPABASE_ANON_KEY` to the project anon
+Production base (canonical): `STAFF_BASE = $BASE = https://pure-smile-clinic-egypt.vercel.app/api`
+(the gateway proxies `/api/v1/staff/patients...` to `staff-patient-api`).
+For local/testing, set `STAFF_BASE` to the direct function URL
+(`http://127.0.0.1:54321/functions/v1/staff-patient-api`, or the hosted
+`https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/staff-patient-api`).
+Set `SUPABASE_ANON_KEY` to the project anon
 key, and `STAFF_ACCESS_TOKEN` to the signed-in staff user's Supabase access
 token.
 Every route requires a Supabase access token belonging to an active
@@ -446,10 +506,13 @@ or `invalid_gender`.
 
 ## Staff appointment management (issue #67)
 
-Base URL: `https://<project-ref>.supabase.co/functions/v1/staff-appointment-api`.
-For the local Supabase stack use
-`http://127.0.0.1:54321/functions/v1/staff-appointment-api`.
-Set `STAFF_APPOINTMENT_BASE` to the selected URL. Every request needs the
+Production base (canonical): `STAFF_APPOINTMENT_BASE = $BASE =
+https://pure-smile-clinic-egypt.vercel.app/api` (the gateway proxies
+`/api/v1/staff/appointments...` to `staff-appointment-api`). For
+local/testing use the direct function URL
+`http://127.0.0.1:54321/functions/v1/staff-appointment-api` (hosted:
+`https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/staff-appointment-api`).
+Every request needs the
 project anon key in `apikey` and an active receptionist or administrator's
 Supabase access token in `Authorization`. Patient or anonymous tokens receive
 `401`/`403`; these staff routes do not grant administrator-only operations.
@@ -564,9 +627,12 @@ curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments/3b09dc79-99f3-4e89-a590-
 
 ## Administrator clinic settings (issue #68)
 
-Base URL: `https://<project-ref>.supabase.co/functions/v1/admin-clinic-api`.
-For a local stack use `http://127.0.0.1:54321/functions/v1/admin-clinic-api`.
-Set `ADMIN_BASE` to the selected URL, `SUPABASE_ANON_KEY` to the project anon
+Production base (canonical): `ADMIN_BASE = $BASE =
+https://pure-smile-clinic-egypt.vercel.app/api` (the gateway proxies
+`/api/v1/admin/...` to `admin-clinic-api`). For local/testing use
+`http://127.0.0.1:54321/functions/v1/admin-clinic-api` (hosted direct:
+`https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/admin-clinic-api`).
+Set `SUPABASE_ANON_KEY` to the project anon
 key, `ADMIN_ACCESS_TOKEN` to a signed-in active administrator's Supabase
 access token, and `ADMIN_API_AUDIENCE` to the deployment's dedicated
 administrator-audience credential.
@@ -1041,7 +1107,7 @@ An absent exception is `404 not_found`.
 
 ```sh
 # Confirm the change through the public seam patients actually use
-curl -sS "$PUBLIC_BASE/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&from=2026-06-18&to=2026-06-18" \
+curl -sS "$BASE/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&from=2026-06-18&to=2026-06-18" \
   -H "apikey: $SUPABASE_ANON_KEY"
 # -> the closed day reports data.days[].code == "closed" and slots == []
 

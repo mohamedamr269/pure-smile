@@ -1,0 +1,35 @@
+# API contract CI (issue #63): validate the OpenAPI 3 description with a
+# PINNED Redocly CLI version, then run the unit API-contract tests that keep
+# the OpenAPI contract, the curl guide, and the Vercel route mappings in
+# lockstep. Business-logic tests run in their own workflow.
+name: API contract
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Pinned OpenAPI 3 syntax/schema validation. Keep this version pinned in
+      # lockstep with the npm script `api:lint` in package.json.
+      - name: Validate OpenAPI contract (Redocly CLI @2.75.0, pinned)
+        run: npx --yes @redocly/cli@2.75.0 lint docs/api/openapi.yaml
+
+      - name: Run unit API-contract tests
+        run: npm run test:api-contract
