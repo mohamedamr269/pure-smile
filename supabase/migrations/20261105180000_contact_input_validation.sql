@@ -19,7 +19,7 @@ create or replace function public.validate_patient_contact_fields()
 returns trigger
 language plpgsql
 set search_path = ''
-as $$
+as $function$
 begin
   if tg_op = 'INSERT' then
     if not public.is_plausible_contact_phone(new.phone) then
@@ -45,7 +45,7 @@ begin
 
   return new;
 end;
-$$;
+$function$;
 
 drop trigger if exists validate_appointment_contact_fields on public.appointments;
 create trigger validate_appointment_contact_fields
