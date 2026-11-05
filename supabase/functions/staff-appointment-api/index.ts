@@ -2,4 +2,12 @@
 // caller JWT; this function intentionally never reads a service-role secret.
 import { makeHandler } from './handler.js';
 
-Deno.serve(makeHandler({ env: Deno.env.toObject(), fetchImpl: fetch }));
+const edgeRuntime = (globalThis as typeof globalThis & {
+  EdgeRuntime?: { waitUntil: (promise: Promise<unknown>) => void };
+}).EdgeRuntime;
+
+Deno.serve(makeHandler({
+  env: Deno.env.toObject(),
+  fetchImpl: fetch,
+  waitUntil: edgeRuntime?.waitUntil.bind(edgeRuntime),
+}));

@@ -94,8 +94,29 @@ function validateDate(value, fieldName) {
 export function makeHandler(deps = {}) {
   const env = deps.env ?? {};
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const waitUntil = deps.waitUntil ?? ((promise) => { void promise; });
   const base = String(env.SUPABASE_URL ?? '').replace(/\/+$/, '');
   const apiKey = env.SUPABASE_ANON_KEY;
+
+  const dispatchBookingWebhook = (appointmentId, token) => {
+    const delivery = Promise.resolve()
+      .then(() => fetchImpl(`${base}/functions/v1/appointment-webhook`, {
+        method: 'POST',
+        headers: {
+          apikey: apiKey,
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ appointmentId }),
+        signal: AbortSignal.timeout(5000),
+      }))
+      .then(() => undefined, () => undefined);
+    try {
+      waitUntil(delivery);
+    } catch {
+      // Notification delivery never changes an already-confirmed appointment.
+    }
+  };
 
   const rpc = async (name, body, token) => {
     let response;
@@ -310,6 +331,7 @@ export function makeHandler(deps = {}) {
             p_email: email,
           }, token);
           verdict(result);
+          dispatchBookingWebhook(result.id, token);
 
           return send({
             data: {

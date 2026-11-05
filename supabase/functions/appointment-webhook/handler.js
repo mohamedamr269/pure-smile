@@ -67,8 +67,14 @@ const json = (body, status = 200) =>
 /** Outbound POST budget: a hung webhook endpoint can never wedge delivery. */
 export const WEBHOOK_TIMEOUT_MS = 8000;
 
-/** URL schemes a webhook endpoint may use. */
-const WEBHOOK_SCHEMES = new Set(['http:', 'https:']);
+/** Plain HTTP is allowed only for local development endpoints. */
+const isLocalDevelopmentHost = (hostname) => {
+  const normalized = hostname.toLowerCase();
+  return normalized === 'localhost'
+    || normalized.endsWith('.localhost')
+    || normalized === '127.0.0.1'
+    || normalized === '[::1]';
+};
 
 /**
  * Build the request handler with injected dependencies.
@@ -164,7 +170,9 @@ export function makeHandler(deps = {}) {
     let webhookUrl;
     try {
       webhookUrl = new URL(APPOINTMENT_WEBHOOK_URL);
-      if (!WEBHOOK_SCHEMES.has(webhookUrl.protocol)) return json({ sent: false, reason: 'webhook_not_configured' });
+      const isHttps = webhookUrl.protocol === 'https:';
+      const isLocalHttp = webhookUrl.protocol === 'http:' && isLocalDevelopmentHost(webhookUrl.hostname);
+      if (!isHttps && !isLocalHttp) return json({ sent: false, reason: 'webhook_not_configured' });
     } catch {
       return json({ sent: false, reason: 'webhook_not_configured' });
     }

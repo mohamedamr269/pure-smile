@@ -1,7 +1,7 @@
 # Supabase Edge Function: appointment-webhook
 
 Delivers a confirmed booking as an HTTP POST ("booking event") to a
-clinic-configured webhook endpoint right after a patient successfully books.
+clinic-configured webhook endpoint after a patient or receptionist creates it.
 The endpoint owner is the clinic — it is expected to feed the clinic's own
 WhatsApp workflow builder (e.g. an n8n webhook node). **No workflow is created
 or configured by this repository**: the clinic builds and owns it.
@@ -100,7 +100,8 @@ from the browser as part of the booking flow.
 
 Staff reschedules and cancellations made in the staff panel do **not** fire
 this webhook. If the clinic changes a booking there, the employee contacts
-the patient directly. The webhook is sent after a patient's online booking.
+the patient directly. A newly created receptionist booking does trigger the
+same webhook event.
 
 ## Setup (operator, after implementation)
 

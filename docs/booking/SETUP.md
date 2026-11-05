@@ -108,7 +108,7 @@ The secrets are never committed to this repository, written into client code,
 or logged; the auth header and its value are optional but must be set
 together.
 
-Behavior note: every confirmed patient booking fires an event
+Behavior note: every confirmed online or receptionist-created booking fires an event
 (`appointment.created`), carrying a stable event ID, booking reference, patient name and
 phone (e-mail only if the patient entered one), the doctor and itemized
 services with bilingual display names, the Cairo wall-clock date/time, and
@@ -127,7 +127,7 @@ changes. The raw self-service token only ever travels inside the webhook
 event; only its SHA-256 hash is stored server-side. Cancelling the
 appointment invalidates the link.
 
-Delivery is fire-and-forget: neither the browser nor the public booking API
+Delivery is fire-and-forget: neither the browser nor the booking APIs
 lets a slow or failed delivery delay, undo, or fake a booking result. Staff
 appointments (reschedule/confirm/cancel in the panel) trigger **no**
 automatic webhook — employees notify patients manually by phone/WhatsApp.

@@ -2,10 +2,10 @@
 
 **Status: accepted (issue #7 product decision: WhatsApp first, e-mail retired)**
 
-After a patient's own online booking succeeds, the confirmed visit is
-delivered — best-effort, exactly once — as a `POST` of a minimal booking
-event to a **clinic-owned webhook endpoint** (`APPOINTMENT_WEBHOOK_URL`, a
-dedicated Supabase Edge Function secret). The clinic builds its own WhatsApp
+After a new patient or receptionist booking succeeds, the confirmed visit is
+delivered best-effort as a `POST` of a minimal booking event to a
+**clinic-owned webhook endpoint** (`APPOINTMENT_WEBHOOK_URL`, a dedicated
+Supabase Edge Function secret). The clinic builds its own WhatsApp
 workflow behind that endpoint (for example an n8n webhook node); this
 repository does not create, configure, import, or activate any n8n workflow.
 
@@ -39,15 +39,15 @@ Unchanged guarantees, reverified by tests:
   clinic owner through `supabase secrets set` — never committed, never in
   client code, never in logs or API responses). No public API can ever return
   the raw token.
-- **Idempotent delivery.** Delivery is guarded by the token row: a stored
-  token means "already delivered", so replays (client retries, idempotency-key
-  replays, double submits, concurrent bookings) mint no second token and post
-  no second event — the guard is the database's unique `appointment_id`
-  index, not sender discipline. A failed POST drops the undelivered token so a
-  later legitimate trigger can still deliver exactly once.
+- **Stable delivery identity.** The event carries a stable `event_id`, also
+  sent in the `Idempotency-Key` header. The token row suppresses known
+  successful replays and concurrent duplicate requests. The receiving
+  workflow should deduplicate by this header because a network timeout can
+  leave the sender unsure whether the endpoint accepted an event.
 - **Safe logging and failure codes.** Delivery failures surface only
   business-safe reason codes (`webhook_not_configured`, `webhook_failed`,
   `token_failed`, …); the endpoint URL, its auth header, the service-role
   key, and raw provider error text never appear in logs, responses, or events.
-- **Staff changes stay manual-notification-only.** Staff reschedules and
-  cancellations do not fire the webhook; the employee contacts the patient.
+- **Only creation triggers the event.** A new receptionist booking triggers
+  the same event; staff reschedules, status changes, and cancellations remain
+  manual notifications.

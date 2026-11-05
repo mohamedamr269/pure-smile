@@ -162,13 +162,31 @@ describe('appointment-webhook handler (Node 22, mocked HTTP)', () => {
   });
 
   test('malformed webhook URL (wrong scheme / unparseable) never attempts delivery', async () => {
-    for (const bad of ['not-a-url', 'ftp://n8n.clinic-test.local/hook']) {
+    for (const bad of [
+      'not-a-url',
+      'ftp://n8n.clinic-test.local/hook',
+      'http://n8n.clinic-test.local/hook',
+      'http://192.168.1.20/hook',
+    ]) {
       const fetchImpl = mockFetch(successRoutes());
       const handler = makeHandler({ env: { ...ENV, APPOINTMENT_WEBHOOK_URL: bad }, fetchImpl });
       const res = await handler(postRequest({ appointmentId: APPOINTMENT.id }));
       assert.equal((await res.json()).reason, 'webhook_not_configured');
       assert.equal(fetchImpl.calls.length, 0, `${bad}: no lookup, no delivery`);
     }
+  });
+
+  test('local-development HTTP webhook remains available for loopback testing', async () => {
+    const routes = successRoutes();
+    routes[routes.length - 1] = ['http://localhost:5678', () => ({ status: 200, body: { ok: true } })];
+    const fetchImpl = mockFetch(routes);
+    const handler = makeHandler({
+      env: { ...ENV, APPOINTMENT_WEBHOOK_URL: 'http://localhost:5678/webhook/test' },
+      fetchImpl,
+      nowMs: () => NOW,
+    });
+    const res = await handler(postRequest({ appointmentId: APPOINTMENT.id }));
+    assert.equal((await res.json()).sent, true);
   });
 
   test('one-sided auth header (value without name) refuses delivery safely', async () => {

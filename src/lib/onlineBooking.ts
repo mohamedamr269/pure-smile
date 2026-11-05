@@ -174,6 +174,11 @@ export async function staffCreateAppointment(input: {
   });
   if (error || !data) return { ok: false, code: 'unavailable' };
   const parsed = data as BookResult;
+  if (parsed.ok && parsed.id) {
+    // The appointment is already committed; webhook delivery is best-effort
+    // and must never delay the receptionist's booking confirmation.
+    void sendBookingWebhook(parsed.id);
+  }
   return {
     ok: Boolean(parsed.ok),
     code: parsed.code ?? null,
