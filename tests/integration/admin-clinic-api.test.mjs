@@ -64,6 +64,11 @@ if (!tested) {
 }
 
 const RUN_TAG = crypto.randomBytes(6).toString('hex');
+// Keep generated contacts numeric: the booking API validates phone numbers,
+// while RUN_TAG itself is hexadecimal and may contain a-f.
+const PHONE_TAG = [...RUN_TAG]
+  .map((character) => String(Number.parseInt(character, 16) % 10))
+  .join('');
 const FUNCTION_BASE = `${URL}/functions/v1/admin-clinic-api/v1/admin/clinic-settings`;
 const ADMIN_API_BASE = `${URL}/functions/v1/admin-clinic-api/v1/admin`;
 const PUBLIC_CLINIC = `${URL}/functions/v1/public-clinic-api/v1/clinic`;
@@ -84,7 +89,7 @@ const GENERIC_PATCH = {
   // non-empty on every stack; is_published=true lets the public seam assert.
   tagline: `Admin API test ${RUN_TAG}`,
   tagline_en: `Admin API test ${RUN_TAG}`,
-  whatsapp: `+2012${RUN_TAG.slice(0, 6)}`,
+  whatsapp: `+2012${PHONE_TAG.slice(0, 6)}`,
   working_hours: [
     { day: 'السبت – الخميس', dayEn: 'Saturday – Thursday', time: '10:00 ص – 10:00 م', timeEn: '10:00 AM – 10:00 PM' },
   ],
@@ -344,7 +349,7 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
   });
 
   test('#70: one HTTP workflow composes patient, receptionist, and administrator tools with role isolation', async (t) => {
-    const patientPhone = `+20109${RUN_TAG.slice(0, 7)}`;
+    const patientPhone = `+20109${PHONE_TAG.slice(0, 7)}`;
     const patientEmail = `agent-${RUN_TAG}@clinic-test.local`;
     let patientRecordId = null;
     let appointmentId = null;
@@ -471,7 +476,7 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
       body: JSON.stringify({
         ...bookingPayload,
         full_name: `Other Agent Patient ${RUN_TAG}`,
-        phone: `+20107${RUN_TAG.slice(0, 7)}`,
+        phone: `+20107${PHONE_TAG.slice(0, 7)}`,
         email: `other-agent-${RUN_TAG}@clinic-test.local`,
       }),
     });
@@ -594,7 +599,7 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
         authorization: `Bearer ${receptionistToken}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ full_name: `Receptionist Agent ${RUN_TAG}`, phone: `+20108${RUN_TAG.slice(0, 7)}` }),
+      body: JSON.stringify({ full_name: `Receptionist Agent ${RUN_TAG}`, phone: `+20108${PHONE_TAG.slice(0, 7)}` }),
     });
     assert.equal(newPatient.status, 201);
     const createdProfile = (await newPatient.json()).data.patient;
@@ -1215,6 +1220,8 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     assert.equal(added.body.data.weekly_hours.length, 1);
     const weekly = added.body.data.weekly_hours[0];
     assert.ok(Object.keys(weekly).sort().join() === WEEKLY_ROW_FIELDS.join());
+    assert.equal(weekly.starts_at_local, '09:00');
+    assert.equal(weekly.ends_at_local, '17:00');
 
     const published = await publicApiGet(availabilityUrl(day));
     assert.equal(published.status, 200, JSON.stringify(published.body));
@@ -1292,6 +1299,8 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
       body: { kind: 'hours', starts_at_local: '10:00', ends_at_local: '14:00' },
     });
     assert.equal(adjusted.status, 200, JSON.stringify(adjusted.body));
+    assert.equal(adjusted.body.data.exception.starts_at_local, '10:00');
+    assert.equal(adjusted.body.data.exception.ends_at_local, '14:00');
     const adjustedDay = (await publicApiGet(availabilityUrl(day))).body.data.days[0];
     assert.equal(adjustedDay.code, null, JSON.stringify(adjustedDay));
     assert.ok(adjustedDay.slots.length > 0);
