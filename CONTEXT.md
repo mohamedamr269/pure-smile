@@ -181,6 +181,13 @@ and settled decisions below; the glossary holds the complete term list.
   reports with PDF and XLSX export.
 - `src/lib/clinicOperations.ts` — typed RPC bindings for CRM, waitlist, and
   analytics operations.
+- `src/lib/receptionDashboard.ts` — typed binding for the staff-shared
+  receptionist operational dashboard (issue #88), aggregates only.
+- `src/components/StaffReceptionDashboard.tsx` — staff operational dashboard
+  panel (Cairo-today/upcoming counts, status breakdown, doctor workload,
+  new/returning patient activity charts) reading the aggregate-only
+  `reception_operational_dashboard` RPC; finance and admin analytics stay
+  administrator-only (issues #49 and #52).
 - `src/lib/clinicAnalyticsExport.ts` — deterministic export generation for PDF
   and spreadsheet reporting.
 - `supabase/demo/setup-demo-clinic.mjs` — guarded operator provisioning of
