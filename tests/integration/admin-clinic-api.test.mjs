@@ -1346,11 +1346,26 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
   test('#69: receptionist, patient, and anonymous callers are denied every admin mutation and protected read', async () => {
     const day = cairoDate(5);
     const routes = [
-      ['/doctors', 'GET'],
-      ['/doctors', 'POST'],
+      // POST bodies mirror the valid request shapes production callers must
+      // present: the role verdict RPC (not body validation) must deny them.
+      // Reusing the fixture slugs keeps any lost denial visible as a loud
+      // duplicate conflict instead of silently adding catalog rows.
+      ['/doctors', 'POST', {
+        slug: testDoctorSlug,
+        name_ar: 'غير مصرح',
+        name_en: 'Unauthorized',
+        specialty_ar: 'اختبار',
+        specialty_en: 'Test',
+      }],
       [`/doctors/${testDoctorSlug}`, 'PATCH', { name_en: 'Should never apply' }],
       ['/services', 'GET'],
-      ['/services', 'POST'],
+      ['/services', 'POST', {
+        slug: testServiceSlug,
+        name_ar: 'خدمة غير مصرح',
+        name_en: 'Unauthorized',
+        duration_minutes: 30,
+        buffer_minutes: 0,
+      }],
       [`/services/${testServiceSlug}`, 'PATCH', { duration_minutes: 5 }],
       [`/doctor-services?doctor=${testDoctorSlug}`, 'GET'],
       ['/doctor-services', 'POST', { doctor: testDoctorSlug, service: testServiceSlug }],

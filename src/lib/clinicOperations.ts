@@ -1,6 +1,33 @@
 import { supabase } from './supabase';
+import type { ReceptionDashboard, ReceptionDashboardFilters } from './receptionDashboard';
 export { clinicAnalyticsExportRows, exportClinicAnalytics } from './clinicAnalyticsExport';
 export type { AnalyticsExportAdapter } from './clinicAnalyticsExport';
+export { receptionDashboardSummaryText, type ReceptionDashboard, type ReceptionDashboardFilters } from './receptionDashboard';
+
+/**
+ * Receptionist operational dashboard seam (issue #88): aggregate-only RPC
+ * shared by both staff roles via the internal `is_staff()` gate. Deliberately
+ * separate from the finance/admin analytics calls below, which stay gated on
+ * `is_clinic_administrator()`.
+ */
+export async function fetchReceptionDashboard(
+  filters: ReceptionDashboardFilters,
+): Promise<{ ok: true; value: ReceptionDashboard } | { ok: false; code: string }> {
+  const empty: { ok: false; code: string } = { ok: false, code: 'unavailable' };
+  if (!supabase) return empty;
+  const { data, error } = await supabase.rpc('reception_operational_dashboard', {
+    p_date_from: filters.fromDate,
+    p_date_to: filters.toDate,
+    p_doctor: filters.doctor || null,
+    p_service: filters.service || null,
+    p_status: filters.status || null,
+  });
+  if (error || !data) return { ...empty, code: error?.code ?? 'unavailable' };
+  const result = data as ReceptionDashboard;
+  return result.ok
+    ? { ok: true, value: result }
+    : { ok: false, code: result.code ?? 'unavailable' };
+}
 
 export type PatientProfile = {
   patient: {

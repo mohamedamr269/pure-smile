@@ -1,0 +1,315 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Loader2, RefreshCw } from 'lucide-react';
+import { bilingual, useLanguage } from '../lib/language-context';
+import { addCairoDays, fetchBookingCatalog, type Catalog } from '../lib/onlineBooking';
+import { cairoDateInputValue, fetchReceptionDashboard } from '../lib/clinicOperations';
+import {
+  receptionDashboardSummaryText,
+  type ReceptionDashboard,
+  type ReceptionDashboardStatus,
+} from '../lib/receptionDashboard';
+import { LatestRequest } from '../lib/latestRequest';
+
+// Receptionist operational dashboard (issue #88): aggregate KPIs and charts
+// only. The server seam never carries finance or admin analytics data, and
+// the panel renders no patient contact columns — the roster still owns any
+// per-appointment or per-patient read.
+const STATUS_OPTIONS: ReceptionDashboardStatus[] = ['pending', 'confirmed', 'cancelled', 'completed'];
+
+const STATUS_STYLE: Record<ReceptionDashboardStatus, string> = {
+  pending: 'bg-sky-100 text-sky-700',
+  confirmed: 'bg-emerald-100 text-emerald-700',
+  cancelled: 'bg-rose-100 text-rose-700',
+  completed: 'bg-violet-100 text-violet-700',
+};
+
+const STATUS_BAR: Record<ReceptionDashboardStatus, string> = {
+  pending: 'bg-sky-500',
+  confirmed: 'bg-emerald-500',
+  cancelled: 'bg-rose-500',
+  completed: 'bg-violet-500',
+};
+
+const statusLabel = (status: ReceptionDashboardStatus, language: 'ar' | 'en') =>
+  bilingual(
+    language,
+    { pending: 'قيد الانتظار', confirmed: 'مؤكد', cancelled: 'ملغي', completed: 'مكتمل' }[status],
+    { pending: 'Pending', confirmed: 'Confirmed', cancelled: 'Cancelled', completed: 'Completed' }[status],
+  );
+
+export default function StaffReceptionDashboard() {
+  const { language } = useLanguage();
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [fromDate, setFromDate] = useState(cairoDateInputValue());
+  const [toDate, setToDate] = useState(addCairoDays(7));
+  const [doctor, setDoctor] = useState('');
+  const [service, setService] = useState('');
+  const [status, setStatus] = useState<ReceptionDashboardStatus | ''>('');
+  const [report, setReport] = useState<ReceptionDashboard | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const requestVersion = useRef(new LatestRequest());
+
+  useEffect(() => { void fetchBookingCatalog().then(setCatalog); }, []);
+
+  const load = useCallback(async () => {
+    const requestId = requestVersion.current.begin();
+    if (!fromDate || !toDate || fromDate > toDate) {
+      setReport(null);
+      setLoading(false);
+      setError(bilingual(language, 'تحقق من نطاق التاريخ.', 'Check the date range.'));
+      return;
+    }
+    setLoading(true);
+    setError('');
+    let result;
+    try {
+      result = await fetchReceptionDashboard({ fromDate, toDate, doctor, service, status });
+    } catch {
+      if (!requestVersion.current.isCurrent(requestId)) return;
+      setLoading(false);
+      setError(bilingual(language, 'تعذر تحميل لوحة الاستقبال.', 'Could not load the reception dashboard.'));
+      return;
+    }
+    if (!requestVersion.current.isCurrent(requestId)) return;
+    setLoading(false);
+    if (!result.ok) {
+      setReport(null);
+      setError(
+        result.code === 'forbidden'
+          ? bilingual(language, 'غير مصرح لك بعرض لوحة الاستقبال.', 'You are not authorized to view the reception dashboard.')
+          : bilingual(language, 'تعذر تحميل لوحة الاستقبال. تحقق من النطاق وأعد المحاولة.', 'Could not load the reception dashboard. Check the range and try again.'),
+      );
+      return;
+    }
+    setReport(result.value);
+  }, [doctor, fromDate, language, service, status, toDate]);
+
+  useEffect(() => {
+    const requests = requestVersion.current;
+    void load();
+    return () => { requests.invalidate(); };
+  }, [load]);
+
+  const maxStatus = report ? Math.max(1, ...Object.values(report.summary.status_breakdown ?? {})) : 1;
+  const maxDoctor = report ? Math.max(1, ...report.doctor_workload.map((d) => d.total)) : 1;
+  const maxActivityDay = report ? Math.max(1, ...report.patient_activity.per_day.map((d) => Math.max(d.new_patients, d.returning_patients))) : 1;
+
+  const kpis: Array<{ key: string; labelAr: string; labelEn: string; value: number }> = report
+    ? [
+        { key: 'reception-kpi-total', labelAr: 'إجمالي المواعيد في الفترة', labelEn: 'Appointments in the period', value: report.summary.total_appointments },
+        { key: 'reception-kpi-today', labelAr: 'مواعيد اليوم (القاهرة)', labelEn: 'Cairo-today appointments', value: report.summary.today },
+        { key: 'reception-kpi-upcoming', labelAr: 'المواعيد القادمة النشطة', labelEn: 'Active upcoming visits', value: report.summary.upcoming },
+        { key: 'reception-kpi-new', labelAr: 'مرضى جدد', labelEn: 'New patients', value: report.patient_activity.new_patients },
+        { key: 'reception-kpi-returning', labelAr: 'مرضى زيارات متكررة', labelEn: 'Returning patients', value: report.patient_activity.returning_patients },
+      ]
+    : [];
+
+  return (
+    <div className="space-y-5" data-testid="reception-dashboard-panel">
+      <header>
+        <h3 className="font-bold text-lg text-neutral-900">
+          {bilingual(language, 'لوحة الاستقبال التشغيلية', 'Reception operational dashboard')}
+        </h3>
+        <p className="text-xs text-neutral-500">
+          {bilingual(
+            language,
+            'مؤشرات تشغيلية مجمعة للمواعيد والمرضى بتوقيت القاهرة. جهة الاطلاع على الإيرادات والمصروفات والتحليلات الكاملة تظل حصرية لمدير العيادة.',
+            'Aggregate appointment and patient metrics on the Africa/Cairo clock. Revenue, expenses, and the full analytics report remain administrator-only.',
+          )}
+        </p>
+      </header>
+
+      {/* Filters: date window, doctor, service, and status all combine
+          server-side; the panel never filters client-side history. */}
+      <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 rounded-xl border border-neutral-200 p-4">
+        <label className="text-xs">
+          {bilingual(language, 'من تاريخ (القاهرة)', 'From date (Cairo)')}
+          <input type="date" className="input-field mt-1" value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
+        </label>
+        <label className="text-xs">
+          {bilingual(language, 'إلى تاريخ (القاهرة)', 'To date (Cairo)')}
+          <input type="date" className="input-field mt-1" min={fromDate} value={toDate} onChange={(e) => setToDate(e.target.value)} />
+        </label>
+        <label className="text-xs">
+          {bilingual(language, 'الطبيب', 'Doctor')}
+          <select className="input-field mt-1" value={doctor} onChange={(e) => setDoctor(e.target.value)}>
+            <option value="">{bilingual(language, 'كل الأطباء', 'All doctors')}</option>
+            {catalog?.doctors.map((d) => (
+              <option key={d.slug} value={d.slug}>{language === 'ar' ? d.name_ar : d.name_en}</option>
+            ))}
+          </select>
+        </label>
+        <label className="text-xs">
+          {bilingual(language, 'الخدمة', 'Service')}
+          <select className="input-field mt-1" value={service} onChange={(e) => setService(e.target.value)}>
+            <option value="">{bilingual(language, 'كل الخدمات', 'All services')}</option>
+            {catalog?.services.map((s) => (
+              <option key={s.slug} value={s.slug}>{language === 'ar' ? s.name_ar : s.name_en}</option>
+            ))}
+          </select>
+        </label>
+        <label className="text-xs">
+          {bilingual(language, 'حالة الحجز', 'Appointment status')}
+          <select className="input-field mt-1" value={status} onChange={(e) => setStatus(e.target.value as ReceptionDashboardStatus | '')}>
+            <option value="">{bilingual(language, 'كل الحالات', 'All statuses')}</option>
+            {STATUS_OPTIONS.map((s) => (
+              <option key={s} value={s}>{statusLabel(s, language)}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        <button
+          className="btn-outline text-xs"
+          disabled={loading}
+          onClick={() => void load()}
+        >
+          {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+          {bilingual(language, 'تحديث اللوحة', 'Refresh dashboard')}
+        </button>
+      </div>
+
+      {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+      {loading && (
+        <p className="text-sm text-neutral-500" data-testid="reception-dashboard-loading">
+          {bilingual(language, 'جارٍ تحميل المؤشرات التشغيلية...', 'Loading operational metrics...')}
+        </p>
+      )}
+
+      {report && !loading && (
+        <>
+          {/* Accessible whole-summary: one screen-reader sentence covering
+              every KPI so the aggregate meaning survives without the bars. */}
+          <p className="sr-only" data-testid="reception-dashboard-summary">
+            {receptionDashboardSummaryText(report, language)}
+          </p>
+          <p className="text-xs text-neutral-500">
+            {bilingual(
+              language,
+              `الفترة: ${report.date_range.from} – ${report.date_range.to} · اليوم بتوقيت القاهرة: ${report.cairo_today}`,
+              `Period: ${report.date_range.from} – ${report.date_range.to} · Cairo today: ${report.cairo_today}`,
+            )}
+          </p>
+
+          {report.summary.total_appointments === 0 ? (
+            <p className="rounded-xl border border-neutral-200 bg-neutral-50 p-6 text-center text-sm text-neutral-500" data-testid="reception-dashboard-empty">
+              {bilingual(
+                language,
+                'لا توجد مواعيد ضمن هذه الفترة والفلاتر. عدّل النطاق أو أزل فلترًا.',
+                'No appointments match this period and filters. Widen the range or clear a filter.',
+              )}
+            </p>
+          ) : (
+            <>
+              {/* KPI cards */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                {kpis.map((kpi) => (
+                  <article
+                    key={kpi.key}
+                    className="rounded-xl bg-white border border-neutral-200 p-4"
+                    aria-label={bilingual(language, kpi.labelAr, kpi.labelEn)}
+                  >
+                    <p className="text-xs text-neutral-500">{bilingual(language, kpi.labelAr, kpi.labelEn)}</p>
+                    <strong className="text-lg" data-testid={kpi.key}>{kpi.value}</strong>
+                  </article>
+                ))}
+              </div>
+
+              {/* Status breakdown bar chart with plain values beside each bar
+                  and a real label on the figure for assistive technology. */}
+              <figure className="border border-neutral-200 rounded-xl p-4" data-testid="reception-chart-status">
+                <figcaption className="font-semibold text-sm mb-3">
+                  {bilingual(language, 'حالات الحجوزات في الفترة', 'Appointment status breakdown')}
+                </figcaption>
+                <div className="space-y-2">
+                  {STATUS_OPTIONS.map((s) => {
+                    const count = report.summary.status_breakdown?.[s] ?? 0;
+                    return (
+                      <div key={s} className="flex items-center gap-3 text-xs">
+                        <span className={`px-2 py-0.5 rounded font-medium shrink-0 w-24 text-center ${STATUS_STYLE[s]}`}>
+                          {statusLabel(s, language)}
+                        </span>
+                        <div className="flex-1 h-3 rounded bg-neutral-100 overflow-hidden" role="presentation">
+                          <div className={`h-full ${STATUS_BAR[s]}`} style={{ width: `${Math.round((count / maxStatus) * 100)}%` }} />
+                        </div>
+                        <span className="w-10 text-right font-semibold">{count}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </figure>
+
+              <div className="grid lg:grid-cols-2 gap-4">
+                {/* Doctor workload */}
+                <figure className="border border-neutral-200 rounded-xl p-4" data-testid="reception-chart-doctors">
+                  <figcaption className="font-semibold text-sm mb-3">
+                    {bilingual(language, 'حجم عمل الأطباء في الفترة', 'Doctor workload')}
+                  </figcaption>
+                  {report.doctor_workload.length === 0 ? (
+                    <p className="text-xs text-neutral-500">{bilingual(language, 'لا توجد مواعيد.', 'No appointments.')}</p>
+                  ) : (
+                    <ul className="space-y-3">
+                      {report.doctor_workload.map((d) => (
+                        <li key={d.doctor_slug} className="text-xs">
+                          <div className="flex justify-between mb-1">
+                            <span>{language === 'ar' ? d.doctor_name_ar : d.doctor_name_en}</span>
+                            <span className="font-semibold">
+                              {d.total} · {statusLabel('confirmed', language)} {d.confirmed} · {statusLabel('completed', language)} {d.completed}
+                            </span>
+                          </div>
+                          <div className="h-3 rounded bg-neutral-100 overflow-hidden" role="presentation">
+                            <div className="h-full bg-primary-500" style={{ width: `${Math.round((d.total / maxDoctor) * 100)}%` }} />
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </figure>
+
+                {/* New / returning patient activity per day */}
+                <figure className="border border-neutral-200 rounded-xl p-4" data-testid="reception-chart-activity">
+                  <figcaption className="font-semibold text-sm mb-3">
+                    {bilingual(language, 'نشاط المرضى الجدد والمتكررين حسب اليوم', 'New / returning patient activity by day')}
+                  </figcaption>
+                  {report.patient_activity.per_day.length === 0 ? (
+                    <p className="text-xs text-neutral-500">{bilingual(language, 'لا يوجد نشاط مرضى.', 'No patient activity.')}</p>
+                  ) : (
+                    <ul className="space-y-3 max-h-64 overflow-y-auto">
+                      {report.patient_activity.per_day.map((day) => (
+                        <li key={day.date} className="text-xs">
+                          <div className="flex justify-between mb-1">
+                            <span className="font-medium">{day.date}</span>
+                            <span>
+                              {bilingual(language, 'جديد', 'New')} {day.new_patients} · {bilingual(language, 'متكرر', 'Returning')} {day.returning_patients}
+                            </span>
+                          </div>
+                          <div className="flex gap-1" role="presentation">
+                            <div className="flex-1 h-3 rounded bg-neutral-100 overflow-hidden">
+                              <div className="h-full bg-sky-500" style={{ width: `${Math.round((day.new_patients / maxActivityDay) * 100)}%` }} />
+                            </div>
+                            <div className="flex-1 h-3 rounded bg-neutral-100 overflow-hidden">
+                              <div className="h-full bg-violet-500" style={{ width: `${Math.round((day.returning_patients / maxActivityDay) * 100)}%` }} />
+                            </div>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <p className="mt-3 text-[11px] text-neutral-500">
+                    {bilingual(
+                      language,
+                      '«جديد» = أول زيارة للسجل في هذا اليوم؛ «متكرر» = كان له زيارة سابقة.',
+                      '"New" = the first-ever visit falls on that day; "returning" = the patient visited before.',
+                    )}
+                  </p>
+                </figure>
+              </div>
+            </>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
