@@ -38,11 +38,43 @@ and settled decisions below; the glossary holds the complete term list.
   logs (issue #46, ADR-0003); contains no clinical data.
 - **Multi-service appointment** — one visit may include multiple services
   offered by the selected doctor. It reserves one contiguous interval equal to
-  the sum of each configured service duration and buffer; itemized snapshots
-  preserve the booking while legacy single-service rows remain readable.
+  the sum of each configured service duration and buffer; itemized snapshots —
+  including each service's EGP price at booking time (issue #85) — preserve
+  the booking while legacy single-service rows remain readable.
 
 ## Decisions that shape this context
 
+- **Issue #85 (doctor-specific service pricing)** — services gain an
+  administrator-configured **base EGP price** (`services.price_egp`) and
+  doctor/service pairs an optional **override**
+  (`doctor_services.price_egp`); NULL means UNSET and is never free — self
+  service booking refuses any selection whose effective price is unset
+  (`price_not_set`) until pricing is configured. The effective price of a
+  doctor/service pair is exactly
+  `coalesce(override, base)`, computed SERVER-SIDE: a public
+  `booking_price_quote` RPC is the only truth the discovery and booking
+  surfaces display, and `book_appointment` revalidates the accepted total
+  atomically — a changed amount answers
+  `price_changed` with the fresh quote and NEVER books silently. The
+  revalidation is serialized against concurrent admin price edits by a row
+  lock protocol (`lock_catalog_pricing_rows`): every transaction that reads
+  or fresh-stamps effective prices pins the price-bearing `services` and
+  `doctor_services` rows FOR UPDATE in one global order — doctor rows, then
+  services rows (slug asc), then doctor_services rows (slug asc) — which the
+  admin price writers honor as a subset, so an edit either commits before
+  the booking re-reads it (`price_changed`) or waits behind a committed
+  snapshot; no deadlocks. Confirmed
+  appointments persist immutable per-service and total snapshots
+  (`appointment_services.price_egp`, `appointments.total_price_egp`); staff
+  time/doctor-only changes preserve them verbatim while a changed selection
+  re-prices. Pricing management joins the issue #69 doctrine: the same
+  two-credential administrative boundary with field-allowlisted writes
+  (`price_egp` on service create/update, optional price on eligibility
+  create, and a dedicated `PATCH
+  /v1/admin/doctor-services/{doctor}/{service}` that sets or clears one
+  override without touching eligibility), all audited in
+  `clinic_admin_audit`; eligibility listings expose the base, the override,
+  and the effective price WITH its source (override/inherited/unset).
 - [ADR-0001 — Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff

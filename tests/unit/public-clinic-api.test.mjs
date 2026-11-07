@@ -303,15 +303,16 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
       ['/rest/v1/doctor_services?', () => ({
         status: 200,
         body: [
-          { doctor_slug: 'dr-mariam-ahmed', service_slug: 'retired-service' },
-          { doctor_slug: 'dr-mariam-ahmed', service_slug: 'teeth-cleaning' },
+          // The per-doctor price override rides on the eligibility pair (#85).
+          { doctor_slug: 'dr-mariam-ahmed', service_slug: 'retired-service', price_egp: null },
+          { doctor_slug: 'dr-mariam-ahmed', service_slug: 'teeth-cleaning', price_egp: 199 },
         ],
       })],
       ['/rest/v1/services?', () => ({
         status: 200,
         body: [
           // Extra keys ride along in the DB row; only the summary shape may cross.
-          { slug: 'teeth-cleaning', name_ar: 'تنظيف الأسنان', name_en: 'Teeth Cleaning', icon: 'Sparkles', duration_minutes: 45, pain_level: 'painless', description_en: 'FULL ROW', buffer_minutes: 10 },
+          { slug: 'teeth-cleaning', name_ar: 'تنظيف الأسنان', name_en: 'Teeth Cleaning', icon: 'Sparkles', duration_minutes: 45, pain_level: 'painless', description_en: 'FULL ROW', buffer_minutes: 10, price_egp: 200 },
         ],
       })],
     ]);
@@ -327,9 +328,41 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
         icon: 'Sparkles',
         duration_minutes: 45,
         pain_level: 'painless',
+        // Effective price: the doctor override wins over the base (issue #85).
+        price_egp: 199,
       },
     ]);
     assert.ok(!JSON.stringify(body).includes('FULL ROW'), 'full service rows must not ride along inside doctors');
+  });
+
+  test('doctors: effective price falls back to the base price and unset stays null (issue #85)', async () => {
+    const fetchImpl = mockFetch([
+      ...rateLimitRoutes(granted(3)),
+      ['/rest/v1/doctors?', () => ({
+        status: 200,
+        body: [{ slug: 'dr-a', name_ar: 'أ', name_en: 'A', specialty_ar: null, specialty_en: null, bio_ar: null, bio_en: null, years_experience: null, image_url: null }],
+      })],
+      ['/rest/v1/doctor_services?', () => ({
+        status: 200,
+        body: [
+          { doctor_slug: 'dr-a', service_slug: 'free-service', price_egp: null },
+          { doctor_slug: 'dr-a', service_slug: 'priced-service', price_egp: null },
+        ],
+      })],
+      ['/rest/v1/services?', () => ({
+        status: 200,
+        body: [
+          { slug: 'free-service', name_ar: 'م', name_en: 'Free', icon: null, duration_minutes: 30, pain_level: 'painless', price_egp: 0 },
+          { slug: 'priced-service', name_ar: 'س', name_en: 'Priced', icon: null, duration_minutes: 30, pain_level: 'painless', price_egp: null },
+        ],
+      })],
+    ]);
+    const { status, body } = await callHandler(fetchImpl, '/v1/doctors/dr-a')();
+    assert.equal(status, 200);
+    const bySlug = Object.fromEntries(body.data.services.map((s) => [s.slug, s]));
+    // 0 stays 0 (free) and unset stays null — never conflated (issue #85).
+    assert.equal(bySlug['free-service'].price_egp, 0);
+    assert.equal(bySlug['priced-service'].price_egp, null);
   });
 
   test('doctor detail: unknown slug is exactly not_found (existence never distinguished)', async () => {

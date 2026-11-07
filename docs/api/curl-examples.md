@@ -153,6 +153,7 @@ curl -sS "$BASE/v1/services" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
       "description_en": "A gentle cleaning to remove plaque and tartar and support healthy gums.",
       "duration_minutes": 45,
       "buffer_minutes": 10,
+      "price_egp": 300,
       "pain_level": "painless",
       "icon": "Sparkles",
       "image_url": "https://images.pexels.com/photos/6502543/...&w=940"
@@ -162,6 +163,9 @@ curl -sS "$BASE/v1/services" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
 ```
 
 `created_at`, `is_active`, and any other internal column are never returned.
+`price_egp` is the base EGP price. A `null` price means the service is not
+bookable self-service until the clinic configures it — this is distinct from
+`0`, which is a real (free) price.
 
 ---
 
@@ -193,13 +197,19 @@ curl -sS "$BASE/v1/doctors" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
           "name_en": "Teeth Cleaning",
           "icon": "Sparkles",
           "duration_minutes": 45,
-          "pain_level": "painless"
+          "pain_level": "painless",
+          "price_egp": 300
         }
       ]
     }
   ]
 }
 ```
+
+Each service in a doctor's `services` list carries the effective EGP price
+for THAT doctor: the doctor-specific override when one is set, otherwise the
+service base price. `null` stays unset (not bookable self-service); `0` is a
+real free price.
 
 ## GET /v1/doctors/{slug} — one doctor
 
@@ -385,7 +395,9 @@ Use a stable, unique `Idempotency-Key` for one logical attempt. Reuse that
 same value after a timeout or network retry; use a new value for a new choice
 of slot. The API rechecks the slot atomically. Booking confirmation never
 depends on the booking webhook: delivery failure only means the clinic
-contacts the patient manually.
+contacts the patient manually. The optional `total_price_egp` field carries
+the quote total the patient accepted (see the services and doctors catalogs
+for `price_egp`); the server revalidates it and never books a stale price.
 
 ```sh
 curl -sS "$BASE/v1/appointments/booking" \
@@ -399,16 +411,21 @@ curl -sS "$BASE/v1/appointments/booking" \
     "start": "2026-11-05T08:15:00Z",
     "full_name": "Sara Mostafa",
     "phone": "+201001234567",
-    "email": "sara@example.com"
+    "email": "sara@example.com",
+    "total_price_egp": 300
   }'
 ```
 
-Success returns `{ "ok": true, "code": null, "data": { "booking_reference": "85M5AMTS", "replayed": false } }`.
+Success returns `{ "ok": true, "code": null, "data": { "booking_reference": "85M5AMTS", "replayed": false, "total_price_egp": 300 } }`.
 An identical retry returns the same reference and `replayed: true`. Reusing the
 key with any changed field returns `409 idempotency_key_reuse`; a concurrent
 booking conflict returns `409 conflict`. Invalid schedule selections answer
 `422` with a machine code such as `too_soon`, `out_of_range`, `not_offered`,
-or `outside_hours`.
+`price_not_set` (no configured price for a selected service), or
+`outside_hours`. If the accepted total disagrees with the current server-side
+quote, the API answers `409 price_changed` with the fresh per-service `items`
+and `total_price_egp`; the patient must review and reconfirm — the booking is
+never made at a changed price silently.
 
 ## POST /v1/appointments/lookup — read through the secure patient token
 
@@ -425,8 +442,10 @@ curl -sS "$BASE/v1/appointments/lookup" \
 ```
 
 The response contains a minimal appointment view; it omits the appointment
-UUID, phone, administrative notes, and the token. A bad/expired token returns
-`404 not_found`.
+UUID, phone, administrative notes, and the token. The itemized `services`
+carry the immutable per-service EGP snapshots (`price_egp`) as confirmed and
+`total_price_egp` the confirmed total; later catalog edits never rewrite
+them. A bad/expired token returns `404 not_found`.
 
 ## POST /v1/appointments/reschedule — move a booking
 
@@ -951,7 +970,11 @@ curl -sS "$ADMIN_BASE/v1/admin/doctor-services?doctor=dr-mariam-ahmed" \
         "service_slug": "teeth-cleaning",
         "service_name_ar": "تنظيف الأسنان",
         "service_name_en": "Teeth Cleaning",
-        "service_is_active": true
+        "service_is_active": true,
+        "service_price_egp": 300,
+        "override_price_egp": 350,
+        "price_egp": 350,
+        "price_source": "override"
       }
     ]
   }
@@ -959,7 +982,9 @@ curl -sS "$ADMIN_BASE/v1/admin/doctor-services?doctor=dr-mariam-ahmed" \
 ```
 
 The `doctor` query parameter is required; other query parameters are
-`400 unknown_query_parameter`.
+`400 unknown_query_parameter`. Each row surfaces the service's base price,
+the doctor-specific override (or `null` to inherit), the effective price,
+and its source (`override`, `inherited`, or `unset`).
 
 ### POST /v1/admin/doctor-services — grant eligibility
 
@@ -974,7 +999,9 @@ curl -sS "$ADMIN_BASE/v1/admin/doctor-services" -X POST \
 
 Success is `201`
 `{ "data": { "doctor": "dr-mariam-ahmed", "service": "teeth-whitening" } }`.
-After this, the service appears on the doctor in the public
+The body accepts an optional `"price_egp": 350` to set a per-doctor price
+override at creation; omit it (or send `null`) to inherit the service base
+price. After this, the service appears on the doctor in the public
 `GET /v1/clinic/doctors` catalog and becomes bookable for that doctor.
 Repeating the same pair returns `409 duplicate`.
 
@@ -990,6 +1017,25 @@ curl -sS "$ADMIN_BASE/v1/admin/doctor-services/dr-mariam-ahmed/teeth-whitening" 
 Response: `{ "data": { "doctor": "...", "service": "...", "deleted": true } }`.
 This operation is idempotent — an absent pair answers `deleted: false` (and
 writes a second audit row only when something was actually removed).
+
+### PATCH /v1/admin/doctor-services/{doctor}/{service} — set or clear one price override
+
+```sh
+curl -sS "$ADMIN_BASE/v1/admin/doctor-services/dr-mariam-ahmed/teeth-cleaning" -X PATCH \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{"price_egp":350}'
+```
+
+Response: `{ "data": { "doctor": "...", "service": "...", "row": {
+"service_price_egp": 300, "override_price_egp": 350, "price_egp": 350,
+"price_source": "override", ... }, "changes": [ ... ] } }`. The body must
+carry exactly one field, `price_egp`: a non-negative EGP amount (at most two
+decimals) sets the override, and explicit `null` clears it so the pair
+inherits the service base price again. Clearing does NOT remove eligibility.
+A no-op answers `changes: []` and writes no audit row.
 
 ### GET /v1/admin/schedule/{doctor}/weekly-hours — recurring windows
 

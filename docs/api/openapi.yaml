@@ -294,7 +294,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
-          description: Slot conflict or key reused with another payload.
+          description: Slot conflict, key reused with another payload, or the accepted total disagrees with the current server quote — `price_changed` returns the fresh per-service `items` and `total_price_egp` at the top level for patient reconfirmation; the total is never silently booked.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -1164,6 +1164,52 @@ paths:
               schema: { $ref: '#/components/schemas/StaffApiError' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /v1/admin/doctor-services/{doctor}/{service}:
+    patch:
+      tags: [admin-doctors]
+      operationId: updateAdminDoctorServicePrice
+      summary: Set or clear one doctor's service price override (administrator only)
+      description: >-
+        Updates the per-doctor EGP price override WITHOUT touching eligibility.
+        `null` clears the override so the pair inherits the service base price
+        again. A no-op (current value already equals the requested one) answers
+        200 with empty `changes` and writes no audit row.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: service
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminDoctorServicePricePatchRequest' }
+      responses:
+        '200':
+          description: The updated eligibility/pricing row with before/after changes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorServiceUpdateResponse' }
+        '404':
+          description: The eligibility pair does not exist.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: The doctor or service slug fails validation, or the price shape is invalid (non-negative, at most two decimals).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
     delete:
       tags: [admin-doctors]
       operationId: deleteAdminDoctorService
@@ -1746,6 +1792,10 @@ components:
         description_en: { type: [string, 'null'], maxLength: 2000 }
         duration_minutes: { type: [integer, 'null'], minimum: 1, maximum: 1440 }
         buffer_minutes: { type: [integer, 'null'], minimum: 0, maximum: 1440 }
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Base EGP price. `null` = unset (not bookable self-service until configured); `0` = free.
         pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
         icon: { type: [string, 'null'], maxLength: 200 }
         image_url: { type: [string, 'null'], maxLength: 500, format: uri }
@@ -1769,6 +1819,7 @@ components:
         description_en: { type: string, maxLength: 2000 }
         duration_minutes: { type: [integer, 'null'], minimum: 1, maximum: 1440 }
         buffer_minutes: { type: [integer, 'null'], minimum: 0, maximum: 1440 }
+        price_egp: { type: [number, 'null'], minimum: 0, description: Base EGP price; explicit null leaves it unset. }
         pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
         icon: { type: [string, 'null'], minLength: 1, maxLength: 200 }
         image_url: { type: [string, 'null'], maxLength: 500, format: uri }
@@ -1785,6 +1836,10 @@ components:
         description_en: { type: string, maxLength: 2000 }
         duration_minutes: { type: [integer, 'null'], minimum: 1, maximum: 1440 }
         buffer_minutes: { type: [integer, 'null'], minimum: 0, maximum: 1440 }
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Base EGP price. `null` = unset (explicitly not bookable self-service); `0` = free.
         pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
         icon: { type: [string, 'null'], minLength: 1, maxLength: 200 }
         image_url: { type: [string, 'null'], maxLength: 500, format: uri }
@@ -1803,12 +1858,28 @@ components:
       type: object
       additionalProperties: false
       required: [service_slug, service_name_ar, service_name_en, service_is_active]
-      description: One eligibility row projected with the service's display texts.
+      description: One eligibility row projected with the service's display texts and pricing.
       properties:
         service_slug: { $ref: '#/components/schemas/AdminSlug' }
         service_name_ar: { type: string }
         service_name_en: { type: string }
         service_is_active: { type: boolean }
+        service_price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: The service's base EGP price.
+        override_price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: The doctor-specific override; `null` inherits the base.
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Effective EGP price = override, else the base.
+        price_source:
+          type: string
+          enum: [override, inherited, unset]
+          description: Where the effective price comes from; `unset` is not bookable self-service.
     AdminDoctorServiceResponse:
       type: object
       required: [data]
@@ -1828,6 +1899,10 @@ components:
       properties:
         doctor: { $ref: '#/components/schemas/AdminSlug' }
         service: { $ref: '#/components/schemas/AdminSlug' }
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Optional per-doctor EGP price override at creation; omitted or null inherits the service base.
     AdminDoctorServiceCreatedResponse:
       type: object
       required: [data]
@@ -1853,6 +1928,27 @@ components:
               description: >-
                 True when the pair existed and was removed (audited); false
                 when nothing was there (idempotent, not audited again).
+    AdminDoctorServicePricePatchRequest:
+      type: object
+      additionalProperties: false
+      required: [price_egp]
+      properties:
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: The override value a non-negative EGP amount (at most two decimals, ≤ 10,000,000); explicit `null` clears the override so the pair inherits the base price.
+    AdminDoctorServiceUpdateResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, service, row, changes]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            service: { $ref: '#/components/schemas/AdminSlug' }
+            row: { $ref: '#/components/schemas/AdminDoctorServiceRow' }
+            changes: { type: array, items: { $ref: '#/components/schemas/AdminChange' } }
     AdminWeeklyHour:
       type: object
       additionalProperties: false
@@ -2201,6 +2297,10 @@ components:
         description_en: { type: string }
         duration_minutes: { type: [integer, 'null'], description: Explicit when bookable online }
         buffer_minutes: { type: [integer, 'null'] }
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Base EGP price. `null` = unset (the service is not bookable self-service until the clinic configures it); `0` = free — unset and free are never conflated.
         pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
         icon: { type: [string, 'null'] }
         image_url: { type: [string, 'null'] }
@@ -2223,6 +2323,10 @@ components:
         icon: { type: [string, 'null'] }
         duration_minutes: { type: [integer, 'null'] }
         pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Effective EGP price for THIS doctor (`price_egp` doctor override, else the service base). `null` = unset — never bookable self-service; `0` = free.
     Doctor:
       type: object
       required: [slug, name_ar, name_en, services]
@@ -2380,6 +2484,10 @@ components:
         phone: { type: string, minLength: 10, maxLength: 32, pattern: '^\+?[0-9][0-9\s().-]*$' }
         email: { type: [string, 'null'], maxLength: 200, format: email }
         notes: { type: [string, 'null'], maxLength: 1000 }
+        total_price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: The accepted quote total the patient confirmed. The server atomically revalidates it under the same doctor lock; a changed amount answers `409 price_changed` with the fresh quote and never books.
     PatientBookingResponse:
       type: object
       required: [ok, code, data]
@@ -2394,6 +2502,10 @@ components:
               type: string
               pattern: '^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$'
             replayed: { type: boolean }
+            total_price_egp:
+              type: number
+              minimum: 0
+              description: Confirmed visit total in EGP (immutable price snapshots).
     SelfServiceTokenRequest:
       type: object
       additionalProperties: false

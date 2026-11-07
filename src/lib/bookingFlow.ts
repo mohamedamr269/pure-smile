@@ -13,7 +13,7 @@
 //     to the time-selection step (fresh slots) to choose again.
 //   * A refused booking dispatches no webhook event.
 
-import type { BookResult } from './onlineBooking';
+import type { BookResult, PriceQuoteItem } from './onlineBooking';
 
 export type BookingAttemptInput = {
   doctor: string;
@@ -24,6 +24,8 @@ export type BookingAttemptInput = {
   phone: string;
   email: string | null; // optional supplemental contact detail
   notes: string | null;
+  /** Accepted quote total in EGP (issue #85). Server revalidates atomically. */
+  acceptedTotalPriceEgp?: number | null;
 };
 
 export type WebhookFollowupState = 'notified' | 'manual_contact';
@@ -72,12 +74,23 @@ export type BookingAttemptOutcome = {
   appointmentId: string | null;
   /** Readable booking reference (issue #26; null when refused or unknown). */
   bookingReference: string | null;
+  /** Confirmed total price in EGP (issue #85). */
+  totalPriceEgp?: number | null;
   /**
    * True when the patient can fix the refusal by choosing another time
    * (conflict / outside_hours): the page should return to the time step and
    * reload fresh availability.
    */
   retryToTimeStep: boolean;
+  /**
+   * True when the server refused booking because prices changed (issue #85).
+   * Patient must review the updated pricing before reconfirming.
+   */
+  priceChanged?: boolean;
+  /** Fresh server quote items on price_changed refusal. */
+  freshItems?: PriceQuoteItem[];
+  /** Fresh server quote total on price_changed refusal. */
+  freshTotalPriceEgp?: number | null;
 };
 
 export type BookingAttemptResult = {
@@ -118,21 +131,39 @@ export async function attemptBooking(options: AttemptBookingOptions): Promise<Bo
     if (retryToTimeStep) {
       onRetry?.();
     }
+    const priceChanged = code === 'price_changed';
     return {
-      outcome: { confirmed: false, code, appointmentId: null, bookingReference: null, retryToTimeStep },
+      outcome: {
+        confirmed: false,
+        code,
+        appointmentId: null,
+        bookingReference: null,
+        retryToTimeStep,
+        priceChanged,
+        freshItems: priceChanged ? result.items ?? [] : undefined,
+        freshTotalPriceEgp: priceChanged ? result.total_price_egp ?? null : undefined,
+      },
       webhookFollowup: null,
     };
   }
 
   const appointmentId = result.id ?? null;
   const bookingReference = result.booking_reference ?? null;
+  const totalPriceEgp = result.total_price_egp ?? null;
   // EVERY confirmed booking is dispatched (phone-based WhatsApp workflow);
   // the patient's e-mail is optional and unrelated to delivery.
   const webhookFollowup =
     appointmentId ? dispatchBookingWebhook(send, appointmentId, webhookBudgetMs) : null;
 
   return {
-    outcome: { confirmed: true, code: null, appointmentId, bookingReference, retryToTimeStep: false },
+    outcome: {
+      confirmed: true,
+      code: null,
+      appointmentId,
+      bookingReference,
+      totalPriceEgp,
+      retryToTimeStep: false,
+    },
     webhookFollowup,
   };
 }

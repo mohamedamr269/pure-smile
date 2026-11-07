@@ -79,6 +79,7 @@ export const MAX_URL_LENGTH = 2048;
 export const SERVICE_FIELDS = [
   'slug', 'name_ar', 'name_en', 'description_ar', 'description_en',
   'duration_minutes', 'buffer_minutes', 'pain_level', 'icon', 'image_url',
+  'price_egp',
 ];
 export const DOCTOR_FIELDS = [
   'slug', 'name_ar', 'name_en', 'specialty_ar', 'specialty_en',
@@ -86,6 +87,7 @@ export const DOCTOR_FIELDS = [
 ];
 export const DOCTOR_SERVICE_SUMMARY_FIELDS = [
   'slug', 'name_ar', 'name_en', 'icon', 'duration_minutes', 'pain_level',
+  'price_egp',
 ];
 export const FAQ_FIELDS = [
   'question_ar', 'question_en', 'answer_ar', 'answer_en', 'display_order',
@@ -184,6 +186,8 @@ export const BOOKING_VERDICT_STATUSES = {
   out_of_range: 422,
   closed: 422,
   outside_hours: 422,
+  price_not_set: 422,
+  price_changed: 409,
 };
 
 /** Business verdicts of the self-service RPCs -> safe HTTP statuses. */
@@ -231,11 +235,12 @@ class BackendUnavailable extends Error {}
 /** A validated route/validation verdict with its safe HTTP status
  *  (plus optional response headers, e.g. `allow` for 405 answers). */
 class RequestError extends Error {
-  constructor(code, status, headers = {}) {
+  constructor(code, status, headers = {}, extra = {}) {
     super(code);
     this.code = code;
     this.status = status;
     this.headers = headers;
+    this.extra = extra;
   }
 }
 
@@ -448,17 +453,20 @@ export function makeHandler(deps = {}) {
     return new Map(rows.map((r) => [r.slug, pickFields(r, DOCTOR_SERVICE_SUMMARY_FIELDS)]));
   };
 
-  /** doctor_slug -> ordered eligible service slugs (RLS on doctor_services
-   *  only ever exposes active-doctor/active-service pairs). */
+  /** doctor_slug -> ordered eligible services with their per-doctor price
+   *  override (RLS on doctor_services only ever exposes active-doctor/
+   *  active-service pairs). The EFFECTIVE price is override, else the base
+   *  price from the service row (issue #85): `null` stays null — unset is
+   *  never equated with free. */
   const eligibilityPairs = async (doctorSlug) => {
     const query = doctorSlug === null
-      ? 'select=doctor_slug,service_slug&order=doctor_slug.asc,service_slug.asc&limit=2000'
-      : `select=doctor_slug,service_slug&doctor_slug=eq.${encodeURIComponent(doctorSlug)}&order=service_slug.asc&limit=200`;
+      ? 'select=doctor_slug,service_slug,price_egp&order=doctor_slug.asc,service_slug.asc&limit=2000'
+      : `select=doctor_slug,service_slug,price_egp&doctor_slug=eq.${encodeURIComponent(doctorSlug)}&order=service_slug.asc&limit=200`;
     const rows = await restGet('doctor_services', query);
     const byDoctor = new Map();
     for (const row of rows) {
       const list = byDoctor.get(row.doctor_slug) ?? [];
-      list.push(row.service_slug);
+      list.push({ slug: row.service_slug, override: row.price_egp ?? null });
       byDoctor.set(row.doctor_slug, list);
     }
     return byDoctor;
@@ -469,7 +477,11 @@ export function makeHandler(deps = {}) {
     return doctorRows.map((row) => ({
       ...pickFields(row, DOCTOR_FIELDS),
       services: (eligibility.get(row.slug) ?? [])
-        .map((slug) => summaries.get(slug))
+        .map(({ slug, override }) => {
+          const summary = summaries.get(slug);
+          if (!summary) return null;
+          return { ...summary, price_egp: override ?? (summary.price_egp ?? null) };
+        })
         .filter(Boolean),
     }));
   };
@@ -758,7 +770,7 @@ export function makeHandler(deps = {}) {
    *  material, or any contact data. */
   const handleBooking = async (req) => {
     const body = await readJsonBody(req);
-    checkBodyFields(body, ['doctor', 'services', 'start', 'full_name', 'phone', 'email', 'notes']);
+    checkBodyFields(body, ['doctor', 'services', 'start', 'full_name', 'phone', 'email', 'notes', 'total_price_egp']);
 
     const doctor = requireString(body, 'doctor', {
       pattern: DOCTOR_SLUG_PATTERN, min: 1, max: 128,
@@ -782,9 +794,15 @@ export function makeHandler(deps = {}) {
     if (body['notes'] !== undefined && body['notes'] !== null) {
       notes = requireString(body, 'notes', { max: MAX_NOTES_LENGTH });
     }
+    let totalPriceEgp = null;
+    if (body['total_price_egp'] !== undefined && body['total_price_egp'] !== null) {
+      const v = Number(body['total_price_egp']);
+      if (!Number.isFinite(v) || v < 0) throw new RequestError('invalid_input', 400);
+      totalPriceEgp = v;
+    }
     const idempotencyKey = requireIdempotencyKey(req);
 
-    const result = await restRpc('book_appointment_idempotent', {
+    const rpcPayload = {
       p_idempotency_key: idempotencyKey,
       p_doctor: doctor,
       p_services: services,
@@ -793,7 +811,11 @@ export function makeHandler(deps = {}) {
       p_phone: phone,
       p_email: email,
       p_notes: notes,
-    });
+    };
+    if (totalPriceEgp !== null) {
+      rpcPayload.p_total_price_egp = totalPriceEgp;
+    }
+    const result = await restRpc('book_appointment_idempotent', rpcPayload);
 
     if (result.ok === true) {
       const reference = result.booking_reference;
@@ -807,7 +829,17 @@ export function makeHandler(deps = {}) {
         throw new BackendUnavailable('booking verdict');
       }
       dispatchBookingWebhook(result.id);
-      return okData({ booking_reference: reference, replayed: result.replayed });
+      const out = { booking_reference: reference, replayed: result.replayed };
+      if (result.total_price_egp !== undefined && result.total_price_egp !== null) {
+        out.total_price_egp = Number(result.total_price_egp);
+      }
+      return okData(out);
+    }
+    if (result.code === 'price_changed') {
+      throw new RequestError('price_changed', 409, {}, {
+        items: Array.isArray(result.items) ? result.items : [],
+        total_price_egp: result.total_price_egp !== undefined ? Number(result.total_price_egp) : null,
+      });
     }
     // Business verdict (conflict, cutoff, validation, key reuse, ...).
     const status = BOOKING_VERDICT_STATUSES[result.code];
@@ -825,10 +857,11 @@ export function makeHandler(deps = {}) {
     'doctor_slug', 'doctor', 'doctor_l10n',
     'services', 'service_slug', 'service', 'service_l10n',
     'starts_at', 'local_date', 'local_time',
+    'total_price_egp',
     'editable', 'cancellable',
   ];
   const SELF_SERVICE_ITEM_FIELDS = [
-    'service', 'service_l10n', 'duration_minutes', 'buffer_minutes',
+    'service', 'service_l10n', 'duration_minutes', 'buffer_minutes', 'price_egp',
   ];
 
   const narrowAppointment = (appointment) => {
@@ -995,6 +1028,9 @@ export function makeHandler(deps = {}) {
       return json(result, 200, rateLimitSuccessHeaders(verdict));
     } catch (problem) {
       if (problem instanceof RequestError) {
+        if (problem.extra && Object.keys(problem.extra).length > 0) {
+          return json({ ok: false, code: problem.code, ...problem.extra }, problem.status, problem.headers);
+        }
         return errorJson(problem.code, problem.status, problem.headers);
       }
       if (problem instanceof BackendUnavailable) {

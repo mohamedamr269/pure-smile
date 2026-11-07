@@ -238,6 +238,8 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
   const DOCTOR = 'dr-mariam-ahmed';
   const QUIET_DOCTOR = 'dr-omar-hassan'; // has no weekly hours: not published
   const SERVICE = 'teeth-cleaning';
+  let PRICING_SERVICE = null;
+  const touchedPriceServices = new Set([SERVICE]);
   const SPAN = 40; // fixture service duration (30) + fixture buffer (10)
 
   // Expected ends_at: start + duration + buffer, computed by the
@@ -271,8 +273,9 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
   let snapshot = null;
 
   const snapshotState = async () => {
-    const [svc, elig, weekly, exc] = await Promise.all([
-      service.from('services').select('slug, duration_minutes, buffer_minutes').eq('slug', SERVICE).maybeSingle(),
+    const [svc, prices, elig, weekly, exc] = await Promise.all([
+      service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp').eq('slug', SERVICE).maybeSingle(),
+      service.from('services').select('slug, price_egp').eq('is_active', true),
       service.from('doctor_services').select('*').in('doctor_slug', [DOCTOR, QUIET_DOCTOR]),
       service.from('doctor_weekly_hours').select('*').in('doctor_slug', [DOCTOR, QUIET_DOCTOR]),
       service.from('schedule_exceptions').select('*').eq('doctor_slug', DOCTOR),
@@ -283,6 +286,7 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     assert.ifError(exc.error);
     return {
       serviceRow: svc.data,
+      servicePrices: prices.data ?? [],
       eligibility: elig.data ?? [],
       weeklyHours: weekly.data ?? [],
       exceptions: exc.data ?? [],
@@ -351,6 +355,14 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
         .match({ doctor_slug: pair.doctor_slug, service_slug: pair.service_slug });
       assert.ifError(del.error);
     }
+    // Pricing tests may change an existing override as well as add an
+    // eligibility pair. Restore the original override values exactly.
+    for (const priorRow of snapshot?.eligibility ?? []) {
+      const restore = await service.from('doctor_services')
+        .update({ price_egp: priorRow.price_egp ?? null })
+        .match({ doctor_slug: priorRow.doctor_slug, service_slug: priorRow.service_slug });
+      assert.ifError(restore.error);
+    }
   };
 
   /**
@@ -408,6 +420,28 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     // Snapshot BEFORE touching anything, so `after()` can restore exactly.
     snapshot = await snapshotState();
 
+    // Pick a second active service for the #85 multi-service quote case. Add
+    // it to this fixture doctor only when it is not already offered; the
+    // snapshot/restore helpers remove only that test-created pair.
+    const secondServiceResult = await service.from('services')
+      .select('slug, duration_minutes, buffer_minutes')
+      .eq('is_active', true)
+      .not('duration_minutes', 'is', null)
+      .not('buffer_minutes', 'is', null)
+      .neq('slug', SERVICE)
+      .limit(1)
+      .maybeSingle();
+    assert.ifError(secondServiceResult.error);
+    PRICING_SERVICE = secondServiceResult.data?.slug ?? null;
+    if (PRICING_SERVICE) {
+      touchedPriceServices.add(PRICING_SERVICE);
+      const addPair = await service.from('doctor_services').upsert(
+        { doctor_slug: DOCTOR, service_slug: PRICING_SERVICE },
+        { ignoreDuplicates: true, onConflict: 'doctor_slug,service_slug' },
+      );
+      assert.ifError(addPair.error);
+    }
+
     // Sweep only auth users previously created by THIS suite (its own
     // namespace); the current run's e-mails are already unique.
     const users = await service.auth.admin.listUsers();
@@ -417,10 +451,10 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
       }
     }
 
-    // Temporary fixture values (explicitly configured duration AND buffer).
+    // Temporary fixture values (explicitly configured duration, buffer, and 0 price for unpriced tests).
     // Install each weekday independently. A single duplicate in a bulk insert
     // would roll back fixture hours for every other weekday.
-    const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10 }).eq('slug', SERVICE);
+    const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10, price_egp: 0 }).eq('slug', SERVICE);
     assert.ifError(upd.error);
     const elig = await service.from('doctor_services').upsert(
       { doctor_slug: DOCTOR, service_slug: SERVICE },
@@ -457,7 +491,11 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
   after(async () => {
     suiteErrors = [];
     const track = async (name, fn) => {
-      try { await fn(); } catch (e) { suiteErrors.push(`${name}: ${e?.message ?? e}`); }
+      try {
+        await fn();
+      } catch (e) {
+        suiteErrors.push(`${name}: ${e?.message ?? e}`);
+      }
     };
     if (service) {
       // Order matters: tokens -> appointments -> exceptions -> hours -> eligibility -> service.
@@ -466,14 +504,24 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
       await track('weekly hours', () => restoreWeeklyHours());
       await track('eligibility', () => restoreEligibility());
       if (snapshot?.serviceRow) {
-        await track('service duration/buffer', () => service
+        await track('service duration/buffer/price', () => service
           .from('services')
           .update({
             duration_minutes: snapshot.serviceRow.duration_minutes,
             buffer_minutes: snapshot.serviceRow.buffer_minutes,
+            price_egp: snapshot.serviceRow.price_egp,
           })
           .eq('slug', SERVICE)
           .then((r) => { assert.ifError(r.error); }));
+      }
+      for (const slug of touchedPriceServices) {
+        const previous = (snapshot?.servicePrices ?? []).find((row) => row.slug === slug);
+        if (previous) {
+          await track(`service price ${slug}`, () => service.from('services')
+            .update({ price_egp: previous.price_egp })
+            .eq('slug', slug)
+            .then((r) => { assert.ifError(r.error); }));
+        }
       }
       for (const id of createdUserIds) {
         await track(`auth user ${id}`, () => service.auth.admin.deleteUser(id));
@@ -487,6 +535,379 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     if (suiteErrors.length > 0) {
       console.error(`[booking tests] restoration problems (fixture values ${PHONE_PREFIX} / ${RUN_TAG}):`,
         suiteErrors);
+    }
+  });
+
+  test('pricing: base fallback, doctor override, multi-service quote, changed-price reconfirmation, and immutable snapshots (#85)', async (t) => {
+    if (!PRICING_SERVICE) {
+      t.skip('requires a second active service with explicit duration and buffer for the multi-service quote');
+      return;
+    }
+
+    const basePrice = 125;
+    const secondPrice = 275;
+    const overridePrice = 225;
+    const doctorPair = (serviceSlug) => service.from('doctor_services')
+      .update({ price_egp: null })
+      .match({ doctor_slug: DOCTOR, service_slug: serviceSlug });
+
+    const baseUpdate = await service.from('services').update({ price_egp: basePrice }).eq('slug', SERVICE);
+    assert.ifError(baseUpdate.error);
+    const secondUpdate = await service.from('services').update({ price_egp: secondPrice }).eq('slug', PRICING_SERVICE);
+    assert.ifError(secondUpdate.error);
+    const clearPrimaryOverride = await doctorPair(SERVICE);
+    assert.ifError(clearPrimaryOverride.error);
+    const clearSecondOverride = await doctorPair(PRICING_SERVICE);
+    assert.ifError(clearSecondOverride.error);
+
+    const fallback = await anon.rpc('booking_price_quote', { p_doctor: DOCTOR, p_services: [SERVICE] });
+    assert.ifError(fallback.error);
+    assert.equal(fallback.data.ok, true);
+    assert.equal(Number(fallback.data.total_price_egp), basePrice);
+
+    const override = await service.from('doctor_services').update({ price_egp: overridePrice })
+      .match({ doctor_slug: DOCTOR, service_slug: SERVICE });
+    assert.ifError(override.error);
+    const overridden = await anon.rpc('booking_price_quote', { p_doctor: DOCTOR, p_services: [SERVICE] });
+    assert.ifError(overridden.error);
+    assert.equal(Number(overridden.data.total_price_egp), overridePrice);
+
+    const multi = await anon.rpc('booking_price_quote', {
+      p_doctor: DOCTOR, p_services: [SERVICE, PRICING_SERVICE],
+    });
+    assert.ifError(multi.error);
+    assert.equal(multi.data.ok, true);
+    assert.equal(Number(multi.data.total_price_egp), overridePrice + secondPrice);
+    assert.deepEqual(multi.data.items.map((item) => Number(item.price_egp)), [overridePrice, secondPrice]);
+
+    const clearOverrideForUnset = await doctorPair(SERVICE);
+    assert.ifError(clearOverrideForUnset.error);
+    const unprice = await service.from('services').update({ price_egp: null }).eq('slug', SERVICE);
+    assert.ifError(unprice.error);
+    const unpricedQuote = await anon.rpc('booking_price_quote', { p_doctor: DOCTOR, p_services: [SERVICE] });
+    assert.ifError(unpricedQuote.error);
+    assert.equal(unpricedQuote.data.total_price_egp, null, 'unset price is not treated as free');
+
+    const slotResult = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_services: [SERVICE], p_day: addDays(cairoToday(), 3),
+    });
+    assert.ifError(slotResult.error);
+    assert.equal(slotResult.data.ok, true);
+    assert.ok(slotResult.data.slots.length > 0, 'fixture must expose at least one future slot');
+    const start = slotResult.data.slots[0].start;
+    const refused = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_services: [SERVICE], p_start: start,
+      p_full_name: 'Pricing Test Patient', p_phone: FIXTURE_PHONE(85),
+      p_email: `pricing-${RUN_TAG}@clinic-test.local`, p_notes: null, p_total_price_egp: 0,
+    });
+    assert.ifError(refused.error);
+    assert.equal(refused.data.ok, false);
+    assert.equal(refused.data.code, 'price_not_set');
+
+    const restoreBaseForBooking = await service.from('services').update({ price_egp: basePrice }).eq('slug', SERVICE);
+    assert.ifError(restoreBaseForBooking.error);
+    const changedPrice = await service.from('doctor_services').update({ price_egp: overridePrice })
+      .match({ doctor_slug: DOCTOR, service_slug: SERVICE });
+    assert.ifError(changedPrice.error);
+    const staleQuote = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_services: [SERVICE], p_start: start,
+      p_full_name: 'Pricing Test Patient', p_phone: FIXTURE_PHONE(85),
+      p_email: `pricing-${RUN_TAG}@clinic-test.local`, p_notes: null, p_total_price_egp: basePrice,
+    });
+    assert.ifError(staleQuote.error);
+    assert.equal(staleQuote.data.ok, false);
+    assert.equal(staleQuote.data.code, 'price_changed');
+    assert.equal(Number(staleQuote.data.total_price_egp), overridePrice);
+
+    const confirmed = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_services: [SERVICE], p_start: start,
+      p_full_name: 'Pricing Test Patient', p_phone: FIXTURE_PHONE(85),
+      p_email: `pricing-${RUN_TAG}@clinic-test.local`, p_notes: null, p_total_price_egp: overridePrice,
+    });
+    assert.ifError(confirmed.error);
+    assert.equal(confirmed.data.ok, true);
+    assert.equal(Number(confirmed.data.total_price_egp), overridePrice);
+
+    const snapshotBeforeCatalogEdit = await service.from('appointments')
+      .select('total_price_egp, appointment_services(price_egp)')
+      .eq('id', confirmed.data.id)
+      .single();
+    assert.ifError(snapshotBeforeCatalogEdit.error);
+    assert.equal(Number(snapshotBeforeCatalogEdit.data.total_price_egp), overridePrice);
+    assert.deepEqual(snapshotBeforeCatalogEdit.data.appointment_services.map((item) => Number(item.price_egp)), [overridePrice]);
+
+    const changeCatalog = await service.from('services').update({ price_egp: 999 }).eq('slug', SERVICE);
+    assert.ifError(changeCatalog.error);
+    const snapshotAfterCatalogEdit = await service.from('appointments')
+      .select('total_price_egp, appointment_services(price_egp)')
+      .eq('id', confirmed.data.id)
+      .single();
+    assert.ifError(snapshotAfterCatalogEdit.error);
+    assert.equal(Number(snapshotAfterCatalogEdit.data.total_price_egp), overridePrice);
+    assert.deepEqual(snapshotAfterCatalogEdit.data.appointment_services.map((item) => Number(item.price_egp)), [overridePrice]);
+
+    // Same doctrine for the OVERRIDE: editing doctor_services.price_egp also
+    // never rewrites a committed snapshot.
+    const changeOverride = await service.from('doctor_services').update({ price_egp: 777 })
+      .match({ doctor_slug: DOCTOR, service_slug: SERVICE });
+    assert.ifError(changeOverride.error);
+    const snapshotAfterOverrideEdit = await service.from('appointments')
+      .select('total_price_egp, appointment_services(price_egp)')
+      .eq('id', confirmed.data.id)
+      .single();
+    assert.ifError(snapshotAfterOverrideEdit.error);
+    assert.equal(
+      Number(snapshotAfterOverrideEdit.data.total_price_egp), overridePrice,
+      'a doctor-override edit never touches committed snapshots',
+    );
+    assert.deepEqual(
+      snapshotAfterOverrideEdit.data.appointment_services.map((item) => Number(item.price_egp)),
+      [overridePrice],
+    );
+  });
+
+  test('a committed admin price edit cannot slip between quote revalidation and the booking write (#85 serialization)', { skip: localSqlReady ? false : 'requires SUPABASE_TEST_DB_URL pointing at the loopback Supabase database' }, async (t) => {
+    // Deterministic write race on the isolated loopback Postgres (psql seam).
+    // Phase 1 holds an UNCOMMITTED `services.price_egp` edit (999) while a
+    // booking with the accepted quote 125 starts: with the catalog lock
+    // protocol the booking BLOCKS on that exact row before it reads any
+    // price (observed via pg_stat_activity's Lock wait), then confirms at
+    // 125 once the holder rolls back. Phase 2 repeats the hold but COMMITS:
+    // the blocked booking must re-read the fresh price and refuse with
+    // `price_changed` (total 999) and create NO appointment. Under the
+    // pre-fix code prices were read with unlocked MVCC reads: the booking
+    // never blocked and would confirm silently at the stale 125 in phase 2.
+    const day = addDays(cairoToday(), 3);
+    const { data: listing } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_services: [SERVICE], p_day: day,
+    });
+    assert.ifError(listing.error);
+    assert.equal(listing.ok, true);
+    if (listing.slots.length < 2) {
+      t.skip('needs two future slots, one per phase');
+      return;
+    }
+
+    // Self-contained pricing state for both phases: base 125, no override.
+    const setBase = await service.from('services').update({ price_egp: 125 }).eq('slug', SERVICE);
+    assert.ifError(setBase.error);
+    const clearOverride = await service.from('doctor_services').update({ price_egp: null })
+      .match({ doctor_slug: DOCTOR, service_slug: SERVICE });
+    assert.ifError(clearOverride.error);
+    const sanity = await anon.rpc('booking_price_quote', { p_doctor: DOCTOR, p_services: [SERVICE] });
+    assert.ifError(sanity.error);
+    assert.equal(Number(sanity.data.total_price_egp), 125);
+
+    // The catalog-price holder: a loopback psql transaction takes an
+    // uncommitted row write on the exact services row the booking must lock.
+    // The transaction is held OPEN until the test itself decides the outcome:
+    // the terminal statement is written to the holder's still-open stdin only
+    // AFTER the blocked booking has been observed, so the observation window
+    // is unbounded. (A fixed-duration holder raced the booking's arrival: a
+    // slow first REST call could reach Postgres after the holder closed and
+    // make the wait fail spuriously — the failure seen at the phase-1 wait.)
+    let activeHolder = null;
+    const spawnPriceHolder = () => {
+      const child = spawn('docker', [
+        'exec', '-i', `supabase_db_${supabaseProjectId}`, 'psql', '-U', 'supabase_admin', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1',
+      ], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const holderOutput = [];
+      const holderClosed = new Promise((resolveClose) => child.on('close', () => resolveClose()));
+      const holderLocked = new Promise((resolveReady, rejectReady) => {
+        child.stdout.on('data', (chunk) => {
+          holderOutput.push(String(chunk));
+          if (/PRICE_LOCKED/.test(holderOutput.join(''))) resolveReady();
+        });
+        child.stderr.on('data', (chunk) => holderOutput.push(String(chunk)));
+        child.on('error', rejectReady);
+        setTimeout(() => rejectReady(new Error(`price holder never locked the catalog row: ${holderOutput.join('')}`)), 20_000);
+      });
+      child.stdin.write(
+        `begin;\n` +
+        `update public.services set price_egp = 999 where slug = '${SERVICE}';\n` +
+        `\\echo PRICE_LOCKED\n`,
+      );
+      // The terminal statement is deliberately NOT sent yet: writing it here
+      // would reproduce the release race this protocol removes.
+      return {
+        child, holderClosed, holderLocked,
+        release: (terminal) => {
+          child.stdin.write(`${terminal};\n`);
+          child.stdin.end();
+          return holderClosed;
+        },
+        abort: () => {
+          // Best-effort cleanup on failure paths: release the row lock and
+          // end the session even when the test aborts mid-wait.
+          try {
+            child.stdin.write('rollback;\n');
+            child.stdin.end();
+          } catch {
+            // stdin already gone; killing below is the fallback.
+          }
+          child.kill();
+        },
+      };
+    };
+
+    // Deterministic sequencing: only proceed once the booking RPC is really
+    // parked ON the locked catalog row (wait_event = 'Lock') — proving the
+    // lock happens BEFORE any price read — while the holder has not yet
+    // released. The PostgREST-side query text is wrapped (the function name
+    // is not reliably greppable), so match on the wait event itself: with
+    // single-threaded suites no other session can block on a row here. The
+    // holder keeps the row locked until AFTER this observation, so the
+    // booking cannot slip past it.
+    //
+    // The wait is ONE bounded server-side loop (50ms in-Postgres polling
+    // granularity) instead of repeated `docker exec` probes: spawning a new
+    // psql for every poll can itself outrun the booking — the anon SQL role
+    // carries `statement_timeout = 3s`, and slow spawn cycles have starved
+    // the observation long enough for the parked booking to be canceled
+    // (`57014`) mid-wait. Server-side polling removes that latency.
+    const waitForBookingBlockedOnCatalog = async () => {
+      const out = runLocalSql(
+        `do $price_race_waiter$
+         declare
+           dead timestamptz := clock_timestamp() + interval '19 seconds';
+         begin
+           loop
+             exit when exists (
+               select 1
+                 from pg_stat_activity
+                where state = 'active'
+                  and wait_event_type = 'Lock'
+                  and wait_event in ('transactionid', 'tuple')
+             ) or clock_timestamp() >= dead;
+             perform pg_sleep(0.05);
+           end loop;
+         end;
+         $price_race_waiter$;\n` +
+        `select 'PRICE_WAITERS=' || count(*)\n` +
+        `  from pg_stat_activity\n` +
+        ` where state = 'active'\n` +
+        `   and wait_event_type = 'Lock'\n` +
+        `   and wait_event in ('transactionid', 'tuple');\n`,
+      );
+      const match = out.match(/PRICE_WAITERS=(\d+)/);
+      if (!(match && Number(match[1]) >= 1)) {
+        assert.fail('the booking never blocked on the locked catalog price row');
+      }
+    };
+
+    // Warm the REST path before each phase: the Kong → PostgREST → pool ramp
+    // can take seconds on a first call, which must never land inside the
+    // held-lock window (again the anon role's 3s statement_timeout). A
+    // read-only quote probe warms exactly the route the booking uses and
+    // changes nothing about what the race proves.
+    const warmRestBookingPath = async () => {
+      const res = await fetch(`${URL}/rest/v1/rpc/booking_price_quote`, {
+        method: 'POST',
+        headers: { apikey: ANON_KEY, Authorization: `Bearer ${ANON_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ p_doctor: DOCTOR, p_services: [SERVICE] }),
+      });
+      await res.text();
+    };
+
+    const bookingArgs = (start, phone, email) => ({
+      p_doctor: DOCTOR, p_services: [SERVICE], p_start: start,
+      p_full_name: 'Pricing Race Patient', p_phone: phone,
+      p_email: email, p_notes: null, p_total_price_egp: 125,
+    });
+
+    // Fire the booking against the raw REST surface via fetch (NOT the SDK
+    // wrapper): the request must reach the server immediately so the race
+    // sequence is deterministic — supabase-js dispatches its first call on
+    // this stack with a multi-second lag under this harness, which would
+    // let the holder release before the booking even arrives.
+    const bookViaRest = async (args) => {
+      const res = await fetch(`${URL}/rest/v1/rpc/book_appointment`, {
+        method: 'POST',
+        headers: { apikey: ANON_KEY, Authorization: `Bearer ${ANON_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(args),
+      });
+      const text = await res.text();
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error(`booking RPC returned non-JSON (HTTP ${res.status}): ${text.slice(0, 300)}`);
+      }
+      // Business results always carry `ok` (success: true; refusal: false +
+      // business code). A parsed body without `ok` is a transport/SQL level
+      // error — surface the status and body verbatim for diagnosis.
+      if (typeof parsed.ok !== 'boolean') {
+        throw new Error(`booking RPC failed at the transport/SQL level (HTTP ${res.status}): ${text.slice(0, 300)}`);
+      }
+      return parsed;
+    };
+
+    try {
+      // Phase 1: the holder rolls back — the blocked booking must confirm
+      // the still-true 125 quote, with untouched fresh snapshots.
+      {
+        const holder = spawnPriceHolder();
+        activeHolder = holder;
+        await holder.holderLocked;
+        await warmRestBookingPath();
+        const pendingBook = bookViaRest(bookingArgs(
+          listing.slots[0].start,
+          FIXTURE_PHONE(86),
+          `pricing-race-86-${RUN_TAG}@clinic-test.local`,
+        ));
+        // Yield so the fetch is genuinely dispatched before the blocking
+        // server-side wait below: execFileSync pins the event loop, and an
+        // undispatched request would trivially never appear as a waiter.
+        await new Promise((resolveDispatch) => setTimeout(resolveDispatch, 300));
+        await waitForBookingBlockedOnCatalog();
+        await holder.release('rollback');
+        const booked = await pendingBook;
+        assert.equal(booked.ok, true, 'a rolled-back price edit must not disturb the booking');
+        assert.equal(Number(booked.total_price_egp), 125);
+        const snapshot = await service.from('appointments')
+          .select('total_price_egp, appointment_services(price_egp)')
+          .eq('id', booked.id)
+          .single();
+        assert.ifError(snapshot.error);
+        assert.equal(Number(snapshot.data.total_price_egp), 125);
+        assert.deepEqual(snapshot.data.appointment_services.map((item) => Number(item.price_egp)), [125]);
+        activeHolder = null;
+      }
+
+      // Phase 2: the holder COMMITS 999 — the blocked booking must answer
+      // `price_changed` with the fresh server total and create nothing.
+      {
+        const holder = spawnPriceHolder();
+        activeHolder = holder;
+        await holder.holderLocked;
+        await warmRestBookingPath();
+        const pendingBook = bookViaRest(bookingArgs(
+          listing.slots[1].start,
+          FIXTURE_PHONE(87),
+          `pricing-race-87-${RUN_TAG}@clinic-test.local`,
+        ));
+        // Same dispatch yield as phase 1 (suffix comment differs to avoid
+        // duplicate-collapse tooling confusion).
+        await new Promise((resolveDispatch) => setTimeout(resolveDispatch, 300));
+        await waitForBookingBlockedOnCatalog();
+        await holder.release('commit');
+        const refused = await pendingBook;
+        assert.equal(refused.ok, false);
+        assert.equal(refused.code, 'price_changed', 'a committed price edit must refuse the accepted quote');
+        assert.equal(Number(refused.total_price_egp), 999);
+        assert.deepEqual((refused.items ?? []).map((item) => Number(item.price_egp)), [999]);
+        const phantom = await service.from('appointments').select('id').eq('phone', FIXTURE_PHONE(87));
+        assert.ifError(phantom.error);
+        assert.equal(phantom.data.length, 0, 'a refused reconfirmation never books');
+        const phantomPatients = await service.from('patient_records').select('id').eq('phone', FIXTURE_PHONE(87));
+        assert.ifError(phantomPatients.error);
+        assert.equal(phantomPatients.data.length, 0, 'the refusal happens before any patient write');
+        activeHolder = null;
+      }
+    } finally {
+      if (activeHolder) activeHolder.abort();
+      const restore = await service.from('services').update({ price_egp: 125 }).eq('slug', SERVICE);
+      assert.ifError(restore.error);
     }
   });
 
