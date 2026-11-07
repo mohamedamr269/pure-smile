@@ -243,9 +243,14 @@ describeHelper('receptionist appointment management API (issue #67) on isolated 
     patientToken = pSession.session.access_token;
 
     // 4. Create patient records
+    // The booking contact validator only accepts 10-15 digits; RUN_TAG is
+    // hexadecimal, so map it into digits for per-run unique phone prefixes.
+    const PHONE_TAG = [...RUN_TAG]
+      .map((character) => String(Number.parseInt(character, 16) % 10))
+      .join('');
     const { data: pr1 } = await service.from('patient_records').insert({
       full_name: `Patient One ${RUN_TAG}`,
-      phone: `+20101${RUN_TAG.slice(0, 7)}`,
+      phone: `+20101${PHONE_TAG.slice(0, 7)}`,
       email: `patient1-${RUN_TAG}@example.com`,
     }).select('id,patient_code').single();
     patientRecordId = pr1.id;
@@ -254,7 +259,7 @@ describeHelper('receptionist appointment management API (issue #67) on isolated 
 
     const { data: pr2 } = await service.from('patient_records').insert({
       full_name: `Patient Two ${RUN_TAG}`,
-      phone: `+20102${RUN_TAG.slice(0, 7)}`,
+      phone: `+20102${PHONE_TAG.slice(0, 7)}`,
       email: `patient2-${RUN_TAG}@example.com`,
     }).select('id').single();
     patientRecordId2 = pr2.id;

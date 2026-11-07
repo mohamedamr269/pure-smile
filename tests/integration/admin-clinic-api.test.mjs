@@ -206,6 +206,13 @@ const adminUserIds = []; // active admins whose audit rows this run may create
 // Exact pre-suite state of the singleton settings row.
 let settingsSnapshot = null;
 let rateLimitSnapshot = null;
+// Demo-catalog fixture state for booking #70 (a fresh stack publishes zero
+// eligibility pairs and no effective price, and `book_appointment` refuses
+// unpriced selections): snapshotted like the settings row, restored in after().
+let demoCatalogSnapshot = null;
+const DEMO_DOCTOR = 'dr-mariam-ahmed';
+const DEMO_SERVICE = 'teeth-cleaning';
+const DEMO_PRICE_EGP = 50;
 const suiteStartedAt = new Date().toISOString();
 
 const snapshotAndResetRateLimits = async () => {
@@ -300,6 +307,46 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     await snapshotAndResetRateLimits();
     settingsSnapshot = await snapshotSettings();
 
+    // Demo-catalog fixture: explicit duration/buffer/effective price on the
+    // demo pair, eligibility for the demo doctor, and a full-day weekly
+    // window on every weekday (each restore-aware, see after()).
+    const [svcRow, eligRows, weeklyRows] = await Promise.all([
+      service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp')
+        .eq('slug', DEMO_SERVICE).maybeSingle(),
+      service.from('doctor_services').select('*').eq('doctor_slug', DEMO_DOCTOR),
+      service.from('doctor_weekly_hours').select('*').eq('doctor_slug', DEMO_DOCTOR),
+    ]);
+    assert.ifError(svcRow.error);
+    assert.ifError(eligRows.error);
+    assert.ifError(weeklyRows.error);
+    demoCatalogSnapshot = {
+      serviceRow: svcRow.data,
+      eligibility: eligRows.data ?? [],
+      weeklyHours: weeklyRows.data ?? [],
+    };
+    const demoService = await service.from('services')
+      .update({ duration_minutes: 30, buffer_minutes: 10, price_egp: DEMO_PRICE_EGP })
+      .eq('slug', DEMO_SERVICE);
+    assert.ifError(demoService.error);
+    const demoElig = await service.from('doctor_services').upsert(
+      { doctor_slug: DEMO_DOCTOR, service_slug: DEMO_SERVICE },
+      { ignoreDuplicates: true, onConflict: 'doctor_slug,service_slug' },
+    );
+    assert.ifError(demoElig.error);
+    const weekly = [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
+      doctor_slug: DEMO_DOCTOR, weekday, starts_at_local: '06:00:00', ends_at_local: '23:59:00',
+    }));
+    for (const row of weekly) {
+      const alreadyInstalled = demoCatalogSnapshot.weeklyHours.some(
+        (w) => w.weekday === row.weekday
+          && w.starts_at_local === row.starts_at_local && w.ends_at_local === row.ends_at_local,
+      );
+      if (!alreadyInstalled) {
+        const ins = await service.from('doctor_weekly_hours').insert(row);
+        assert.ifError(ins.error);
+      }
+    }
+
     const admin = await provisionStaff({ role: 'administrator', isActive: true });
     adminToken = admin.token;
     adminUserIds.push(admin.userId);
@@ -343,6 +390,49 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     if (testServiceSlug !== null) {
       const removedService = await service.from('services').delete().eq('slug', testServiceSlug);
       assert.ifError(removedService.error);
+    }
+    if (demoCatalogSnapshot) {
+      // Weekly hours: rows whose composite window the suite added are removed.
+      const keepWeekly = new Set(demoCatalogSnapshot.weeklyHours
+        .map((r) => `${r.weekday}|${r.starts_at_local}|${r.ends_at_local}`));
+      const currentHours = await service.from('doctor_weekly_hours')
+        .select('id, weekday, starts_at_local, ends_at_local').eq('doctor_slug', DEMO_DOCTOR);
+      assert.ifError(currentHours.error);
+      const addedHours = (currentHours.data ?? [])
+        .filter((r) => !keepWeekly.has(`${r.weekday}|${r.starts_at_local}|${r.ends_at_local}`));
+      if (addedHours.length > 0) {
+        const removedHours = await service.from('doctor_weekly_hours').delete()
+          .in('id', addedHours.map((r) => r.id));
+        assert.ifError(removedHours.error);
+      }
+      // Eligibility: pairs the suite added are removed; retained pre-existing
+      // pairs keep their exact prior price override.
+      const priorPairs = new Set(demoCatalogSnapshot.eligibility
+        .map((r) => `${r.doctor_slug}|${r.service_slug}`));
+      const currentPairs = await service.from('doctor_services')
+        .select('doctor_slug, service_slug').eq('doctor_slug', DEMO_DOCTOR);
+      assert.ifError(currentPairs.error);
+      for (const pair of currentPairs.data ?? []) {
+        if (priorPairs.has(`${pair.doctor_slug}|${pair.service_slug}`)) continue;
+        const removedPair = await service.from('doctor_services').delete()
+          .match({ doctor_slug: pair.doctor_slug, service_slug: pair.service_slug });
+        assert.ifError(removedPair.error);
+      }
+      for (const priorPair of demoCatalogSnapshot.eligibility) {
+        if (priorPair.price_egp === null || priorPair.price_egp === undefined) continue;
+        const upd = await service.from('doctor_services').update({ price_egp: priorPair.price_egp })
+          .match({ doctor_slug: priorPair.doctor_slug, service_slug: priorPair.service_slug });
+        assert.ifError(upd.error);
+      }
+      // Service configuration: exact prior values (even null).
+      if (demoCatalogSnapshot.serviceRow) {
+        const restored = await service.from('services').update({
+          duration_minutes: demoCatalogSnapshot.serviceRow.duration_minutes,
+          buffer_minutes: demoCatalogSnapshot.serviceRow.buffer_minutes,
+          price_egp: demoCatalogSnapshot.serviceRow.price_egp,
+        }).eq('slug', DEMO_SERVICE);
+        assert.ifError(restored.error);
+      }
     }
     await restoreSettings();
     await restoreRateLimits();
@@ -1079,8 +1169,13 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     'bio_ar', 'bio_en', 'image_url', 'is_active', 'name_ar', 'name_en',
     'slug', 'specialty_ar', 'specialty_en', 'years_experience',
   ];
+  // Eligibility rows expose the pricing fields added by issue #85: the
+  // catalog price, the per-doctor override, the effective price, and which
+  // of the two sources supplies it.
   const ELIGIBILITY_ROW_FIELDS = [
-    'service_is_active', 'service_name_ar', 'service_name_en', 'service_slug',
+    'override_price_egp', 'price_egp', 'price_source',
+    'service_is_active', 'service_name_ar', 'service_name_en',
+    'service_price_egp', 'service_slug',
   ];
   const WEEKLY_ROW_FIELDS = ['ends_at_local', 'id', 'starts_at_local', 'weekday'];
   const EXCEPTION_ROW_FIELDS = [
@@ -1147,7 +1242,7 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     assert.equal(listed.status, 200);
     assert.ok(listed.body.data.eligibility.some((row) => row.service_slug === testServiceSlug));
     assert.ok(listed.body.data.eligibility.every(
-      (row) => Object.keys(row).sort().join() === ELIGIBILITY_ROW_FIELDS.join(),
+      (row) => Object.keys(row).sort().join() === ELIGIBILITY_ROW_FIELDS.slice().sort().join(),
     ));
 
     const doctors = await adminCall('/doctors');
@@ -1180,6 +1275,22 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     const auditRow = audit.data?.[0];
     assert.ok(auditRow, 'expected an audit row for the acting administrator');
     assert.equal(auditRow.entity_id, testServiceSlug);
+  });
+
+  test('#86 regression: the eligibility RPC resolves exactly one overload (legacy 2-arg dropped)', async () => {
+    // 20261108120000 forward-dropped the legacy admin_add_doctor_service
+    // (text, text) overload that used to compete with the priced 3-arg
+    // definition for the same 2-field RPC body: PostgREST could not choose
+    // (HTTP 300 / PGRST203) and the gateway answered backend_unavailable.
+    // The deployed handler still sends exactly { p_doctor, p_service }, so
+    // this POST drives the exact shape that regressed; both slugs are
+    // guaranteed absent, so the only acceptable verdict is not_found.
+    const res = await adminCall('/doctor-services', {
+      method: 'POST',
+      body: { doctor: `dr-none-${RUN_TAG}`, service: `svc-none-${RUN_TAG}` },
+    });
+    assert.equal(res.status, 404, JSON.stringify(res.body));
+    assert.equal(res.body.error.code, 'not_found');
   });
 
   test('#69: invalid catalog/schedule input is refused before any state change', async () => {

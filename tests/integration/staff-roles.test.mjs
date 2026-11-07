@@ -120,6 +120,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
   // Explicit, approved fixture configuration (never defaults, never coalesced).
   const DURATION_MINUTES = 30;
   const BUFFER_MINUTES = 10;
+  const BASE_PRICE_EGP = 50;
   const WINDOW_START = '09:00';
   const WINDOW_END = '17:00';
 
@@ -362,9 +363,9 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     return button ?? null;
   };
 
-  // Each rendered service card contains the service slug, two number
-  // inputs (duration, buffer) and a Save button; located by walking up from
-  // its slug text — mirroring what a user visually scans.
+  // Each rendered service card contains the service slug, three number
+  // inputs (duration, buffer, base EGP price) and a Save button; located by
+  // walking up from its slug text — mirroring what a user visually scans.
   const findServiceCard = (browser, slug) => {
     const spans = [...browser.window.document.querySelectorAll('span')];
     const slugSpan = spans.find((s) => s.textContent.trim() === slug);
@@ -373,7 +374,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     while (node && node !== browser.window.document.body) {
       if (
         node.querySelectorAll
-        && node.querySelectorAll('input[type="number"]').length === 2
+        && node.querySelectorAll('input[type="number"]').length === 3
         && [...node.querySelectorAll('button')].some((button) => button.textContent.includes(DOCTOR_NAME))
       ) {
         return node;
@@ -511,6 +512,7 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
       description_en: `Synthetic alternate service for issue #16 run ${RUN_TAG}`,
       duration_minutes: DURATION_MINUTES,
       buffer_minutes: BUFFER_MINUTES,
+      price_egp: BASE_PRICE_EGP,
     });
     assert.ifError(alternateService.error);
     const alternateEligibility = await service.from('doctor_services').insert({
@@ -768,6 +770,9 @@ describeOrNever('receptionist/administrator showcase roles (issue #11) on isolat
     const numberInputs = [...card.querySelectorAll('input[type="number"]')];
     setValue(adminBrowser, numberInputs[0], String(DURATION_MINUTES));
     setValue(adminBrowser, numberInputs[1], String(BUFFER_MINUTES));
+    // Pricing (issue #85): the card's third explicit input; unset prices are
+    // refused by the booking pricing rules, so the role workflow sets one.
+    setValue(adminBrowser, numberInputs[2], String(BASE_PRICE_EGP));
     const saveService = [...card.querySelectorAll('button')]
       .find((button) => button.textContent.trim() === 'Save');
     assert.ok(saveService, 'the service card has its own Save button');

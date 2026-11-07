@@ -256,7 +256,7 @@ describeHelper('public clinic API boundary (issue #64, isolated Supabase)', () =
     assert.ok(eligibleRows.length >= 1, 'installed eligibility must surface');
     assert.deepEqual(
       Object.keys(fixture.services[0]).sort(),
-      ['duration_minutes', 'icon', 'name_ar', 'name_en', 'pain_level', 'slug'].sort(),
+      ['duration_minutes', 'icon', 'name_ar', 'name_en', 'pain_level', 'price_egp', 'slug'].sort(),
       'each doctor service is a summary, never a full service row',
     );
   });
