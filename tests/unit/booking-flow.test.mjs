@@ -135,7 +135,7 @@ describe('attemptBooking: conflicts stay retryable; refusal dispatches nothing',
   });
 
   test('other refusal codes are returned verbatim and are NOT retryable', async () => {
-    for (const code of ['too_soon', 'out_of_range', 'no_duration', 'not_published', 'closed', 'unavailable']) {
+    for (const code of ['too_soon', 'out_of_range', 'no_duration', 'not_published', 'closed', 'unavailable', 'price_not_set']) {
       let retries = 0;
       const { outcome } = await attemptBooking({
         input: INPUT,
@@ -146,8 +146,36 @@ describe('attemptBooking: conflicts stay retryable; refusal dispatches nothing',
       assert.equal(outcome.confirmed, false);
       assert.equal(outcome.code, code);
       assert.equal(outcome.retryToTimeStep, false, `${code} keeps the patient on the current step`);
+      assert.equal(outcome.priceChanged, false);
       assert.equal(retries, 0);
     }
+  });
+
+  test('price_changed refusal surfaces fresh quote details for patient reconfirmation (issue #85)', async () => {
+    let retries = 0;
+    const freshItems = [
+      { service: 'teeth-cleaning', position: 0, duration_minutes: 30, buffer_minutes: 10, price_egp: 350 },
+    ];
+    const { outcome, webhookFollowup } = await attemptBooking({
+      input: { ...INPUT, acceptedTotalPriceEgp: 300 },
+      book: async () => ({
+        ok: false,
+        code: 'price_changed',
+        id: null,
+        total_price_egp: 350,
+        items: freshItems,
+      }),
+      send: () => true,
+      onRetry: () => { retries += 1; },
+    });
+    assert.equal(outcome.confirmed, false);
+    assert.equal(outcome.code, 'price_changed');
+    assert.equal(outcome.retryToTimeStep, false, 'does not send back to time slot step');
+    assert.equal(outcome.priceChanged, true);
+    assert.equal(outcome.freshTotalPriceEgp, 350);
+    assert.deepEqual(outcome.freshItems, freshItems);
+    assert.equal(retries, 0);
+    assert.equal(webhookFollowup, null);
   });
 });
 

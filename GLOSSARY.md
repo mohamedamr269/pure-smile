@@ -25,6 +25,21 @@ The amount of time reserved for a service during an appointment. A service witho
 **Appointment buffer**:
 The configurable time reserved after a service before the doctor can accept another appointment.
 
+**Base price**:
+The administrator-configured EGP price of a service (`services.price_egp`). NULL means the price is UNSET — the service is not bookable self-service until pricing is configured; it is never confused with `0`, which is a real (free) price.
+
+**Price override**:
+An optional per-doctor EGP price on a doctor/service eligibility pair (`doctor_services.price_egp`). NULL inherits the service base price.
+
+**Effective price**:
+The EGP amount a patient pays for one doctor/service pair: the override when set, otherwise the base price. Always computed server-side (a public `booking_price_quote` RPC), never by the browser.
+
+**Price snapshot**:
+The immutable per-service and total EGP amounts stored on a confirmed appointment at booking time. Later catalog or override edits never rewrite committed snapshots; a staff-changed service selection re-prices, time/doctor-only changes preserve them.
+
+**Catalog pricing lock**:
+The row lock protocol that makes quote revalidation atomic against admin price edits (`lock_catalog_pricing_rows`, issue #85). Every transaction touching effective prices takes `FOR UPDATE` on the price-bearing rows in one fixed order — doctor rows, then services rows by slug, then doctor_services rows by slug — and admin price writers lock a subset of the same schedule, so a committed edit and a booking can never interleave between a price read and the visit's committed write, and no deadlocks are possible.
+
 **Waitlist request**:
 A staff-or-patient request recorded when no suitable appointment time is available. It references a patient record, a requested doctor, one or more eligible services, and preferred dates and times, and never creates an appointment or reserves capacity. Staff move it through waiting, offered, booked, withdrawn, or expired; an **offered time is not a reservation** - contact is manual and the final visit is booked only through the normal atomic appointment path.
 
@@ -35,7 +50,7 @@ The server-authoritative capability level recorded on a staff member's roster ro
 A staff member whose role covers the shared appointment workflow - the appointment roster, patient search, and appointment status changes - and nothing else.
 
 **Clinic administrator**:
-A staff member whose role covers everything a receptionist can do plus clinic administration: weekly hours, schedule exceptions, service durations and buffers, and doctor/service eligibility.
+A staff member whose role covers everything a receptionist can do plus clinic administration: weekly hours, schedule exceptions, service durations and buffers, base service prices and per-doctor price overrides, and doctor/service eligibility.
 
 **Patient record**:
 A staff-only record containing a patient's booking contact details (full name, phone number, and optional email) and optional demographics (date of birth, gender), accompanied by administrative notes and contact logs (issue #46, ADR-0003). Strictly excludes clinical data, diagnoses, observations, or treatment plans.

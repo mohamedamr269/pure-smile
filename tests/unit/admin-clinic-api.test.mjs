@@ -576,3 +576,129 @@ test('#69: malformed list snapshots fail closed', async () => {
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { error: { code: 'backend_unavailable' } });
 });
+
+// --- issue #85: doctor-specific service pricing -----------------------------
+
+test('#85: service create/update accept price_egp and refuse bad shapes', async () => {
+  const { handler, calls } = setup(() => ({
+    body: { ok: true, service: { slug: 's-pricey', name_ar: 'أ', is_active: true, price_egp: 350 }, changes: [] },
+  }));
+
+  const created = await handler(new Request(SERVICES, {
+    method: 'POST', headers: JSON_HEADERS,
+    body: JSON.stringify({ slug: 's-pricey', name_ar: 'أ', name_en: 'S', price_egp: 350 }),
+  }));
+  assert.equal(created.status, 201);
+  assert.deepEqual(calls[0].body, {
+    p_patch: { slug: 's-pricey', name_ar: 'أ', name_en: 'S', price_egp: 350 },
+  });
+
+  const patched = await handler(new Request(`${SERVICES}/s-pricey`, {
+    method: 'PATCH', headers: JSON_HEADERS,
+    body: JSON.stringify({ price_egp: null }),
+  }));
+  assert.equal(patched.status, 200);
+  assert.deepEqual(calls[1].body, { p_service: 's-pricey', p_patch: { price_egp: null } });
+
+  for (const bad of [-1, '350', {}]) {
+    const refused = await handler(new Request(`${SERVICES}/s-pricey`, {
+      method: 'PATCH', headers: JSON_HEADERS,
+      body: JSON.stringify({ price_egp: bad }),
+    }));
+    assert.equal(refused.status, 422, `bad price ${bad}`);
+    assert.deepEqual(await refused.json(), { error: { code: 'invalid_price' } });
+  }
+  assert.equal(calls.length, 2, 'nothing invalid may reach the backend');
+});
+
+test('#85: eligibility create accepts an optional price override; listing surfaces price metadata', async () => {
+  const { handler, calls } = setup((call) => ({
+    body: call.url.includes('admin_list_doctor_services')
+      ? { ok: true, eligibility: [] }
+      : { ok: true },
+  }));
+
+  const withPrice = await handler(new Request(DOCTOR_SERVICES, {
+    method: 'POST', headers: JSON_HEADERS,
+    body: JSON.stringify({ doctor: 'dr-admin', service: 's-pricey', price_egp: 450 }),
+  }));
+  assert.equal(withPrice.status, 201);
+  assert.deepEqual(calls[0].body, { p_doctor: 'dr-admin', p_service: 's-pricey', p_price_egp: 450 });
+
+  const plain = await handler(new Request(DOCTOR_SERVICES, {
+    method: 'POST', headers: JSON_HEADERS,
+    body: JSON.stringify({ doctor: 'dr-admin', service: 's-other' }),
+  }));
+  assert.equal(plain.status, 201);
+  assert.deepEqual(calls[1].body, { p_doctor: 'dr-admin', p_service: 's-other' });
+
+  const badPrice = await handler(new Request(DOCTOR_SERVICES, {
+    method: 'POST', headers: JSON_HEADERS,
+    body: JSON.stringify({ doctor: 'dr-admin', service: 's-other', price_egp: -2 }),
+  }));
+  assert.equal(badPrice.status, 422);
+  assert.deepEqual(await badPrice.json(), { error: { code: 'invalid_price' } });
+
+  const unknownField = await handler(new Request(DOCTOR_SERVICES, {
+    method: 'POST', headers: JSON_HEADERS,
+    body: JSON.stringify({ doctor: 'dr-admin', service: 's-other', duration_minutes: 30 }),
+  }));
+  assert.equal(unknownField.status, 400);
+  assert.deepEqual(await unknownField.json(), { error: { code: 'invalid_body' } });
+
+  const listed = await handler(new Request(`${DOCTOR_SERVICES}?doctor=dr-admin`, { headers: AUDIENCE_HEADERS }));
+  assert.equal(listed.status, 200);
+  assert.equal(calls.length, 3, 'refusals stay at the boundary');
+});
+
+test('#85: PATCH /doctor-services/{doctor}/{service} sets or clears one override', async () => {
+  const row = {
+    service_slug: 's-pricey', service_name_ar: 'أسنان', service_name_en: 'Teeth',
+    service_is_active: true, service_price_egp: 300, override_price_egp: 450,
+    price_egp: 450, price_source: 'override',
+  };
+  const { handler, calls } = setup(() => ({
+    body: { ok: true, row, changes: [{ field: 'override_price_egp', before: null, after: 450 }] },
+  }));
+
+  const patched = await handler(new Request(`${DOCTOR_SERVICES}/dr-admin/s-pricey`, {
+    method: 'PATCH', headers: JSON_HEADERS,
+    body: JSON.stringify({ price_egp: 450 }),
+  }));
+  assert.equal(patched.status, 200);
+  assert.deepEqual(calls[0].body, {
+    p_doctor: 'dr-admin', p_service: 's-pricey', p_patch: { price_egp: 450 },
+  });
+  const parsed = await patched.json();
+  assert.equal(parsed.data.row.price_egp, 450);
+  assert.deepEqual(parsed.data.changes, [{ field: 'override_price_egp', before: null, after: 450 }]);
+
+  // Clearing (inherit) and refusal paths.
+  await handler(new Request(`${DOCTOR_SERVICES}/dr-admin/s-pricey`, {
+    method: 'PATCH', headers: JSON_HEADERS,
+    body: JSON.stringify({ price_egp: null }),
+  }));
+  assert.deepEqual(calls[1].body.p_patch, { price_egp: null });
+
+  const empty = await handler(new Request(`${DOCTOR_SERVICES}/dr-admin/s-pricey`, {
+    method: 'PATCH', headers: JSON_HEADERS,
+    body: JSON.stringify({}),
+  }));
+  assert.equal(empty.status, 400);
+  assert.deepEqual(await empty.json(), { error: { code: 'unknown_field' } });
+
+  const bad = await handler(new Request(`${DOCTOR_SERVICES}/dr-admin/s-pricey`, {
+    method: 'PATCH', headers: JSON_HEADERS,
+    body: JSON.stringify({ price_egp: 'x' }),
+  }));
+  assert.equal(bad.status, 422);
+  assert.deepEqual(await bad.json(), { error: { code: 'invalid_price' } });
+
+  const extra = await handler(new Request(`${DOCTOR_SERVICES}/dr-admin/s-pricey`, {
+    method: 'PATCH', headers: JSON_HEADERS,
+    body: JSON.stringify({ price_egp: 1, duration_minutes: 30 }),
+  }));
+  assert.equal(extra.status, 400);
+  assert.deepEqual(await extra.json(), { error: { code: 'unknown_field' } });
+  assert.equal(calls.length, 2, 'nothing invalid may reach the backend');
+});

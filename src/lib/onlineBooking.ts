@@ -24,6 +24,10 @@ export type BookResult = {
   id?: string;
   /** Readable booking reference (issue #26), e.g. "7KQ2XH3M". */
   booking_reference?: string;
+  /** Confirmed visit total in EGP (issue #85). Present on success. */
+  total_price_egp?: number | null;
+  /** Fresh server quote items on price_changed refusal (issue #85). */
+  items?: PriceQuoteItem[];
 };
 
 export type Catalog = {
@@ -34,11 +38,32 @@ export type Catalog = {
     name_en: string;
     duration_minutes: number | null;
     buffer_minutes: number | null;
+    /** Effective EGP price for this doctor/service (issue #85). Present after fetchBookingPriceQuote(). */
+    price_egp?: number | null;
   }[];
   eligibility: { doctors: string[]; services_by_doctor: Record<string, string[]> };
 };
 
 export type CatalogEntry = Catalog['services'][number];
+
+/** One line item from the server-side price quote (issue #85). */
+export type PriceQuoteItem = {
+  service: string;
+  position: number;
+  duration_minutes: number;
+  buffer_minutes: number;
+  /** EGP effective price. null = unset (not bookable self-service). */
+  price_egp: number | null;
+};
+
+/** Server-side price quote for a doctor/services selection (issue #85). */
+export type PriceQuote = {
+  ok: boolean;
+  code: string | null;
+  items?: PriceQuoteItem[];
+  /** Total EGP. null = at least one service has an unset price. */
+  total_price_egp?: number | null;
+};
 
 const toCatalog = (rows: {
   services: CatalogCatalogRow[];
@@ -63,6 +88,7 @@ const toCatalog = (rows: {
       name_en: s.name_en,
       duration_minutes: s.duration_minutes,
       buffer_minutes: s.buffer_minutes,
+      price_egp: s.price_egp ?? null,
     })),
     eligibility: { doctors: Object.keys(services_by_doctor), services_by_doctor },
   };
@@ -74,6 +100,7 @@ type CatalogCatalogRow = {
   name_en: string;
   duration_minutes: number | null;
   buffer_minutes: number | null;
+  price_egp?: number | null;
 };
 
 type CatalogDoctorRow = {
@@ -89,7 +116,10 @@ type CatalogDoctorRow = {
 export async function fetchBookingCatalog(): Promise<Catalog | null> {
   if (!supabase) return null;
   const [servicesRes, doctorsRes, eligibilityRes] = await Promise.all([
-    supabase.from('services').select('slug, name_ar, name_en, duration_minutes, buffer_minutes').eq('is_active', true),
+    supabase
+      .from('services')
+      .select('slug, name_ar, name_en, duration_minutes, buffer_minutes, price_egp')
+      .eq('is_active', true),
     supabase
       .from('doctors')
       .select('slug, name_ar, name_en, specialty_ar, specialty_en')
@@ -104,6 +134,31 @@ export async function fetchBookingCatalog(): Promise<Catalog | null> {
     doctors: doctorsRes.data as CatalogDoctorRow[],
     doctor_services: eligibilityRes.data as { doctor_slug: string; service_slug: string }[],
   });
+}
+
+/**
+ * Public server-side price quote for the chosen doctor and services (issue #85).
+ * Effective prices resolve doctor overrides first, then service base prices.
+ * Returns null total_price_egp if any service has an unset price.
+ */
+export async function fetchBookingPriceQuote(
+  doctor: string,
+  services: string[],
+): Promise<PriceQuote> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  if (!services.length) return { ok: false, code: 'invalid_services' };
+  const { data, error } = await supabase.rpc('booking_price_quote', {
+    p_doctor: doctor,
+    p_services: services,
+  });
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  const parsed = data as PriceQuote;
+  return {
+    ok: Boolean(parsed.ok),
+    code: parsed.code ?? null,
+    items: Array.isArray(parsed.items) ? parsed.items : [],
+    total_price_egp: parsed.total_price_egp !== undefined ? parsed.total_price_egp : null,
+  };
 }
 
 export async function fetchSlots(doctor: string, service: string | string[], day: string): Promise<SlotDay> {
@@ -235,6 +290,8 @@ export async function bookAppointment(input: {
   phone: string;
   email?: string | null;
   notes?: string | null;
+  /** Accepted quote total (issue #85): the server revalidates this atomically. */
+  acceptedTotalPriceEgp?: number | null;
 }): Promise<BookResult> {
   if (!supabase) return { ok: false, code: 'unavailable' };
   const services = input.services ?? (Array.isArray(input.service) ? input.service : input.service ? [input.service] : []);
@@ -247,10 +304,18 @@ export async function bookAppointment(input: {
     p_phone: input.phone,
     p_email: input.email || null,
     p_notes: input.notes || null,
+    p_total_price_egp: input.acceptedTotalPriceEgp !== undefined ? input.acceptedTotalPriceEgp : null,
   });
   if (error || !data) return { ok: false, code: 'unavailable' };
   const parsed = data as BookResult;
-  return { ok: Boolean(parsed.ok), code: parsed.code ?? null, id: parsed.id, booking_reference: parsed.booking_reference };
+  return {
+    ok: Boolean(parsed.ok),
+    code: parsed.code ?? null,
+    id: parsed.id,
+    booking_reference: parsed.booking_reference,
+    total_price_egp: parsed.total_price_egp !== undefined ? parsed.total_price_egp : null,
+    items: Array.isArray(parsed.items) ? parsed.items : undefined,
+  };
 }
 
 // Fire-and-forget booking webhook (optional, deployment-only). This must
@@ -281,6 +346,7 @@ export type SelectedServiceInfo = {
   service_l10n?: { ar: string | null; en: string | null };
   duration_minutes: number | null;
   buffer_minutes: number | null;
+  price_egp?: number | null;
 };
 
 export type SelfServiceInfo = {
@@ -303,6 +369,7 @@ export type SelfServiceInfo = {
     starts_at: string;
     local_date: string;
     local_time: string;
+    total_price_egp?: number | null;
     /** Rescheduling is still possible through the link (confirmed, not started). */
     editable: boolean;
     /** Cancellation is still possible: strictly more than 3 hours remain (issue #33). */
@@ -425,6 +492,7 @@ export type StaffRosterRow = {
   ends_at: string | null;
   duration_minutes: number | null;
   buffer_minutes: number | null;
+  total_price_egp?: number | null;
   needs_reconciliation: boolean;
   created_at: string;
 };
@@ -579,6 +647,16 @@ export function bookingCodeMessage(
       return m('من فضلك أدخل بريداً إلكترونياً صحيحاً.', 'Please enter a valid e-mail address.');
     case 'misaligned':
       return m('وقت البداية غير صالح، اختر موعداً من القائمة.', 'Invalid start time, please pick a time from the list.');
+    case 'price_not_set':
+      return m(
+        'لم يتم تحديد سعر لإحدى الخدمات المختارة. تواصل مع العيادة.',
+        'No price is set for one of the selected services. Please contact the clinic.',
+      );
+    case 'price_changed':
+      return m(
+        'تغير سعر الخدمة. راجع التسعيرة الجديدة وأكد الحجز مجدداً.',
+        'The service price has changed. Review the new quote and reconfirm your booking.',
+      );
     case 'holiday':
       return m('العيادة في إجازة في هذا التاريخ.', 'The clinic is on leave on this date.');
     default:

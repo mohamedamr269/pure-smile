@@ -297,6 +297,7 @@ describe('patient booking API boundary (Node 22, mocked HTTP)', () => {
       ['not_offered', 422],
       ['not_published', 422],
       ['misaligned', 400],
+      ['price_not_set', 422],
     ];
     for (const [code, status] of verdicts) {
       const fetchImpl = mockFetch([
@@ -325,6 +326,59 @@ describe('patient booking API boundary (Node 22, mocked HTTP)', () => {
     assert.equal(status, 200);
     assert.equal(body.data.replayed, true);
     assert.equal(body.data.booking_reference, '9QQWN2XP');
+  });
+
+  test('booking with total_price_egp: forwards accepted quote and returns confirmed price snapshot (issue #85)', async () => {
+    const fetchImpl = mockFetch([
+      ...rateLimitRoutes(),
+      rpcRoute('book_appointment_idempotent', () => ({
+        status: 200,
+        body: {
+          ok: true,
+          code: null,
+          id: '8a8a8a8a-1234-4a2a-9e2a-777777777777',
+          booking_reference: '9QQWN2XP',
+          replayed: false,
+          total_price_egp: 450,
+        },
+      })),
+      ['/functions/v1/appointment-webhook', () => ({ status: 200, body: { sent: true } })],
+    ]);
+    const send = callHandler(fetchImpl, '/v1/appointments/booking',
+      jsonRequest('', bookingBody({ total_price_egp: 450 }), { 'idempotency-key': 'alpha' }));
+    const { status, body } = await send();
+    assert.equal(status, 200);
+    assert.equal(body.data.booking_reference, '9QQWN2XP');
+    assert.equal(body.data.total_price_egp, 450);
+
+    const rpcCall = fetchImpl.calls.find((c) => c.url.includes('book_appointment_idempotent'));
+    assert.equal(rpcCall.body.p_total_price_egp, 450);
+  });
+
+  test('booking price_changed verdict returns 409 and fresh server quote for reconfirmation (issue #85)', async () => {
+    const freshItems = [
+      { service: 'teeth-cleaning', position: 0, duration_minutes: 30, buffer_minutes: 10, price_egp: 400 },
+    ];
+    const fetchImpl = mockFetch([
+      ...rateLimitRoutes(),
+      rpcRoute('book_appointment_idempotent', () => ({
+        status: 200,
+        body: {
+          ok: false,
+          code: 'price_changed',
+          items: freshItems,
+          total_price_egp: 400,
+        },
+      })),
+    ]);
+    const send = callHandler(fetchImpl, '/v1/appointments/booking',
+      jsonRequest('', bookingBody({ total_price_egp: 350 }), { 'idempotency-key': 'alpha' }));
+    const { status, body } = await send();
+    assert.equal(status, 409);
+    assert.equal(body.ok, false);
+    assert.equal(body.code, 'price_changed');
+    assert.equal(body.total_price_egp, 400);
+    assert.deepEqual(body.items, freshItems);
   });
 
   test('booking failure modes: unknown verdict, RPC error, limiter outage -> safe opaque codes', async () => {

@@ -86,6 +86,7 @@ type ServiceRow = {
   duration_minutes: number | null;
   buffer_minutes: number | null;
   is_active: boolean;
+  price_egp?: number | null;
 };
 
 type WeeklyHourRow = {
@@ -165,7 +166,7 @@ export default function Staff() {
   // Shared clinic state
   const [doctors, setDoctors] = useState<DoctorRow[]>([]);
   const [services, setServices] = useState<ServiceRow[]>([]);
-  const [doctorServices, setDoctorServices] = useState<{ doctor_slug: string; service_slug: string }[]>([]);
+  const [doctorServices, setDoctorServices] = useState<{ doctor_slug: string; service_slug: string; price_egp?: number | null }[]>([]);
 
   // Appointment roster (issue #28): server-filtered, sorted, and paged; the
   // date window defaults to today in Africa/Cairo. No full history is
@@ -870,7 +871,7 @@ export default function Staff() {
     }
   };
 
-  // Service Configuration (duration, buffer, eligibility)
+  // Service Configuration (duration, buffer, price, eligibility)
   const handleSaveService = async (service: ServiceRow) => {
     if (!supabase) return;
     try {
@@ -879,6 +880,7 @@ export default function Staff() {
         .update({
           duration_minutes: service.duration_minutes,
           buffer_minutes: service.buffer_minutes,
+          price_egp: service.price_egp !== undefined ? service.price_egp : null,
         })
         .eq('slug', service.slug);
       if (error) throw error;
@@ -892,6 +894,31 @@ export default function Staff() {
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Error saving service';
+      setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  const handleSaveDoctorServicePrice = async (doctorSlug: string, serviceSlug: string, priceEgp: number | null) => {
+    if (!supabase) return;
+    try {
+      const { error } = await supabase
+        .from('doctor_services')
+        .update({ price_egp: priceEgp })
+        .match({ doctor_slug: doctorSlug, service_slug: serviceSlug });
+      if (error) throw error;
+      setDoctorServices((prev) =>
+        prev.map((ds) =>
+          ds.doctor_slug === doctorSlug && ds.service_slug === serviceSlug
+            ? { ...ds, price_egp: priceEgp }
+            : ds,
+        ),
+      );
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, 'تم تحديث سعر الخدمة للطبيب بنجاح.', 'Updated doctor service pricing.'),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error updating doctor service price';
       setBannerMessage({ type: 'error', text: msg });
     }
   };
@@ -2641,6 +2668,24 @@ export default function Staff() {
                               />
                             </div>
 
+                            <div className="flex items-center gap-1.5 text-xs">
+                              <span className="text-neutral-500">{bilingual(language, 'السعر الأساسي (ج.م):', 'Base (EGP):')}</span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="10"
+                                placeholder={bilingual(language, 'غير محدد', 'Unset')}
+                                value={s.price_egp ?? ''}
+                                onChange={(e) => {
+                                  const val = e.target.value === '' ? null : Math.max(0, parseFloat(e.target.value));
+                                  setServices((prev) =>
+                                    prev.map((item) => (item.slug === s.slug ? { ...item, price_egp: isNaN(val as number) ? null : val } : item)),
+                                  );
+                                }}
+                                className="input-field w-24 py-1 text-xs"
+                              />
+                            </div>
+
                             <button
                               onClick={() => handleSaveService(s)}
                               className="btn-primary py-1 px-3 text-xs"
@@ -2650,34 +2695,77 @@ export default function Staff() {
                           </div>
                         </div>
 
-                        {/* Doctor Eligibility Checkboxes for this service */}
+                        {/* Doctor Eligibility & Overrides for this service */}
                         <div>
                           <label className="text-xs font-semibold text-neutral-600 block mb-2">
-                            {bilingual(language, 'الأطباء المؤهلون لتقديم هذه الخدمة:', 'Eligible Doctors for this Service:')}
+                            {bilingual(language, 'الأطباء المؤهلون وأسعارهم (الموروثة والمخصصة):', 'Eligible Doctors & Pricing (Inherited vs Overrides):')}
                           </label>
                           <div className="flex flex-wrap gap-2">
                             {doctors.map((d) => {
-                              const isAssigned = doctorServices.some(
+                              const dsRow = doctorServices.find(
                                 (ds) => ds.doctor_slug === d.slug && ds.service_slug === s.slug,
                               );
+                              const isAssigned = dsRow !== undefined;
+                              const hasOverride = dsRow !== undefined && dsRow.price_egp !== null && dsRow.price_egp !== undefined;
                               return (
-                                <button
-                                  key={d.slug}
-                                  type="button"
-                                  onClick={() => toggleDoctorService(d.slug, s.slug, isAssigned)}
-                                  className={`px-3 py-1 rounded-lg text-xs font-medium border transition-all flex items-center gap-1.5 ${
-                                    isAssigned
-                                      ? 'bg-primary-50 border-primary-400 text-primary-800'
-                                      : 'bg-neutral-50 border-neutral-200 text-neutral-500 hover:border-neutral-300'
-                                  }`}
-                                >
-                                  <span
-                                    className={`w-2.5 h-2.5 rounded-full ${
-                                      isAssigned ? 'bg-primary-600' : 'bg-neutral-300'
+                                <div key={d.slug} className="flex items-center gap-1.5 bg-neutral-50 p-1.5 rounded-lg border border-neutral-200">
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleDoctorService(d.slug, s.slug, isAssigned)}
+                                    className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-all flex items-center gap-1.5 ${
+                                      isAssigned
+                                        ? 'bg-primary-50 border-primary-400 text-primary-800'
+                                        : 'bg-white border-neutral-200 text-neutral-500 hover:border-neutral-300'
                                     }`}
-                                  />
-                                  <span>{english ? d.name_en : d.name_ar}</span>
-                                </button>
+                                  >
+                                    <span
+                                      className={`w-2 h-2 rounded-full ${
+                                        isAssigned ? 'bg-primary-600' : 'bg-neutral-300'
+                                      }`}
+                                    />
+                                    <span>{english ? d.name_en : d.name_ar}</span>
+                                  </button>
+                                  {dsRow && (
+                                    <div className="flex items-center gap-1 text-[11px]">
+                                      <span className="text-neutral-400">
+                                        {hasOverride
+                                          ? bilingual(language, 'مخصص:', 'Override:')
+                                          : bilingual(language, 'موروث:', 'Inherited:')}
+                                      </span>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="10"
+                                        placeholder={s.price_egp !== null && s.price_egp !== undefined ? `${s.price_egp}` : bilingual(language, 'فارغ', 'None')}
+                                        value={dsRow.price_egp ?? ''}
+                                        onChange={(e) => {
+                                          // Local edit only; the committed write happens on blur/Enter
+                                          // so partial typing never stamps a wrong override price.
+                                          const text = e.target.value;
+                                          setDoctorServices((prev) =>
+                                            prev.map((ds) =>
+                                              ds.doctor_slug === d.slug && ds.service_slug === s.slug
+                                                ? { ...ds, price_egp: text === '' ? null : Math.max(0, parseFloat(text)) }
+                                                : ds,
+                                            ),
+                                          );
+                                        }}
+                                        onBlur={(e) => {
+                                          const text = e.target.value;
+                                          const parsed = text === '' ? null : parseFloat(text);
+                                          const value = parsed === null || Number.isNaN(parsed) || parsed < 0 ? null : parsed;
+                                          void handleSaveDoctorServicePrice(d.slug, s.slug, value);
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') e.currentTarget.blur();
+                                        }}
+                                        className="input-field w-16 py-0.5 px-1.5 text-[11px]"
+                                        title={bilingual(language, 'حدد سعراً مخصصاً لهذا الطبيب أو اتركه فارغاً لوراثة السعر الأساسي', 'Set custom price for this doctor, or clear to inherit service base price')}
+                                      />
+                                      <span className="text-neutral-400">{bilingual(language, 'ج.م', 'EGP')}</span>
+                                    </div>
+                                  )}
+                                </div>
                               );
                             })}
                           </div>

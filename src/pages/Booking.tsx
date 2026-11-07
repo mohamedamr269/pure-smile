@@ -18,6 +18,7 @@ import PageHero from '../components/PageHero';
 import { useLanguage, bilingual } from '../lib/language-context';
 import {
   fetchBookingCatalog,
+  fetchBookingPriceQuote,
   fetchSlots,
   bookAppointment,
   sendBookingWebhook,
@@ -29,6 +30,7 @@ import {
   type Catalog,
   type CatalogEntry,
   type SlotDay,
+  type PriceQuote,
 } from '../lib/onlineBooking';
 import { attemptBooking } from '../lib/bookingFlow';
 import { submitPublicWaitlistRequest } from '../lib/clinicOperations';
@@ -47,6 +49,8 @@ type FormData = {
   phone: string;
   email: string;
   notes: string;
+  /** Accepted server quote total in EGP (issue #85). */
+  accepted_total_price_egp: number | null;
 };
 
 const emptyForm: FormData = {
@@ -61,6 +65,7 @@ const emptyForm: FormData = {
   phone: '',
   email: '',
   notes: '',
+  accepted_total_price_egp: null,
 };
 
 export default function Booking() {
@@ -80,6 +85,13 @@ export default function Booking() {
   const [error, setError] = useState<string | null>(null);
   const [waitlistSubmitting, setWaitlistSubmitting] = useState(false);
   const [waitlistNotice, setWaitlistNotice] = useState<string | null>(null);
+
+  // Price quotes and effective pricing (issue #85)
+  const [priceQuote, setPriceQuote] = useState<PriceQuote | null>(null);
+  const [doctorPrices, setDoctorPrices] = useState<Record<string, number | null>>({});
+  const [, setQuoteLoading] = useState(false);
+  const [priceChangedWarning, setPriceChangedWarning] = useState(false);
+  const [confirmedPriceEgp, setConfirmedPriceEgp] = useState<number | null>(null);
 
   // Available slots
   const [slotsLoading, setSlotsLoading] = useState(false);
@@ -218,7 +230,7 @@ export default function Booking() {
     }
   }, [form.doctor_slug, form.service_slugs, form.appointment_date, loadSlotsForDate]);
 
-  const handleSelectDoctor = (doc: (typeof doctorsList)[0]) => {
+  const handleSelectDoctor = async (doc: (typeof doctorsList)[0]) => {
     const docName = english ? doc.name_en : doc.name_ar;
     setForm((prev) => ({
       ...prev,
@@ -229,36 +241,77 @@ export default function Booking() {
       appointment_date: '',
       appointment_time: '',
       start: '',
+      accepted_total_price_egp: null,
     }));
+    setPriceQuote(null);
+    setPriceChangedWarning(false);
     setError(null);
+
+    // Fetch quote for all doctor's offered services to discover effective prices
+    const offeredSlugs = (catalog?.eligibility?.services_by_doctor[doc.slug] ?? []);
+    if (offeredSlugs.length > 0) {
+      try {
+        const quote = await fetchBookingPriceQuote(doc.slug, offeredSlugs);
+        if (quote.items) {
+          const map: Record<string, number | null> = {};
+          for (const item of quote.items) {
+            map[item.service] = item.price_egp;
+          }
+          setDoctorPrices(map);
+        }
+      } catch (e) {
+        console.error('Failed to fetch doctor service prices:', e);
+      }
+    } else {
+      setDoctorPrices({});
+    }
   };
 
-  const handleToggleService = (srv: (typeof offeredServices)[0]) => {
+  const handleToggleService = async (srv: (typeof offeredServices)[0]) => {
     if (
       srv.duration_minutes === null ||
       srv.duration_minutes <= 0 ||
       srv.buffer_minutes === null ||
       srv.buffer_minutes < 0
     ) return;
-    setForm((prev) => {
-      const slugs = prev.service_slugs.includes(srv.slug)
-        ? prev.service_slugs.filter((slug) => slug !== srv.slug)
-        : [...prev.service_slugs, srv.slug];
-      const bySlug = new Map((catalog?.services ?? []).map((s) => [s.slug, s]));
-      const totalMinutes = slugs.reduce((sum, slug) => {
-        const entry = bySlug.get(slug);
-        return sum + (entry?.duration_minutes ?? 0) + (entry?.buffer_minutes ?? 0);
-      }, 0);
-      return {
-        ...prev,
-        service_slugs: slugs,
-        duration_minutes: slugs.length ? totalMinutes : 0,
-        appointment_date: '',
-        appointment_time: '',
-        start: '',
-      };
-    });
+
+    const slugs = form.service_slugs.includes(srv.slug)
+      ? form.service_slugs.filter((slug) => slug !== srv.slug)
+      : [...form.service_slugs, srv.slug];
+    const bySlug = new Map((catalog?.services ?? []).map((s) => [s.slug, s]));
+    const totalMinutes = slugs.reduce((sum, slug) => {
+      const entry = bySlug.get(slug);
+      return sum + (entry?.duration_minutes ?? 0) + (entry?.buffer_minutes ?? 0);
+    }, 0);
+
+    setForm((prev) => ({
+      ...prev,
+      service_slugs: slugs,
+      duration_minutes: slugs.length ? totalMinutes : 0,
+      appointment_date: '',
+      appointment_time: '',
+      start: '',
+      accepted_total_price_egp: null,
+    }));
+    setPriceChangedWarning(false);
     setError(null);
+
+    if (slugs.length > 0 && form.doctor_slug) {
+      setQuoteLoading(true);
+      try {
+        const quote = await fetchBookingPriceQuote(form.doctor_slug, slugs);
+        setPriceQuote(quote);
+        if (quote.total_price_egp !== null && quote.total_price_egp !== undefined) {
+          setForm((prev) => ({ ...prev, accepted_total_price_egp: quote.total_price_egp ?? null }));
+        }
+      } catch (e) {
+        console.error('Failed to fetch quote:', e);
+      } finally {
+        setQuoteLoading(false);
+      }
+    } else {
+      setPriceQuote(null);
+    }
   };
 
   const handleSelectSlot = (slot: { start: string; label: string }) => {
@@ -270,7 +323,17 @@ export default function Booking() {
     setError(null);
   };
 
-  const canProceedStep1 = Boolean(form.doctor_slug && form.service_slugs.length > 0 && form.duration_minutes > 0);
+  const hasUnsetPrice = form.service_slugs.some(
+    (slug) => doctorPrices[slug] === null || (doctorPrices[slug] === undefined && catalog?.services.find((s) => s.slug === slug)?.price_egp === null),
+  );
+  const canProceedStep1 = Boolean(
+    form.doctor_slug &&
+    form.service_slugs.length > 0 &&
+    form.duration_minutes > 0 &&
+    !hasUnsetPrice &&
+    priceQuote?.total_price_egp !== null &&
+    priceQuote?.total_price_egp !== undefined,
+  );
   const canProceedStep2 = Boolean(form.appointment_date && form.start);
   const canSubmit = validatePatientContact({
     fullName: form.full_name,
@@ -317,6 +380,7 @@ export default function Booking() {
           phone: form.phone,
           email: form.email.trim() ? form.email.trim() : null,
           notes: form.notes.trim() ? form.notes.trim() : null,
+          acceptedTotalPriceEgp: form.accepted_total_price_egp,
         },
         book: bookAppointment,
         send: sendBookingWebhook,
@@ -329,9 +393,32 @@ export default function Booking() {
       });
 
       if (!outcome.confirmed) {
+        if (outcome.priceChanged) {
+          setPriceChangedWarning(true);
+          setForm((prev) => ({
+            ...prev,
+            accepted_total_price_egp: outcome.freshTotalPriceEgp ?? null,
+          }));
+          setPriceQuote({
+            ok: true,
+            code: null,
+            items: outcome.freshItems,
+            total_price_egp: outcome.freshTotalPriceEgp,
+          });
+          setError(bilingual(
+            language,
+            `تغيرت أسعار الخدمات المختارة. السعر الإجمالي الجديد: ${outcome.freshTotalPriceEgp ?? 0} ج.م. اضغط تأكيد للمتابعة بالتسعيرة الجديدة.`,
+            `The price of the selected services has changed. New total: ${outcome.freshTotalPriceEgp ?? 0} EGP. Click confirm again to book with the updated price.`,
+          ));
+          setSubmitting(false);
+          return;
+        }
         setError(bookingCodeMessage(outcome.code, language));
+        setSubmitting(false);
         return;
       }
+
+      setConfirmedPriceEgp(outcome.totalPriceEgp ?? form.accepted_total_price_egp);
 
       // Reservation confirmed immediately! Show success without waiting for
       // the webhook event (the followup resolves independently whenever it
@@ -405,6 +492,16 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                 <span className="text-neutral-500">{bilingual(language, 'الوقت (توقيت القاهرة)', 'Time (Cairo Time)')}:</span>
                 <span className="font-semibold text-neutral-900">{form.appointment_time}</span>
               </div>
+              {confirmedPriceEgp !== null && (
+                <div className="flex justify-between border-b border-neutral-200/60 pb-2">
+                  <span className="text-neutral-500">{bilingual(language, 'السعر الإجمالي', 'Total Price')}:</span>
+                  <span className="font-semibold text-neutral-900">
+                    {confirmedPriceEgp === 0
+                      ? bilingual(language, 'مجاناً', 'Free (0 EGP)')
+                      : `${confirmedPriceEgp} ${bilingual(language, 'ج.م', 'EGP')}`}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-neutral-500">{bilingual(language, 'اسم المريض', 'Patient Name')}:</span>
                 <span className="font-semibold text-neutral-900">{form.full_name}</span>
@@ -646,17 +743,22 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                           s.duration_minutes > 0 &&
                           s.buffer_minutes !== null &&
                           s.buffer_minutes >= 0;
+                        const effectivePrice = doctorPrices[s.slug] !== undefined
+                          ? doctorPrices[s.slug]
+                          : (s.price_egp ?? null);
+                        const isPriced = effectivePrice !== null;
+                        const isBookable = hasDurationAndBuffer && isPriced;
                         const isSelected = form.service_slugs.includes(s.slug);
 
                         return (
                           <button
                             key={s.slug}
                             type="button"
-                            disabled={!hasDurationAndBuffer}
+                            disabled={!isBookable}
                             onClick={() => handleToggleService(s)}
                             aria-pressed={isSelected}
                             className={`text-left rtl:text-right p-4 rounded-xl border-2 transition-all duration-200 flex flex-col justify-between ${
-                              !hasDurationAndBuffer
+                              !isBookable
                                 ? 'border-neutral-200 bg-neutral-100 opacity-60 cursor-not-allowed'
                                 : isSelected
                                   ? 'border-primary-500 bg-primary-50 ring-2 ring-primary-500/20'
@@ -664,9 +766,18 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                             }`}
                           >
                             <div>
-                              <p className="font-semibold text-sm text-neutral-900">
-                                {english ? s.name_en : s.name_ar}
-                              </p>
+                              <div className="flex justify-between items-start gap-2">
+                                <p className="font-semibold text-sm text-neutral-900">
+                                  {english ? s.name_en : s.name_ar}
+                                </p>
+                                {isPriced && (
+                                  <span className="text-xs font-bold text-primary-700 bg-primary-100/70 px-2 py-0.5 rounded-full shrink-0">
+                                    {effectivePrice === 0
+                                      ? bilingual(language, 'مجاناً', 'Free')
+                                      : `${effectivePrice} ${bilingual(language, 'ج.م', 'EGP')}`}
+                                  </span>
+                                )}
+                              </div>
                               {hasDurationAndBuffer ? (
                                 <p className="text-xs text-neutral-500 mt-1 flex items-center gap-1">
                                   <Clock className="w-3.5 h-3.5 text-primary-500" />
@@ -681,6 +792,15 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                                   )}
                                 </p>
                               )}
+                              {!isPriced && hasDurationAndBuffer && (
+                                <p className="text-xs text-amber-700 font-medium mt-1">
+                                  {bilingual(
+                                    language,
+                                    'غير متاح للحجز الإلكتروني (السعر غير محدد؛ تواصل مع العيادة)',
+                                    'Not bookable online (price unset; contact clinic)',
+                                  )}
+                                </p>
+                              )}
                             </div>
                           </button>
                         );
@@ -688,6 +808,21 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     </div>
                   )}
                 </div>
+
+                {priceQuote && form.service_slugs.length > 0 && (
+                  <div className="p-4 rounded-xl bg-primary-50 border border-primary-200 flex justify-between items-center text-sm animate-fade-in">
+                    <span className="font-semibold text-primary-900">
+                      {bilingual(language, 'إجمالي الأسعار للخدمات المختارة:', 'Total for the selected services:')}
+                    </span>
+                    <span className="font-bold text-primary-800 text-base">
+                      {priceQuote.total_price_egp === null
+                        ? bilingual(language, 'غير محدد (تواصل مع العيادة)', 'Unset (Contact clinic)')
+                        : priceQuote.total_price_egp === 0
+                          ? bilingual(language, 'مجاناً (٠ ج.م)', 'Free (0 EGP)')
+                          : `${priceQuote.total_price_egp} ${bilingual(language, 'ج.م', 'EGP')}`}
+                    </span>
+                  </div>
+                )}
 
                 <button
                   type="button"
@@ -902,6 +1037,21 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   />
                 </div>
 
+                {priceChangedWarning && (
+                  <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-900 animate-fade-in">
+                    <p className="font-semibold mb-1">
+                      {bilingual(language, 'تنبيه: تغير سعر الحجز', 'Notice: Booking Price Updated')}
+                    </p>
+                    <p className="text-xs text-amber-800">
+                      {bilingual(
+                        language,
+                        'تم تحديث التسعيرة للخدمات المختارة. يرجى مراجعة المبلغ الإجمالي أدناه وإعادة تأكيد الحجز.',
+                        'The pricing for your selected services has been updated. Please review the total below and reconfirm your booking.',
+                      )}
+                    </p>
+                  </div>
+                )}
+
                 {/* Booking Summary Box */}
                 <div className="bg-neutral-50 rounded-2xl p-4 text-sm space-y-2 border border-neutral-200">
                   <p className="font-semibold text-neutral-900 mb-2 border-b border-neutral-200/60 pb-1.5">
@@ -925,6 +1075,16 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     <span>{bilingual(language, 'الوقت (توقيت القاهرة)', 'Time (Cairo Time)')}</span>
                     <span className="font-medium text-neutral-900">{form.appointment_time}</span>
                   </div>
+                  {priceQuote && priceQuote.total_price_egp !== null && (
+                    <div className="flex justify-between text-neutral-600 border-t border-neutral-200/60 pt-1.5 mt-2">
+                      <span className="font-semibold text-neutral-900">{bilingual(language, 'السعر الإجمالي', 'Total Price')}</span>
+                      <span className="font-bold text-primary-700">
+                        {priceQuote.total_price_egp === 0
+                          ? bilingual(language, 'مجاناً', 'Free (0 EGP)')
+                          : `${priceQuote.total_price_egp} ${bilingual(language, 'ج.م', 'EGP')}`}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-3 pt-2">
@@ -946,6 +1106,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                         <Loader2 className="w-5 h-5 animate-spin" />
                         {bilingual(language, 'جارٍ الحجز والتأكيد...', 'Reserving & Confirming...')}
                       </>
+                    ) : priceChangedWarning ? (
+                      bilingual(language, 'تأكيد الحجز بالسعر الجديد', 'Confirm at New Price')
                     ) : (
                       <>
                         <CheckCircle2 className="w-5 h-5" />

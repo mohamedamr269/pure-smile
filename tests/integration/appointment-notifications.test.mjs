@@ -120,8 +120,9 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
   const SPAN = 40; // fixture service duration (30) + fixture buffer (10)
 
   const RUN_TAG = crypto.randomBytes(6).toString('hex');
-  const PHONE_PREFIX =
-    `+2012${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
+  // Keep every generated phone a valid 12-digit E.164 Egypt number
+  // (+20 plus ten national digits) while retaining a per-run prefix.
+  const PHONE_PREFIX = `+2012${String(Date.now() % 100_000).padStart(5, '0')}`;
   const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
   const STAFF_EMAIL = `notify-staff-${RUN_TAG}@clinic-test.local`;
 
@@ -131,7 +132,7 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
 
   const snapshotState = async () => {
     const [svc, elig, weekly] = await Promise.all([
-      service.from('services').select('slug, duration_minutes, buffer_minutes').eq('slug', SERVICE).maybeSingle(),
+      service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp').eq('slug', SERVICE).maybeSingle(),
       service.from('doctor_services').select('*').eq('doctor_slug', DOCTOR),
       service.from('doctor_weekly_hours').select('*').eq('doctor_slug', DOCTOR),
     ]);
@@ -202,6 +203,7 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
       .update({
         duration_minutes: original ? original.duration_minutes : null,
         buffer_minutes: original ? original.buffer_minutes : null,
+        price_egp: original ? original.price_egp : null,
       })
       .eq('slug', SERVICE);
     assert.ifError(upd.error);
@@ -297,8 +299,9 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
     });
     assert.ifError(signInError);
 
-    // Fixture service values (explicit duration AND buffer, never assumed).
-    const up = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10 }).eq('slug', SERVICE);
+    // Fixture service values (explicit duration, buffer, and a free price;
+    // online booking now intentionally refuses an unset price).
+    const up = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10, price_egp: 0 }).eq('slug', SERVICE);
     assert.ifError(up.error);
     const elig = await service.from('doctor_services').upsert(
       { doctor_slug: DOCTOR, service_slug: SERVICE },

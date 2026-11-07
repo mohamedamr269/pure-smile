@@ -59,7 +59,7 @@ const DOCTOR_FIELDS = [...DOCTOR_CREATE_FIELDS];
 const SERVICE_PATCH_FIELDS = [
   'name_ar', 'name_en', 'description_ar', 'description_en',
   'duration_minutes', 'buffer_minutes', 'pain_level', 'icon', 'image_url',
-  'is_active',
+  'is_active', 'price_egp',
 ];
 const SERVICE_CREATE_FIELDS = ['slug', ...SERVICE_PATCH_FIELDS];
 const SERVICE_FIELDS = [...SERVICE_CREATE_FIELDS];
@@ -68,6 +68,7 @@ const PAIN_LEVELS = ['painless', 'mild', 'moderate'];
 // Eligibility pair list projection per doctor.
 const DOCTOR_SERVICE_FIELDS = [
   'service_slug', 'service_name_ar', 'service_name_en', 'service_is_active',
+  'service_price_egp', 'override_price_egp', 'price_egp', 'price_source',
 ];
 
 // Recurring weekly availability rows.
@@ -392,17 +393,30 @@ function validateServicePatch(body, isCreate) {
     if (typeof body.is_active !== 'boolean') throw new ApiError('invalid_is_active', 422);
     patch.is_active = body.is_active;
   }
+  if (Object.hasOwn(body, 'price_egp')) {
+    const raw = body.price_egp;
+    if (raw !== null && (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0)) {
+      throw new ApiError('invalid_price', 422);
+    }
+    patch.price_egp = raw;
+  }
   return patch;
 }
 
-// Exactly {doctor, service} — both valid slugs.
+// Exactly {doctor, service, optional price_egp} — both valid slugs.
 function validateDoctorServiceBody(body) {
+  const allowed = ['doctor', 'service', 'price_egp'];
   const keys = Object.keys(body);
-  if (keys.length !== 2
-      || !Object.hasOwn(body, 'doctor') || !Object.hasOwn(body, 'service')) {
+  if (!Object.hasOwn(body, 'doctor') || !Object.hasOwn(body, 'service') || keys.some((k) => !allowed.includes(k))) {
     throw new ApiError('invalid_body', 400);
   }
-  return { doctor: requireSlug(body.doctor), service: requireSlug(body.service) };
+  let price = null;
+  if (Object.hasOwn(body, 'price_egp') && body.price_egp !== null) {
+    const n = Number(body.price_egp);
+    if (!Number.isFinite(n) || n < 0) throw new ApiError('invalid_price', 422);
+    price = n;
+  }
+  return { doctor: requireSlug(body.doctor), service: requireSlug(body.service), price_egp: price };
 }
 
 // Exactly {weekday, starts_at_local, ends_at_local}.
@@ -730,20 +744,48 @@ export function makeHandler(deps = {}) {
           }
           if (req.method === 'POST') {
             const body = validateDoctorServiceBody(await readBody(req));
-            const result = await rpc('admin_add_doctor_service',
-              { p_doctor: body.doctor, p_service: body.service }, token);
+            const rpcArgs = { p_doctor: body.doctor, p_service: body.service };
+            if (body.price_egp !== null) rpcArgs.p_price_egp = body.price_egp;
+            const result = await rpc('admin_add_doctor_service', rpcArgs, token);
             verdict(result);
             return send({ data: { doctor: body.doctor, service: body.service } }, 201);
           }
           throw new ApiError('method_not_allowed', 405);
         }
-        if (rest.length === 2 && req.method === 'DELETE') {
+        if (rest.length === 2) {
           const doctor = requireSlug(rest[0]);
           const service = requireSlug(rest[1]);
-          const result = await rpc('admin_delete_doctor_service',
-            { p_doctor: doctor, p_service: service }, token);
-          verdict(result);
-          return send({ data: { doctor, service, deleted: result.deleted === true } });
+          if (req.method === 'DELETE') {
+            const result = await rpc('admin_delete_doctor_service',
+              { p_doctor: doctor, p_service: service }, token);
+            verdict(result);
+            return send({ data: { doctor, service, deleted: result.deleted === true } });
+          }
+          if (req.method === 'PATCH') {
+            const raw = await readBody(req);
+            const keys = Object.keys(raw);
+            if (keys.length === 0 || keys.some((k) => k !== 'price_egp')) {
+              throw new ApiError('unknown_field', 400);
+            }
+            if (raw.price_egp !== null && (typeof raw.price_egp !== 'number' || !Number.isFinite(raw.price_egp) || raw.price_egp < 0)) {
+              throw new ApiError('invalid_price', 422);
+            }
+            const result = await rpc('admin_update_doctor_service', {
+              p_doctor: doctor,
+              p_service: service,
+              p_patch: { price_egp: raw.price_egp },
+            }, token);
+            verdict(result);
+            return send({
+              data: {
+                doctor,
+                service,
+                row: narrow(result.row, DOCTOR_SERVICE_FIELDS),
+                changes: result.changes ?? [],
+              },
+            });
+          }
+          throw new ApiError('method_not_allowed', 405);
         }
         throw new ApiError('method_not_allowed', 405);
       }
