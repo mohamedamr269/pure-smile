@@ -22,6 +22,7 @@ import {
   DollarSign,
   ClipboardList,
   Activity,
+  LayoutDashboard,
 } from 'lucide-react';
 import { supabase, isDemoMode } from '../lib/supabase';
 import { useLanguage, bilingual } from '../lib/language-context';
@@ -30,6 +31,7 @@ import StaffAppointmentWorkflow, { type StaffAppointment } from '../components/S
 import StaffAppointmentDetail from '../components/StaffAppointmentDetail';
 import AdminFinancePanel from '../components/AdminFinancePanel';
 import StaffPatientCrmPanel from '../components/StaffPatientCrmPanel';
+import StaffReceptionDashboard from '../components/StaffReceptionDashboard';
 import StaffWaitlistPanel from '../components/StaffWaitlistPanel';
 import AdminAnalyticsPanel from '../components/AdminAnalyticsPanel';
 import PatientRecordMatchCandidates from '../components/PatientRecordMatchCandidates';
@@ -159,7 +161,7 @@ export default function Staff() {
   const [loginError, setLoginError] = useState<string | null>(null);
 
   // Tab navigation
-  const [currentTab, setCurrentTab] = useState<'appointments' | 'patients' | 'waitlist' | 'doctors' | 'weekly' | 'exceptions' | 'services' | 'finance' | 'analytics'>('appointments');
+  const [currentTab, setCurrentTab] = useState<'dashboard' | 'appointments' | 'patients' | 'waitlist' | 'doctors' | 'weekly' | 'exceptions' | 'services' | 'finance' | 'analytics'>('appointments');
 
   // Shared clinic state
   const [doctors, setDoctors] = useState<DoctorRow[]>([]);
@@ -947,8 +949,10 @@ export default function Staff() {
   };
 
   // Both staff roles share appointment and patient workflows. A receptionist
-  // is redirected away from administration tabs even if role state changes.
-  const activeTab: typeof currentTab = isAdmin || currentTab === 'appointments' || currentTab === 'patients' || currentTab === 'waitlist' ? currentTab : 'appointments';
+  // is redirected away from administration tabs even if role state changes;
+  // the operational dashboard tab (issue #88) is staff-shared like the
+  // roster, and the administrator keeps their analytics/finance tabs.
+  const activeTab: typeof currentTab = isAdmin || currentTab === 'dashboard' || currentTab === 'appointments' || currentTab === 'patients' || currentTab === 'waitlist' ? currentTab : 'appointments';
 
   const rosterTotalPagesLabel = rosterTotalPages(roster.total, STAFF_ROSTER_PAGE_SIZE);
 
@@ -1181,6 +1185,7 @@ export default function Staff() {
                 hiding controls here never replaces it). */}
             <div className="flex border-b border-neutral-200 bg-white rounded-t-2xl px-4 overflow-x-auto">
               {[
+                { id: 'dashboard', labelAr: 'لوحة الاستقبال التشغيلية', labelEn: 'Reception Dashboard', icon: LayoutDashboard, adminOnly: false },
                 { id: 'appointments', labelAr: 'المواعيد والحجوزات', labelEn: 'Appointments', icon: Calendar, adminOnly: false },
                 { id: 'patients', labelAr: 'سجلات المرضى', labelEn: 'Patient Records', icon: UserCheck, adminOnly: false },
                 { id: 'waitlist', labelAr: 'قائمة الانتظار', labelEn: 'Waitlist', icon: ClipboardList, adminOnly: false },
@@ -1664,6 +1669,12 @@ export default function Staff() {
                     }}
                   />
                 )}
+              </div>
+            )}
+
+            {activeTab === 'dashboard' && (
+              <div className="card p-6 rounded-t-none animate-fade-in">
+                <StaffReceptionDashboard />
               </div>
             )}
 
