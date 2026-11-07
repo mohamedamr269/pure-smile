@@ -8,11 +8,20 @@ import { BarChart, DonutChart, LineChart, type ChartSeries, type DonutSlice } fr
 
 // Distinct chart palettes: booked value always violet (saved snapshot money),
 // ledger amounts always emerald/rose/blue — never the same hue as booked.
-const COLOR_CONFIRMED = '#00a3f1';
-const COLOR_COMPLETED = '#10b98a';
-const COLOR_CANCELLED = '#f43f5e';
-const COLOR_PENDING = '#f59e0b';
 const COLOR_BOOKED = '#8b5cf6';
+const COLOR_LEDGER_REVENUE = '#10b98a';
+const COLOR_LEDGER_EXPENSE = '#f43f5e';
+const COLOR_LEDGER_NET = '#00a3f1';
+
+// One shared status color map (no positional copies).
+const STATUS_COLORS: Record<string, string> = {
+  confirmed: '#00a3f1',
+  completed: '#10b98a',
+  cancelled: '#f43f5e',
+  pending: '#f59e0b',
+};
+const STATUS_KEYS = ['confirmed', 'completed', 'cancelled', 'pending'] as const;
+type StatusKey = typeof STATUS_KEYS[number];
 
 export default function AdminAnalyticsPanel() {
   const { language } = useLanguage();
@@ -77,6 +86,10 @@ export default function AdminAnalyticsPanel() {
     pending: bilingual(language, 'قيد الانتظار', 'Pending'),
   }[key] ?? key);
 
+  // Top-clamp helper for wide categorical charts: both the bars and the
+  // exact-value table read the same slice, and the caption says "top N".
+  const topRows = <Row extends { service_slug: string }>(rows: Row[]): Row[] => rows.slice(0, 12);
+
   return <div className="space-y-5" data-testid="admin-analytics-panel">
     <header><h3 className="font-bold text-lg">{bilingual(language, 'تحليلات العيادة والتقارير', 'Clinic analytics and reports')}</h3><p className="text-xs text-neutral-500">{bilingual(language, 'الرسوم البيانية تفعل الفلاتر: نطاق تاريخ القاهرة، الطبيب، الخدمة، وحالة الحجز. القيمة المحفوظة للحجوزات تُقرأ من أسعار وقت الحجز المحفوظة فقط، بينما الإيرادات والمصروفات والصافي تُقرأ من قيود الدفتر المسجلة فقط.', 'Charts respond to the filters: Cairo date range, doctor, service, and appointment status. Booked value reads only the saved appointment-time price snapshots, while revenue, expenses, and net read only from the recorded finance ledger.')}</p></header>
     <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 rounded-xl border border-neutral-200 p-4">
@@ -109,11 +122,11 @@ export default function AdminAnalyticsPanel() {
           <p className="text-xs text-neutral-500 mb-2">{bilingual(language, 'يتفاعل مع كل الفلاتر.', 'Responds to every filter.')}</p>
           <LineChart
             categories={report.charts.daily_volume.map((day) => day.date)}
-            series={['confirmed', 'completed', 'cancelled', 'pending'].map((key, index): ChartSeries => ({
+            series={STATUS_KEYS.map((key: StatusKey): ChartSeries => ({
               key,
               label: statusLabel(key),
-              color: [COLOR_CONFIRMED, COLOR_COMPLETED, COLOR_CANCELLED, COLOR_PENDING][index],
-              values: report.charts.daily_volume.map((day) => Number(day[key as keyof typeof day] ?? 0)),
+              color: STATUS_COLORS[key],
+              values: report.charts.daily_volume.map((day) => Number(day[key] ?? 0)),
             }))}
             formatValue={count}
             tableCaption={bilingual(language, 'قيم دقيقة — حجم الحجوزات اليومي', 'Exact values — daily appointment volume')}
@@ -128,7 +141,7 @@ export default function AdminAnalyticsPanel() {
               key,
               label: statusLabel(key),
               value: Number(value),
-              color: { confirmed: COLOR_CONFIRMED, completed: COLOR_COMPLETED, cancelled: COLOR_CANCELLED, pending: COLOR_PENDING }[key] ?? '#9ca3af',
+              color: STATUS_COLORS[key] ?? '#9ca3af',
             }))}
             formatValue={count}
             tableCaption={bilingual(language, 'قيم دقيقة — توزيع الحالات', 'Exact values — status breakdown')}
@@ -137,7 +150,7 @@ export default function AdminAnalyticsPanel() {
         </section>
         <section className="border border-neutral-200 rounded-xl p-4">
           <h4 className="font-semibold text-sm mb-1">{bilingual(language, 'القيمة المحفوظة للحجوزات يومياً', 'Saved booked value per day')}</h4>
-          <p className="text-xs text-amber-700 mb-2">{bilingual(language, 'مجموع أسعار وقت الحجز المحفوظة — مختلف عن القيود المسجلة في الدفتر.', 'Sum of saved booking-time prices — distinct from recorded ledger amounts.')}</p>
+          <p className="text-xs text-amber-700 mb-2">{bilingual(language, 'مجموع أسعار وقت الحجز المحفوظة — مختلف عن القيود المسجلة في الدفتر؛ الزيارة المطابقة تُحتسب بقيمتها الكاملة المحفوظة.', 'Sum of saved booking-time prices — distinct from recorded ledger amounts; a matching visit contributes its full saved visit total.')}</p>
           <LineChart
             categories={report.charts.booked_value_daily.map((day) => day.date)}
             series={[{ key: 'booked_total', label: bilingual(language, 'القيمة المحفوظة', 'Saved booked value'), color: COLOR_BOOKED, values: report.charts.booked_value_daily.map((day) => day.booked_total) }]}
@@ -166,8 +179,8 @@ export default function AdminAnalyticsPanel() {
           <BarChart
             categories={report.charts.doctor_performance.map((doctorRow) => language === 'ar' ? doctorRow.doctor_name_ar : doctorRow.doctor_name_en)}
             series={[
-              { key: 'appointment_count', label: bilingual(language, 'المواعيد', 'Appointments'), color: COLOR_CONFIRMED, values: report.charts.doctor_performance.map((doctorRow) => doctorRow.appointment_count) },
-              { key: 'completed_count', label: bilingual(language, 'الزيارات المكتملة', 'Completed visits'), color: COLOR_COMPLETED, values: report.charts.doctor_performance.map((doctorRow) => doctorRow.completed_count) },
+              { key: 'appointment_count', label: bilingual(language, 'المواعيد', 'Appointments'), color: STATUS_COLORS.confirmed, values: report.charts.doctor_performance.map((doctorRow) => doctorRow.appointment_count) },
+              { key: 'completed_count', label: bilingual(language, 'الزيارات المكتملة', 'Completed visits'), color: STATUS_COLORS.completed, values: report.charts.doctor_performance.map((doctorRow) => doctorRow.completed_count) },
             ]}
             formatValue={count}
             tableCaption={bilingual(language, 'قيم دقيقة — أداء الأطباء', 'Exact values — doctor performance')}
@@ -178,10 +191,10 @@ export default function AdminAnalyticsPanel() {
           <h4 className="font-semibold text-sm mb-1">{bilingual(language, 'الخدمات المطلوبة', 'Requested service volume')}</h4>
           <p className="text-xs text-neutral-500 mb-2">{bilingual(language, 'يتفاعل مع كل الفلاتر.', 'Responds to every filter.')}</p>
           <BarChart
-            categories={report.service_volumes.slice(0, 12).map((serviceRow) => language === 'ar' ? serviceRow.service_name_ar : serviceRow.service_name_en)}
-            series={[{ key: 'volume', label: bilingual(language, 'عدد الطلبات', 'Requested volume'), color: COLOR_CONFIRMED, values: report.service_volumes.slice(0, 12).map((serviceRow) => serviceRow.volume) }]}
+            categories={topRows(report.service_volumes).map((serviceRow) => language === 'ar' ? serviceRow.service_name_ar : serviceRow.service_name_en)}
+            series={[{ key: 'volume', label: bilingual(language, 'عدد الطلبات', 'Requested volume'), color: STATUS_COLORS.confirmed, values: topRows(report.service_volumes).map((serviceRow) => serviceRow.volume) }]}
             formatValue={countCompact}
-            tableCaption={bilingual(language, 'قيم دقيقة — الخدمات المطلوبة', 'Exact values — requested service volume')}
+            tableCaption={bilingual(language, 'قيم دقيقة — أعلى 12 خدمة مطلوبة', 'Exact values — top 12 requested services')}
             ariaLabel={bilingual(language, 'رسم أعمدة: الخدمات المطلوبة', 'Bar chart: requested service volume')}
           />
         </section>
@@ -189,10 +202,10 @@ export default function AdminAnalyticsPanel() {
           <h4 className="font-semibold text-sm mb-1">{bilingual(language, 'القيمة المحفوظة حسب الخدمة', 'Saved booked value by service')}</h4>
           <p className="text-xs text-amber-700 mb-2">{bilingual(language, 'من أسعار بنود وقت الحجز المحفوظة (الإصدار #85).', 'From saved appointment-service line-item prices (issue #85).')}</p>
           <BarChart
-            categories={report.charts.service_booked_value.slice(0, 12).map((serviceRow) => language === 'ar' ? serviceRow.service_name_ar : serviceRow.service_name_en)}
-            series={[{ key: 'booked_total', label: bilingual(language, 'القيمة المحفوظة', 'Saved booked value'), color: COLOR_BOOKED, values: report.charts.service_booked_value.slice(0, 12).map((serviceRow) => serviceRow.booked_total) }]}
+            categories={topRows(report.charts.service_booked_value).map((serviceRow) => language === 'ar' ? serviceRow.service_name_ar : serviceRow.service_name_en)}
+            series={[{ key: 'booked_total', label: bilingual(language, 'القيمة المحفوظة', 'Saved booked value'), color: COLOR_BOOKED, values: topRows(report.charts.service_booked_value).map((serviceRow) => serviceRow.booked_total) }]}
             formatValue={moneyCompact}
-            tableCaption={bilingual(language, 'قيم دقيقة — القيمة المحفوظة حسب الخدمة', 'Exact values — saved booked value by service')}
+            tableCaption={bilingual(language, 'قيم دقيقة — أعلى 12 خدمة بالقيمة المحفوظة', 'Exact values — top 12 services by saved booked value')}
             ariaLabel={bilingual(language, 'رسم أعمدة: القيمة المحفوظة حسب الخدمة', 'Bar chart: saved booked value by service')}
           />
         </section>
@@ -202,9 +215,9 @@ export default function AdminAnalyticsPanel() {
           <BarChart
             categories={report.finance.monthly_ledger.map((month) => month.month)}
             series={[
-              { key: 'revenue', label: bilingual(language, 'الإيراد المسجل', 'Recorded revenue'), color: COLOR_COMPLETED, values: report.finance.monthly_ledger.map((month) => month.revenue) },
-              { key: 'expenses', label: bilingual(language, 'المصروف المسجل', 'Recorded expenses'), color: COLOR_CANCELLED, values: report.finance.monthly_ledger.map((month) => month.expenses) },
-              { key: 'net', label: bilingual(language, 'الصافي المسجل', 'Recorded net'), color: COLOR_CONFIRMED, values: report.finance.monthly_ledger.map((month) => month.net) },
+              { key: 'revenue', label: bilingual(language, 'الإيراد المسجل', 'Recorded revenue'), color: COLOR_LEDGER_REVENUE, values: report.finance.monthly_ledger.map((month) => month.revenue) },
+              { key: 'expenses', label: bilingual(language, 'المصروف المسجل', 'Recorded expenses'), color: COLOR_LEDGER_EXPENSE, values: report.finance.monthly_ledger.map((month) => month.expenses) },
+              { key: 'net', label: bilingual(language, 'الصافي المسجل', 'Recorded net'), color: COLOR_LEDGER_NET, values: report.finance.monthly_ledger.map((month) => month.net) },
             ]}
             formatValue={moneyCompact}
             tableCaption={bilingual(language, 'قيم دقيقة — الدفتر الشهري', 'Exact values — monthly ledger')}
@@ -218,7 +231,7 @@ export default function AdminAnalyticsPanel() {
         <p className="mb-2 text-xs text-emerald-700">{bilingual(language, 'يعكس القيود المسجلة فقط؛ لا يُستنتج من أسعار الحجز المحفوظة.', 'Reflected recorded entries only; never inferred from the saved booking prices.')}</p>
         <div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr><th>{bilingual(language, 'التاريخ', 'Date')}</th><th>{bilingual(language, 'الإيراد', 'Revenue')}</th><th>{bilingual(language, 'المصروف', 'Expenses')}</th><th>{bilingual(language, 'الصافي', 'Net')}</th></tr></thead><tbody>{report.finance.daily_ledger.map((item) => <tr key={item.date}><td>{item.date}</td><td>{money(item.revenue)}</td><td>{money(item.expenses)}</td><td>{money(item.net)}</td></tr>)}</tbody></table></div>
       </section>
-      <p className="text-xs text-neutral-500">{report.charts.filter_note ?? ''}</p>
+      <p className="text-xs text-neutral-500">{bilingual(language, 'القيمة المحفوظة للحجوزات تتبع كل الفلاتر؛ قيود الدفتر تتبع نطاق التاريخ فقط.', 'Booked value follows every filter; ledger entries follow the date range only.')}</p>
     </>}
   </div>;
 }

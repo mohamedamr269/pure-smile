@@ -132,9 +132,11 @@ function ExactValuesTable({
 }
 
 function tooltipRows(series: ChartSeries[], index: number): Array<{ key: string; label: string; color: string; value: number }> {
-  return series
-    .map((item) => ({ key: item.key, label: item.label, color: item.color, value: item.values[index] ?? 0 }))
-    .filter((row) => row.value !== 0 || series.length > 1);
+  const rows = series
+    .map((item) => ({ key: item.key, label: item.label, color: item.color, value: item.values[index] ?? 0 }));
+  // Multi-series charts hide zero rows to stay readable; a single-series
+  // chart always shows its value, even when it is zero (an unpriced day).
+  return series.length > 1 ? rows.filter((row) => row.value !== 0) : rows;
 }
 
 function categoryAriaLabel(category: string, series: ChartSeries[], index: number, formatValue: ValueFormat): string {
@@ -149,6 +151,11 @@ function scaleMax(series: ChartSeries[]): number {
   const magnitude = 10 ** Math.floor(Math.log10(max));
   const top = Math.ceil(max / magnitude) * magnitude;
   return top > max ? top : top + magnitude;
+}
+
+// One shared default formatter (bilingual number style) for every chart.
+function defaultFormat(language: 'ar' | 'en'): ValueFormat {
+  return (value: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { maximumFractionDigits: 2 }).format(value);
 }
 
 const TICK_CHAR_LIMIT = 12;
@@ -177,7 +184,7 @@ export function BarChart({
   const { language } = useLanguage();
   const [hovered, setHovered] = useState<number | null>(null);
   const emptyMessageBilingual = emptyMessage ?? bilingual(language, 'لا توجد بيانات ضمن النطاق المحدد.', 'No data in the selected range.');
-  const valueFormat = formatValue ?? ((value: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { maximumFractionDigits: 2 }).format(value));
+  const valueFormat = formatValue ?? defaultFormat(language);
 
   if (categories.length === 0) return <EmptyState message={emptyMessageBilingual} />;
 
@@ -218,7 +225,7 @@ export function BarChart({
               <g
                 key={category}
                 tabIndex={0}
-                role="listitem"
+                role="group"
                 aria-label={categoryAriaLabel(category, series, index, valueFormat)}
                 onMouseEnter={() => setHovered(index)}
                 onMouseLeave={() => setHovered(null)}
@@ -279,7 +286,7 @@ export function LineChart({
   const { language } = useLanguage();
   const [hovered, setHovered] = useState<number | null>(null);
   const emptyMessageBilingual = emptyMessage ?? bilingual(language, 'لا توجد بيانات ضمن النطاق المحدد.', 'No data in the selected range.');
-  const valueFormat = formatValue ?? ((value: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { maximumFractionDigits: 2 }).format(value));
+  const valueFormat = formatValue ?? defaultFormat(language);
 
   if (categories.length === 0) return <EmptyState message={emptyMessageBilingual} />;
 
@@ -372,7 +379,7 @@ export function DonutChart({
   const [hovered, setHovered] = useState<string | null>(null);
   const total = slices.reduce((sum, slice) => sum + slice.value, 0);
   const emptyMessageBilingual = emptyMessage ?? bilingual(language, 'لا توجد بيانات ضمن النطاق المحدد.', 'No data in the selected range.');
-  const valueFormat = formatValue ?? ((value: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { maximumFractionDigits: 2 }).format(value));
+  const valueFormat = formatValue ?? defaultFormat(language);
 
   if (slices.length === 0 || total === 0) return <EmptyState message={emptyMessageBilingual} />;
 
@@ -388,11 +395,19 @@ export function DonutChart({
     <div>
       <Legend items={slices.map((slice) => ({ label: slice.label, color: slice.color }))} />
       <div className="relative flex items-center justify-center">
-        {hovered !== null && (
-          <div className="pointer-events-none absolute top-1 z-10 -translate-x-1/2 rounded-lg border border-neutral-200 bg-white/95 px-3 py-1.5 text-xs shadow-md" role="status">
-            <span className="text-neutral-600">{slices.find((slice) => slice.key === hovered)?.label}: </span>
-            <span className="font-semibold text-neutral-800">{valueFormat(slices.find((slice) => slice.key === hovered)?.value ?? 0)}</span>
-          </div>
+        {hovered !== null && slices.find((slice) => slice.key === hovered) !== undefined && (
+          <HoverTooltip
+            category={(slices.find((slice) => slice.key === hovered) as DonutSlice).label}
+            rows={[{
+              key: hovered,
+              label: bilingual(language, 'القيمة', 'Value'),
+              color: (slices.find((slice) => slice.key === hovered) as DonutSlice).color,
+              value: (slices.find((slice) => slice.key === hovered) as DonutSlice).value,
+            }]}
+            positionPct={50}
+            formatValue={valueFormat}
+            language={language}
+          />
         )}
         <svg viewBox="0 0 140 140" className="h-44 w-44" role="img" aria-label={ariaLabel}>
           {visible.map((arc) => (

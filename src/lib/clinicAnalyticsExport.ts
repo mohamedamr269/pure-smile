@@ -40,7 +40,7 @@ export function clinicAnalyticsExportRows(report: ClinicAnalytics, language: 'ar
     [ar ? 'مواعيد بدون سعر محفوظ' : 'Appointments without a saved price', report.booked_value.unpriced_appointments],
     [ar ? 'ملاحظة القيمة المحفوظة' : 'Booked value note', report.booked_value.note ?? ''],
     [],
-    [ar ? 'التاريخ' : 'Date', ar ? 'القيمة المحفوظة للحجوزات' : 'Saved booked value', ar ? 'مواعيد بدون سعر محفوظ' : 'Unsaved-priced visits'],
+    [ar ? 'التاريخ' : 'Date', ar ? 'القيمة المحفوظة للحجوزات' : 'Saved booked value', ar ? 'مواعيد بدون سعر محفوظ' : 'Unpriced visits'],
     ...report.charts.booked_value_daily.map((day) => [day.date, day.booked_total, day.unpriced_visits]),
     [],
     [ar ? 'الطبيب' : 'Doctor', ar ? 'عدد المواعيد' : 'Appointments', ar ? 'الزيارات المكتملة' : 'Completed visits', ar ? 'القيمة المحفوظة' : 'Saved booked value', ar ? 'بدون سعر محفوظ' : 'Unpriced'],
