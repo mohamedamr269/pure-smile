@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2, Save } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language-context';
+import { savedPriceEgpLabel } from '../lib/onlineBooking';
 import {
   addPatientAdminNote,
   addPatientContactLog,
@@ -122,6 +123,28 @@ export default function StaffPatientCrmPanel({ patientId }: { patientId: string 
             <strong>{appointment.appointment_date} · {appointment.appointment_time}</strong>
             <div>{language === 'ar' ? appointment.doctor_name_ar : appointment.doctor_name_en} · {appointment.status}</div>
             <div>{appointment.services.map((service) => language === 'ar' ? service.name_ar : service.name_en).join(bilingual(language, '، ', ', '))}</div>
+            {/* Issue #86: the saved booking-time amounts only. The dedicated
+                lines below carry the per-service snapshots and the visit total;
+                legacy unpriced visits show the explicit unpriced state and are
+                never re-quoted from today's catalog. Price display adds no
+                clinical data to the patient record. */}
+            <div data-testid="crm-visit-prices">
+              {appointment.services.map((service) => `${language === 'ar' ? service.name_ar : service.name_en}: ${savedPriceEgpLabel(service.price_egp, language)}`)
+                .join(bilingual(language, '، ', ', '))}
+            </div>
+            <div className="font-medium">
+              {bilingual(language, 'الإجمالي المحفوظ عند الحجز', 'Total saved at booking')}:{' '}
+              <span data-testid="crm-visit-total">{savedPriceEgpLabel(appointment.total_price_egp, language)}</span>
+            </div>
+            {appointment.total_price_egp == null && (
+              <div className="text-neutral-500" data-testid="crm-visit-unpriced-note">
+                {bilingual(
+                  language,
+                  'زيارة قبل تسجيل الأسعار — لا يُقدّر المبلغ من أسعار اليوم.',
+                  'Saved before service pricing existed — never estimated from current prices.',
+                )}
+              </div>
+            )}
             {appointment.booking_reference && <div>{bilingual(language, 'رقم الحجز', 'Booking ID')}: <code>{appointment.booking_reference}</code></div>}
           </li>)}
         </ul>
