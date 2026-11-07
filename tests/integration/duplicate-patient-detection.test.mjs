@@ -84,7 +84,7 @@ describeHelper('duplicate patient detection and safe reuse (issue #48) on isolat
 
   const snapshotState = async () => {
     const [services, elig, weekly] = await Promise.all([
-      service.from('services').select('slug, duration_minutes, buffer_minutes').in('slug', [SERVICE, SERVICE2]),
+      service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp').in('slug', [SERVICE, SERVICE2]),
       service.from('doctor_services').select('*').in('doctor_slug', [DOCTOR, DOCTOR2]),
       service.from('doctor_weekly_hours').select('*').in('doctor_slug', [DOCTOR, DOCTOR2]),
     ]);
@@ -144,9 +144,10 @@ describeHelper('duplicate patient detection and safe reuse (issue #48) on isolat
     });
     assert.ifError(signIn.error);
 
-    // Prepare fixture services with explicit durations and buffers
-    await service.from('services').update({ duration_minutes: 30, buffer_minutes: 15 }).eq('slug', SERVICE);
-    await service.from('services').update({ duration_minutes: 30, buffer_minutes: 15 }).eq('slug', SERVICE2);
+    // Prepare fixture services with explicit durations, buffers, and an
+    // effective price — the pricing migration refuses unpriced bookings.
+    await service.from('services').update({ duration_minutes: 30, buffer_minutes: 15, price_egp: 50 }).eq('slug', SERVICE);
+    await service.from('services').update({ duration_minutes: 30, buffer_minutes: 15, price_egp: 50 }).eq('slug', SERVICE2);
     for (const pair of [
       { doctor_slug: DOCTOR, service_slug: SERVICE },
       { doctor_slug: DOCTOR, service_slug: SERVICE2 },
@@ -184,10 +185,14 @@ describeHelper('duplicate patient detection and safe reuse (issue #48) on isolat
     }
 
     if (snapshot) {
-      // Restore service durations/buffers to pre-test values.
+      // Restore service durations/buffers/prices to pre-test values.
       for (const svcRow of snapshot.services ?? []) {
         await service.from('services')
-          .update({ duration_minutes: svcRow.duration_minutes, buffer_minutes: svcRow.buffer_minutes })
+          .update({
+            duration_minutes: svcRow.duration_minutes,
+            buffer_minutes: svcRow.buffer_minutes,
+            price_egp: svcRow.price_egp,
+          })
           .eq('slug', svcRow.slug);
       }
 

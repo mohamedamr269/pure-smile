@@ -75,7 +75,13 @@ const dbLoopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(DB_HOST);
 
 const supabaseConfigPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../supabase/config.toml');
 const supabaseConfig = readFileSync(supabaseConfigPath, 'utf8');
-const supabaseProjectId = supabaseConfig.match(/^project_id\s*=\s*"([^"]+)"/m)?.[1];
+// A disposable integration stack runs on non-default ports with its own
+// project id; the env file announces it via `SUPABASE_TEST_PROJECT_ID` / `SUPABASE_TEST_API_PORT` /
+// `SUPABASE_TEST_DB_PORT`; the config.toml values stay the default target
+// when the companion values are absent. The guard's loopback-only rule is
+// unchanged either way: a non-loopback host is still refused outright.
+const supabaseProjectId = process.env.SUPABASE_TEST_PROJECT_ID
+  ?? supabaseConfig.match(/^project_id\s*=\s*"([^"]+)"/m)?.[1];
 const configSectionPort = (section) => {
   const sectionStart = supabaseConfig.indexOf(`[${section}]`);
   if (sectionStart < 0) return null;
@@ -84,8 +90,10 @@ const configSectionPort = (section) => {
   const port = sectionText?.match(/^port\s*=\s*(\d+)/m)?.[1];
   return port ? Number(port) : null;
 };
-const supabaseApiPort = configSectionPort('api');
-const supabaseDbPort = configSectionPort('db');
+const supabaseApiPort = process.env.SUPABASE_TEST_API_PORT
+  ? Number(process.env.SUPABASE_TEST_API_PORT) : configSectionPort('api');
+const supabaseDbPort = process.env.SUPABASE_TEST_DB_PORT
+  ? Number(process.env.SUPABASE_TEST_DB_PORT) : configSectionPort('db');
 
 const tested = Boolean(URL && SERVICE_KEY && ANON_KEY) && loopback;
 
@@ -190,7 +198,7 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
 
   const snapshotState = async () => {
     const [services, elig, weekly] = await Promise.all([
-      service.from('services').select('slug, duration_minutes, buffer_minutes').in('slug', [SERVICE, SERVICE2]),
+      service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp').in('slug', [SERVICE, SERVICE2]),
       service.from('doctor_services').select('*').in('doctor_slug', [DOCTOR, DOCTOR2]),
       service.from('doctor_weekly_hours').select('*').in('doctor_slug', [DOCTOR, DOCTOR2]),
     ]);
@@ -269,6 +277,7 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
       .update({
         duration_minutes: original ? original.duration_minutes : null,
         buffer_minutes: original ? original.buffer_minutes : null,
+        price_egp: original ? original.price_egp : null,
       })
       .eq('slug', slug);
     assert.ifError(upd.error);
@@ -327,10 +336,11 @@ describeHelper('readable ids + patient overlap (issues #25/#26/#27) on isolated 
       assert.ifError(appSignInError);
     }
 
-    // Fixture values: explicit durations AND buffers (never assumed).
-    const up1 = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10 }).eq('slug', SERVICE);
+    // Fixture values: explicit durations, buffers, and an effective price
+    // (the pricing migration refuses unpriced bookings) — never assumed.
+    const up1 = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10, price_egp: 50 }).eq('slug', SERVICE);
     assert.ifError(up1.error);
-    const up2 = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 15 }).eq('slug', SERVICE2);
+    const up2 = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 15, price_egp: 65 }).eq('slug', SERVICE2);
     assert.ifError(up2.error);
 
     for (const pair of [

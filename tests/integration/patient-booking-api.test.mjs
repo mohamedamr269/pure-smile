@@ -56,9 +56,15 @@ const SERVICE = 'teeth-cleaning';
 
 // Per-run unique patient identities: the run-tagged phone prefix means the
 // patient records this suite creates (through the real booking RPC) are
-// trivially its own and are removed in after().
-const PHONE_PREFIX = '+20100';
-const phoneFor = (n) => `${PHONE_PREFIX}${n}${RUN_TAG.slice(0, 6)}`;
+// trivially its own and are removed in after(). RUN_TAG and the identity
+// tags are hexadecimal while the booking contact validator only accepts
+// 10-15 digits, so map both into per-run digit-only values.
+const digitsOnly = (hexish) => [...hexish].map((character) => {
+  const parsed = Number.parseInt(character, 16);
+  return Number.isFinite(parsed) ? String(parsed % 10) : '9';
+}).join('');
+const PHONE_PREFIX = `+20100${digitsOnly(RUN_TAG.slice(0, 6))}`;
+const phoneFor = (n) => `${PHONE_PREFIX}${digitsOnly(n)}`;
 
 const CAIRO_TZ = 'Africa/Cairo';
 const cairoToday = () =>
@@ -108,7 +114,7 @@ const suiteFixtureServiceSlugs = [];
 
 const snapshotState = async () => {
   const [svc, doctors, elig, weekly, exc] = await Promise.all([
-    service.from('services').select('slug, duration_minutes, buffer_minutes').eq('slug', SERVICE).maybeSingle(),
+    service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp').eq('slug', SERVICE).maybeSingle(),
     service.from('doctors').select('slug').eq('slug', DOCTOR).maybeSingle(),
     service.from('doctor_services').select('*').eq('doctor_slug', DOCTOR),
     service.from('doctor_weekly_hours').select('*').eq('doctor_slug', DOCTOR),
@@ -153,9 +159,10 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
       throw new Error(`fixture doctor '${DOCTOR}' missing on the local stack`);
     }
 
-    // Fixture schedule: explicitly configured duration AND buffer, eligibility
+    // Fixture schedule: explicitly configured duration, buffer AND effective
+    // price (the pricing migration refuses unpriced selections), eligibility
     // for the fixture doctor, and a full-day weekly window on every weekday.
-    const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10 }).eq('slug', SERVICE);
+    const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10, price_egp: 50 }).eq('slug', SERVICE);
     assert.ifError(upd.error);
     suiteFixtureServiceSlugs.push(SERVICE);
     const elig = await service.from('doctor_services').upsert(
@@ -257,6 +264,13 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
             .match({ doctor_slug: pair.doctor_slug, service_slug: pair.service_slug });
           assert.ifError(del.error);
         }
+        // Retained pre-existing pairs keep their exact prior price override.
+        for (const prior of snapshot?.eligibility ?? []) {
+          if (prior.price_egp === null || prior.price_egp === undefined) continue;
+          const upd = await service.from('doctor_services').update({ price_egp: prior.price_egp })
+            .match({ doctor_slug: prior.doctor_slug, service_slug: prior.service_slug });
+          assert.ifError(upd.error);
+        }
       });
       await track('fixture services', () => service
         .from('services')
@@ -264,11 +278,12 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
         .in('slug', suiteFixtureServiceSlugs.filter((s) => s !== SERVICE))
         .then((r) => { assert.ifError(r.error); }));
       if (snapshot?.serviceRow) {
-        await track('service duration/buffer', () => service
+        await track('service duration/buffer/price', () => service
           .from('services')
           .update({
             duration_minutes: snapshot.serviceRow.duration_minutes,
             buffer_minutes: snapshot.serviceRow.buffer_minutes,
+            price_egp: snapshot.serviceRow.price_egp,
           })
           .eq('slug', SERVICE)
           .then((r) => { assert.ifError(r.error); }));
@@ -457,6 +472,7 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
       'services', 'service_slug', 'service', 'service_l10n',
       'starts_at', 'local_date', 'local_time',
       'editable', 'cancellable',
+      'total_price_egp', // issue #86: the saved total is part of the self-service view
     ].sort(), 'the lookup response is the allowlisted self-service view');
     assert.equal('id' in appt, false, 'the appointment UUID never crosses the API');
     assert.ok(!JSON.stringify(lookup.body).includes('+20100'), 'no contact data');

@@ -164,10 +164,11 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     anonKey: process.env.VITE_SUPABASE_ANON_KEY,
   };
 
-  // Fixture constants: EXPLICIT duration and buffer approved for the
-  // isolated stack (never defaults, never coalesced).
+  // Fixture constants: EXPLICIT duration, buffer, and base EGP price
+  // approved for the isolated stack (never defaults, never coalesced).
   const DURATION_MINUTES = 30;
   const BUFFER_MINUTES = 10;
+  const BASE_PRICE_EGP = 50;
 
   // Window start/end are Cairo LOCAL times, exactly as the employee's
   // rendered Weekly-hours form stores them.
@@ -181,8 +182,10 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
   const DOCTOR_NAME = `Dr. Test ${RUN_TAG}`;
   const SERVICE = `svc-issue5-${RUN_TAG}`;
   const SERVICE_NAME = `Test Service ${RUN_TAG}`;
+  // Prefix stays ≤ 12 digits: FIXTURE_PHONE appends a 3-digit suffix and
+  // stored phones validate to 10-15 digits in total (contact validation).
   const PHONE_PREFIX =
-    `+2011${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
+    `+2011${String(Date.now() % 1_000_000).padStart(6, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
   const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
   const STAFF_EMAIL = `issue5-staff-${RUN_TAG}@clinic-test.local`;
   const PLAIN_EMAIL = `issue5-plain-${RUN_TAG}@clinic-test.local`;
@@ -362,9 +365,9 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
   const healthCheck = async () =>
     fetch(`${STACK_URL}/auth/v1/health`).then((r) => r.status);
 
-  // Each rendered service card contains the service slug, two number
-  // inputs (duration, buffer) and a Save button; located by walking up from
-  // its slug text — mirroring what a user visually scans.
+  // Each rendered service card contains the service slug, three number
+  // inputs (duration, buffer, base EGP price) and a Save button; located by
+  // walking up from its slug text — mirroring what a user visually scans.
   const findServiceCard = (browser, slug) => {
     const spans = [...browser.window.document.querySelectorAll('span')];
     const slugSpan = spans.find((s) => s.textContent.trim() === slug);
@@ -373,7 +376,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     while (node && node !== browser.window.document.body) {
       if (
         node.querySelectorAll
-        && node.querySelectorAll('input[type="number"]').length === 2
+        && node.querySelectorAll('input[type="number"]').length === 3
         && [...node.querySelectorAll('button')].some((button) => button.textContent.includes(DOCTOR_NAME))
       ) {
         return node;
@@ -602,11 +605,12 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
       'the card honestly reports the unset duration/buffer before the save',
     );
 
-    // Explicit values (30 / 10 fixture constants — never defaults), then
+    // Explicit values (30 / 10 / 50 fixture constants — never defaults), then
     // the card's own Save button.
     const numberInputs = [...card.querySelectorAll('input[type="number"]')];
     setValue(staffBrowser, numberInputs[0], String(DURATION_MINUTES));
     setValue(staffBrowser, numberInputs[1], String(BUFFER_MINUTES));
+    setValue(staffBrowser, numberInputs[2], String(BASE_PRICE_EGP));
     const saveService = [...card.querySelectorAll('button')]
       .find((button) => button.textContent.trim() === 'Save');
     assert.ok(saveService, 'the synthetic service card has its own Save button');

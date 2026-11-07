@@ -98,8 +98,10 @@ describeHelper('staff appointment roster (issue #28) on isolated Supabase', () =
   const SERVICE = 'teeth-cleaning';
 
   const RUN_TAG = crypto.randomBytes(6).toString('hex');
+  // Prefix must stay ≤ 12 digits: FIXTURE_PHONE appends a 3-digit suffix and
+  // stored phones validate to 10-15 digits in total (contact validation).
   const PHONE_PREFIX =
-    `+2011${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
+    `+2011${String(Date.now() % 1_000_000).padStart(6, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
   const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
   const ADMIN_EMAIL = `roster-admin-${RUN_TAG}@clinic-test.local`;
   const RECEPTION_EMAIL = `roster-reception-${RUN_TAG}@clinic-test.local`;
