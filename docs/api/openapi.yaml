@@ -2141,7 +2141,7 @@ components:
         patient_record_id: { type: [string, 'null'], format: uuid }
         doctor: { type: string }
         doctor_l10n: { type: object, additionalProperties: { type: [string, 'null'] } }
-        services: { type: array, items: { type: object, additionalProperties: true } }
+        services: { type: array, items: { type: object, additionalProperties: true, description: 'Itemized selection; each row may carry the saved booking-time `price_egp` snapshot (null for legacy rows).' } }
         service: { type: [string, 'null'] }
         service_l10n: { type: object, additionalProperties: { type: [string, 'null'] } }
         status: { type: string, enum: [pending, confirmed, cancelled, completed] }
@@ -2155,6 +2155,11 @@ components:
         ends_at: { type: [string, 'null'], format: date-time }
         duration_minutes: { type: [integer, 'null'] }
         buffer_minutes: { type: [integer, 'null'] }
+        # Issue #86: immutable booking-time price snapshots. The total is the
+        # confirmed visit amount; per-service snapshots ride inside each
+        # `services` row as `price_egp` (legacy unpriced visits stay null in
+        # both — the gateway never re-quotes current catalog prices).
+        total_price_egp: { type: [number, 'null'], minimum: 0, description: Saved booking-time visit total in EGP; null only for legacy unpriced visits. }
         needs_reconciliation: { type: boolean }
         created_at: { type: string, format: date-time }
     StaffAppointmentRosterResponse:

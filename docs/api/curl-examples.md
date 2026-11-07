@@ -582,6 +582,10 @@ curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments?date_from=2026-11-05&dat
 ```
 
 The response is `{ "data": { "items": [], "total": 0, "limit": 20, "offset": 0 } }`.
+Each item carries the saved booking-time price snapshots: `total_price_egp`
+for the visit total and a `price_egp` amount inside every `services` row
+(both `null` only for legacy unpriced visits — the API never re-quotes
+current catalog prices for history).
 Errors include `400 invalid_date`, `invalid_status`, or `invalid_pagination`,
 `401 unauthorized`, `403 forbidden`, and `503 backend_unavailable`.
 
