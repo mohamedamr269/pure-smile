@@ -141,6 +141,36 @@ export type ClinicAnalytics = {
     monthly_ledger: Array<{ month: string; revenue: number; expenses: number; net: number }>;
     filter_note?: string;
   };
+  // Issue #87: saved appointment-time value from the issue #85 snapshots.
+  // Never mixed with the finance ledger amounts above.
+  booked_value: {
+    currency: 'EGP';
+    total_booked: number;
+    unpriced_appointments: number;
+    note?: string;
+  };
+  charts: {
+    daily_volume: Array<{ date: string; total: number; confirmed: number; completed: number; cancelled: number; pending: number }>;
+    booked_value_daily: Array<{ date: string; booked_total: number; unpriced_visits: number }>;
+    doctor_performance: Array<{
+      doctor_slug: string;
+      doctor_name_ar: string;
+      doctor_name_en: string;
+      appointment_count: number;
+      completed_count: number;
+      booked_total: number;
+      unpriced_count: number;
+    }>;
+    service_booked_value: Array<{
+      service_slug: string;
+      service_name_ar: string;
+      service_name_en: string;
+      item_count: number;
+      booked_total: number;
+      unpriced_items: number;
+    }>;
+    filter_note?: string;
+  };
 };
 
 export type OperationResult<T> = { ok: true; value: T } | { ok: false; code: string };

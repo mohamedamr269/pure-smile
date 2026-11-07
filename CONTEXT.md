@@ -89,6 +89,22 @@ and settled decisions below; the glossary holds the complete term list.
   clinical data to patient records and does not move the self-service token
   boundary: the booking reference alone still commands no read, and history
   stays reachable only through the delivered token link or staff access.
+- **Issue #87 (interactive administrator analytics charts)** — the
+  administrator analytics panel leads with responsive interactive charts
+  (daily volume by status, booked value per day/doctor/service, doctor
+  performance, service demand, ledger revenue/expenses/net) that respond to
+  the Cairo date range, doctor, service, and appointment-status filters;
+  displayed totals and the PDF/XLSX exports use the same filters. Every
+  "booked" amount is read strictly from the immutable appointment-time
+  snapshots of issue #85, while collected revenue, expenses, and net stay
+  sourced only from the audited finance ledger with date-range-only
+  semantics — the two money families carry distinct wording, colors, and
+  export blocks, never inferred from each other. Charts ship readable
+  tooltips, a collapsible exact-value table for touch and assistive
+  technology, and explicit empty/loading/error states; all analytics reads
+  stay administrator-only server-side (`admin_clinic_analytics` re-created
+  in `20261108010000_admin_analytics_charts.sql` with the preserved output
+  keys and the fail-closed role check first).
 - [ADR-0001 — Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
@@ -223,8 +239,10 @@ and settled decisions below; the glossary holds the complete term list.
   administrative notes, contact log, multi-service appointment history).
 - `src/components/StaffWaitlistPanel.tsx` — staff waitlist management (preferences,
   slot offers, booking confirmation).
-- `src/components/AdminAnalyticsPanel.tsx` — administrator-only analytics and
-  reports with PDF and XLSX export.
+- `src/components/AdminAnalyticsPanel.tsx` — administrator-only analytics with
+  interactive charts (issue #87) leading the report, PDF and XLSX export.
+- `src/components/ChartKit.tsx` — dependency-free SVG chart kit (bar, line,
+  donut) with tooltips, accessible exact-value tables, and bilingual labels.
 - `src/lib/clinicOperations.ts` — typed RPC bindings for CRM, waitlist, and
   analytics operations.
 - `src/lib/receptionDashboard.ts` — typed binding for the staff-shared

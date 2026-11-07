@@ -34,7 +34,26 @@ export function clinicAnalyticsExportRows(report: ClinicAnalytics, language: 'ar
       ar ? service.service_name_ar : service.service_name_en, service.volume,
     ]),
     [],
-    [ar ? 'التاريخ' : 'Date', ar ? 'الإيرادات' : 'Revenue', ar ? 'المصروفات' : 'Expenses', ar ? 'الصافي' : 'Net'],
+    // Issue #87: the saved booked value from appointment-time snapshots is
+    // exported as its own block, never mixed with the recorded ledger above.
+    [ar ? 'قيمة الحجوزات المحفوظة (وقت الحجز) — ليست إيراداً فعلياً' : 'Saved booked value (at booking) — not collected revenue', report.booked_value.total_booked],
+    [ar ? 'مواعيد بدون سعر محفوظ' : 'Appointments without a saved price', report.booked_value.unpriced_appointments],
+    [ar ? 'ملاحظة القيمة المحفوظة' : 'Booked value note', report.booked_value.note ?? ''],
+    [],
+    [ar ? 'التاريخ' : 'Date', ar ? 'القيمة المحفوظة للحجوزات' : 'Saved booked value', ar ? 'مواعيد بدون سعر محفوظ' : 'Unpriced visits'],
+    ...report.charts.booked_value_daily.map((day) => [day.date, day.booked_total, day.unpriced_visits]),
+    [],
+    [ar ? 'الطبيب' : 'Doctor', ar ? 'عدد المواعيد' : 'Appointments', ar ? 'الزيارات المكتملة' : 'Completed visits', ar ? 'القيمة المحفوظة' : 'Saved booked value', ar ? 'بدون سعر محفوظ' : 'Unpriced'],
+    ...report.charts.doctor_performance.map((doctor) => [
+      ar ? doctor.doctor_name_ar : doctor.doctor_name_en, doctor.appointment_count, doctor.completed_count, doctor.booked_total, doctor.unpriced_count,
+    ]),
+    [],
+    [ar ? 'الخدمة' : 'Service', ar ? 'عدد البنود' : 'Line items', ar ? 'القيمة المحفوظة' : 'Saved booked value', ar ? 'بنود بدون سعر محفوظ' : 'Unpriced items'],
+    ...report.charts.service_booked_value.map((service) => [
+      ar ? service.service_name_ar : service.service_name_en, service.item_count, service.booked_total, service.unpriced_items,
+    ]),
+    [],
+    [ar ? 'التاريخ' : 'Date', ar ? 'إيراد قيد مسجل' : 'Recorded ledger revenue', ar ? 'مصروف قيد مسجل' : 'Recorded ledger expense', ar ? 'الصافي المسجل' : 'Recorded net'],
     ...report.finance.daily_ledger.map((day) => [day.date, day.revenue, day.expenses, day.net]),
     [],
     [ar ? 'الشهر' : 'Month', ar ? 'الإيرادات' : 'Revenue', ar ? 'المصروفات' : 'Expenses', ar ? 'الصافي' : 'Net'],
