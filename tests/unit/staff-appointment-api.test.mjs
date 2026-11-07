@@ -27,6 +27,7 @@ const appointmentRecord = {
       service_l10n: { ar: 'تنظيف الأسنان', en: 'Teeth Cleaning' },
       duration_minutes: 30,
       buffer_minutes: 15,
+      price_egp: 350,
     },
   ],
   status: 'confirmed',
@@ -40,6 +41,7 @@ const appointmentRecord = {
   ends_at: '2026-11-05T08:45:00Z',
   duration_minutes: 30,
   buffer_minutes: 15,
+  total_price_egp: 350, // Issue #86: saved booking-time snapshot crosses the boundary.
   needs_reconciliation: false,
   created_at: '2026-11-03T10:00:00Z',
   internal_secret: 'must never cross boundary',
@@ -100,6 +102,10 @@ test('staff appointment roster query forwards bounded parameters and strips inte
   assert.equal(result.data.items.length, 1);
   assert.equal(result.data.items[0].booking_reference, '7KQ2XH3M');
   assert.equal(result.data.items[0].patient_code, 'PABC123');
+  // Issue #86: saved amounts (service snapshots + visit total) pass through;
+  // the fixture's legacy single-service fallback stays explicitly null.
+  assert.equal(result.data.items[0].total_price_egp, 350);
+  assert.equal(result.data.items[0].services[0].price_egp, 350);
   assert.equal(result.data.total, 1);
   assert.equal(result.data.limit, 15);
   assert.equal(result.data.offset, 30);

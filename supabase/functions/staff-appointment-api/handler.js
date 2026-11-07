@@ -19,6 +19,11 @@ const APPOINTMENT_FIELDS = [
   'status', 'full_name', 'phone', 'email', 'notes',
   'appointment_date', 'appointment_time', 'starts_at', 'ends_at',
   'duration_minutes', 'buffer_minutes', 'needs_reconciliation', 'created_at',
+  // Issue #86: the immutable booking-time visit total. Per-service snapshots
+  // ride inside the passthrough `services` rows (`price_egp`, already on the
+  // roster RPC payload). Legacy unpriced visits keep the explicit null — the
+  // gateway never re-quotes current catalog prices for history.
+  'total_price_egp',
 ];
 
 const CORS = {

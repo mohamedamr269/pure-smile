@@ -5,6 +5,7 @@
 // rows directly. This module only marshals calls and shapes.
 
 import { supabase } from './supabase';
+import { bilingual } from './language-context';
 import { validatePatientContact, STAFF_ROSTER_PAGE_SIZE } from './patientRecords';
 import type { PatientRecord } from './patientRecords';
 
@@ -576,6 +577,24 @@ export function formatInstantLabel(iso: string, language: 'ar' | 'en'): string {
     month: 'long',
     year: 'numeric',
   }).format(d);
+}
+
+// --- Saved appointment prices (issue #86) ------------------------------------
+//
+// Patient and staff record views show ONLY the immutable booking-time
+// snapshots (`appointment_services.price_egp`, `appointments.total_price_egp`,
+// issue #85). A visit saved before pricing existed keeps NULL snapshots and is
+// explicitly rendered as unpriced — no view re-quotes the current catalog, so
+// a later admin price edit can never rewrite what a visit cost.
+
+export function savedPriceEgpLabel(
+  amount: number | string | null | undefined,
+  language: 'ar' | 'en',
+): string {
+  if (amount === null || amount === undefined) {
+    return bilingual(language, 'غير مسعّر — المبلغ غير متاح', 'Unpriced — amount unavailable');
+  }
+  return `${Number(amount).toFixed(2)} ${bilingual(language, 'ج.م', 'EGP')}`;
 }
 
 // Localized message for the server's availability codes (bilingual).

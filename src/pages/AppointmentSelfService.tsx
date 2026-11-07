@@ -18,6 +18,7 @@ import {
   fetchSlots,
   formatSlotLabel,
   formatInstantLabel,
+  savedPriceEgpLabel,
   cairoToday,
   addCairoDays,
   bookingCodeMessage,
@@ -204,12 +205,23 @@ export default function AppointmentSelfService() {
                   </div>
                   <div className="flex justify-between gap-4">
                     <dt className="text-neutral-500">{bilingual(language, 'الخدمات', 'Services')}</dt>
-                    <dd className="font-medium text-neutral-900 text-end">
-                      {(appt.services?.length ? appt.services : [{ service: appt.service, service_l10n: appt.service_l10n }])
-                        .map((service) => english
-                          ? service.service_l10n?.en ?? service.service ?? appt.service
-                          : service.service_l10n?.ar ?? service.service ?? appt.service)
-                        .join(' + ')}
+                    <dd className="font-medium text-neutral-900 text-end" data-testid="appointment-service-items">
+                      {(appt.services?.length ? appt.services : [{ service: appt.service, service_l10n: appt.service_l10n, duration_minutes: null, buffer_minutes: null, price_egp: null }])
+                        .map((service, index) => (
+                          <div
+                            key={`${service.service ?? 'service'}-${index}`}
+                            className="flex justify-between gap-4"
+                            data-testid="appointment-service-price"
+                          >
+                            <span>{english
+                              ? service.service_l10n?.en ?? service.service ?? appt.service
+                              : service.service_l10n?.ar ?? service.service ?? appt.service}</span>
+                            {/* Issue #86: only the saved booking-time price; legacy visits are explicitly unpriced. */}
+                            <span className="text-sm">
+                              {savedPriceEgpLabel(service.price_egp, language)}
+                            </span>
+                          </div>
+                        ))}
                     </dd>
                   </div>
                   <div className="flex justify-between">
@@ -222,6 +234,27 @@ export default function AppointmentSelfService() {
                     <dt className="text-neutral-500">{bilingual(language, 'الموعد', 'Date & time')}</dt>
                     <dd className="font-medium text-neutral-900">
                       {formatInstantLabel(appt.starts_at, language)} (Cairo)
+                    </dd>
+                  </div>
+                  {/* Issue #86: the saved visit total from booking time — never
+                      re-quoted from the current service catalog, and rendered
+                      here even when the visit predates pricing snapshots so
+                      the unpriced state is explicit rather than hidden. */}
+                  <div className="flex justify-between border-t border-neutral-100 pt-3" data-testid="appointment-total-row">
+                    <dt className="text-neutral-500">{bilingual(language, 'الإجمالي المحفوظ عند الحجز', 'Total saved at booking')}</dt>
+                    <dd className="text-end">
+                      <span className="font-semibold text-neutral-900" data-testid="appointment-total-price">
+                        {savedPriceEgpLabel(appt.total_price_egp, language)}
+                      </span>
+                      {appt.total_price_egp == null && (
+                        <span className="mt-1 block text-xs font-normal text-neutral-500" data-testid="appointment-unpriced-note">
+                          {bilingual(
+                            language,
+                            'موعد محفوظ قبل تسجيل الأسعار — لا تُقدّر الأسعار من قائمة اليوم.',
+                            'Saved before service pricing existed — never estimated from the current price list.',
+                          )}
+                        </span>
+                      )}
                     </dd>
                   </div>
                 </dl>

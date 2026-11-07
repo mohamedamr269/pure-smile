@@ -75,6 +75,20 @@ and settled decisions below; the glossary holds the complete term list.
   override without touching eligibility), all audited in
   `clinic_admin_audit`; eligibility listings expose the base, the override,
   and the effective price WITH its source (override/inherited/unset).
+- **Issue #86 (saved prices in patient and staff records)** — the patient's
+  secure self-service appointment view, the shared staff appointment roster
+  detail, and the staff patient record all show ONLY the immutable
+  booking-time snapshots of issue #85 (`appointment_services.price_egp`,
+  `appointments.total_price_egp`): the payloads read the stored amounts and
+  no view re-quotes the catalog, so a later price edit can never rewrite what
+  a visit cost. Legacy visits without snapshots keep NULL amounts and render
+  an explicit unpriced/amount-unavailable state instead of any estimated
+  figure (`get_patient_profile` was the only payload missing the fields and
+  was re-created in
+  `20261107010000_patient_history_price_records.sql`). Price display adds no
+  clinical data to patient records and does not move the self-service token
+  boundary: the booking reference alone still commands no read, and history
+  stays reachable only through the delivered token link or staff access.
 - [ADR-0001 — Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff

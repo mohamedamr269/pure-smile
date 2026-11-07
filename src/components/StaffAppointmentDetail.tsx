@@ -8,7 +8,7 @@
 
 import { AlertCircle, CheckCircle2, ChevronLeft, Loader2, Phone, Pencil, X, XCircle } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language-context';
-import { formatInstantLabel } from '../lib/onlineBooking';
+import { formatInstantLabel, savedPriceEgpLabel } from '../lib/onlineBooking';
 import type { StaffRosterRow } from '../lib/onlineBooking';
 
 type Props = {
@@ -53,10 +53,9 @@ export default function StaffAppointmentDetail({ appointment, busy, onClose, onE
     service_l10n: appointment.service_l10n,
     duration_minutes: appointment.duration_minutes,
     buffer_minutes: appointment.buffer_minutes,
+    // Legacy single-service rows carry no price snapshot: explicitly unpriced.
+    price_egp: null,
   }];
-  const serviceLabels = serviceRows.map((service) =>
-    localized(service.service_l10n ?? appointment.service_l10n, service.service ?? appointment.service),
-  );
   const totalServiceDuration = serviceRows.reduce((sum, service) => sum + (service.duration_minutes ?? 0), 0);
   const totalServiceBuffer = serviceRows.reduce((sum, service) => sum + (service.buffer_minutes ?? 0), 0);
   const whenLabel = appointment.starts_at
@@ -108,12 +107,40 @@ export default function StaffAppointmentDetail({ appointment, busy, onClose, onE
               <DetailRow label={bilingual(language, 'الطبيب', 'Doctor')} value={doctorLabel} />
               <DetailRow
                 label={bilingual(language, 'الخدمات', 'Services')}
-                value={<ul className="space-y-1">{serviceLabels.map((service, index) => <li key={`${service}-${index}`}>{service}</li>)}</ul>}
+                value={
+                  <ul className="space-y-1" data-testid="detail-service-items">
+                    {serviceRows.map((service, index) => (
+                      <li key={`${service.service ?? 'service'}-${index}`} className="flex justify-between gap-3">
+                        <span>
+                          {localized(service.service_l10n ?? appointment.service_l10n, service.service ?? appointment.service)}
+                        </span>
+                        {/* Issue #86: the saved booking-time amount only; a
+                            missing snapshot stays an explicit unpriced state,
+                            never a re-quoted current catalog price. */}
+                        <span className="text-xs text-neutral-600" data-testid="detail-service-price">
+                          {savedPriceEgpLabel(service.price_egp, language)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                }
               />
               {appointment.duration_minutes !== null && (
                 <DetailRow
                   label={bilingual(language, 'مدة الزيارة والفاصل', 'Duration & buffer')}
                   value={`${totalServiceDuration} + ${totalServiceBuffer} ${bilingual(language, 'دقيقة', 'min')}`}
+                />
+              )}
+              {/* Issue #86: immutable booking-time total; legacy visits render
+                  the explicit unpriced state instead of a catalog-derived amount. */}
+              {appointment.total_price_egp !== undefined && (
+                <DetailRow
+                  label={bilingual(language, 'الإجمالي المحفوظ عند الحجز', 'Total saved at booking')}
+                  value={
+                    <span data-testid="detail-total-price">
+                      {savedPriceEgpLabel(appointment.total_price_egp, language)}
+                    </span>
+                  }
                 />
               )}
               {appointment.notes && <DetailRow label={bilingual(language, 'ملاحظات', 'Notes')} value={appointment.notes} />}

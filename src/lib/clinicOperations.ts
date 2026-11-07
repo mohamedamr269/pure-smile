@@ -52,11 +52,15 @@ export type PatientProfile = {
     appointment_date: string;
     appointment_time: string;
     status: string;
+    /** Saved booking-time visit total (issue #85); null for legacy unpriced visits. */
+    total_price_egp: number | null;
     services: Array<{
       service: string;
       position: number;
       duration_minutes: number | null;
       buffer_minutes: number | null;
+      /** Saved booking-time line amount (issue #85); null for legacy rows. */
+      price_egp: number | null;
       name_ar: string;
       name_en: string;
     }>;
