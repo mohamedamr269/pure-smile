@@ -217,6 +217,33 @@ export default function StaffReceptionDashboard() {
                 ))}
               </div>
 
+              {/* Issue #94: the non-financial KPI strip. Server-computed
+                  pointers that mirror the administrator's KPI families
+                  without any money field (see the strip doctrine). */}
+              {report.kpi_strip && (
+                <figure className="border border-neutral-200 rounded-xl p-4" data-testid="reception-kpi-strip">
+                  <figcaption className="font-semibold text-sm mb-3">
+                    {bilingual(language, 'مؤشرات الحضور وإعادة الحجز', 'Attendance and rebooking pointers')}
+                  </figcaption>
+                  <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    {([
+                      ['strip-attendance-completed', 'زيارات مكتملة', 'Completed visits', report.kpi_strip.attendance.completed],
+                      ['strip-attendance-resolved', 'الزيارات المحسومة', 'Resolved visits', report.kpi_strip.attendance.resolved_visits],
+                      ['strip-attendance-followup', 'زيارات تتطلب متابعة', 'Visits requiring follow-up', report.kpi_strip.attendance.visits_requiring_followup],
+                      ['strip-attendance-pre-visit', 'إلغاءات قبل الزيارة', 'Pre-visit cancellations', report.kpi_strip.attendance.pre_visit_cancellations],
+                      ['strip-scheduling-pending', 'بانتظار التأكيد', 'Pending confirmations', report.kpi_strip.scheduling.pending_confirmations],
+                      ['strip-scheduling-rescheduled', 'زيارات أعيد جدولتها', 'Rescheduled visits', report.kpi_strip.scheduling.rescheduled_visits],
+                      ['strip-retention-anchors', 'مرتكزات إعادة الحجز', 'Rebooking anchors', report.kpi_strip.retention.rebooking_anchors],
+                      ['strip-retention-rebooked-30', 'إعادة حجز خلال 30 يوماً', 'Rebooked within 30 days', report.kpi_strip.retention.rebooked_30],
+                    ] as Array<[string, string, string, number]>).map(([key, labelAr, labelEn, value]) => (
+                      <div key={key} className="rounded-lg bg-neutral-50 border border-neutral-100 p-3">
+                        <dt className="text-neutral-500">{bilingual(language, labelAr, labelEn)}</dt>
+                        <dd className="font-semibold text-sm mt-1" data-testid={key}>{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </figure>
+              )}
               {/* Status breakdown bar chart with plain values beside each bar
                   and a real label on the figure for assistive technology. */}
               <figure className="border border-neutral-200 rounded-xl p-4" data-testid="reception-chart-status">

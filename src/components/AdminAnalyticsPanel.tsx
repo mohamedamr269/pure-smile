@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, Loader2, RefreshCw } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language-context';
 import { fetchBookingCatalog, type Catalog } from '../lib/onlineBooking';
-import { cairoDateInputValue, currentCairoMonthStart, exportClinicAnalytics, fetchClinicAnalytics, type ClinicAnalytics } from '../lib/clinicOperations';
+import { cairoDateInputValue, currentCairoMonthStart, exportClinicAnalytics, fetchClinicAnalytics, fetchClinicKpis, type ClinicAnalytics, type ClinicKpis } from '../lib/clinicOperations';
 import { LatestRequest } from '../lib/latestRequest';
 import { BarChart, DonutChart, LineChart, type ChartSeries, type DonutSlice } from './ChartKit';
 
@@ -23,6 +23,22 @@ const STATUS_COLORS: Record<string, string> = {
 const STATUS_KEYS = ['confirmed', 'completed', 'cancelled', 'pending'] as const;
 type StatusKey = typeof STATUS_KEYS[number];
 
+// Issue #94: the administrator KPI families, one tab each. Every family is
+// computed server-side by `admin_kpi_analytics` and consumed verbatim here.
+const KPI_TABS = ['attendance', 'retention', 'utilization', 'money', 'operations'] as const;
+type KpiTabKey = typeof KPI_TABS[number];
+
+// Short weekday names for the busiest-slot operations panel (0 = Sunday).
+const WEEKDAY_LABELS: Record<number, { ar: string; en: string }> = {
+  0: { ar: 'الأحد', en: 'Sunday' },
+  1: { ar: 'الاثنين', en: 'Monday' },
+  2: { ar: 'الثلاثاء', en: 'Tuesday' },
+  3: { ar: 'الأربعاء', en: 'Wednesday' },
+  4: { ar: 'الخميس', en: 'Thursday' },
+  5: { ar: 'الجمعة', en: 'Friday' },
+  6: { ar: 'السبت', en: 'Saturday' },
+};
+
 export default function AdminAnalyticsPanel() {
   const { language } = useLanguage();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
@@ -32,6 +48,11 @@ export default function AdminAnalyticsPanel() {
   const [service, setService] = useState('');
   const [status, setStatus] = useState('');
   const [report, setReport] = useState<ClinicAnalytics | null>(null);
+  // Issue #94: the KPI families live behind their own tabs, loaded from the
+  // same filters in parallel with the chart report.
+  const [kpis, setKpis] = useState<ClinicKpis | null>(null);
+  const [kpiError, setKpiError] = useState('');
+  const [kpiTab, setKpiTab] = useState<KpiTabKey>('attendance');
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
@@ -46,10 +67,13 @@ export default function AdminAnalyticsPanel() {
       setError(bilingual(language, 'تحقق من نطاق التاريخ.', 'Check the date range.'));
       return;
     }
-    setLoading(true); setError(''); setReport(null);
-    let result;
+    setLoading(true); setError(''); setReport(null); setKpis(null); setKpiError('');
+    let result, kpiResult;
     try {
-      result = await fetchClinicAnalytics({ fromDate, toDate, doctor, service, status });
+      [result, kpiResult] = await Promise.all([
+        fetchClinicAnalytics({ fromDate, toDate, doctor, service, status }),
+        fetchClinicKpis({ fromDate, toDate, doctor, service, status }),
+      ]);
     } catch {
       if (!requestVersion.current.isCurrent(requestId)) return;
       setLoading(false);
@@ -58,8 +82,15 @@ export default function AdminAnalyticsPanel() {
     }
     if (!requestVersion.current.isCurrent(requestId)) return;
     setLoading(false);
-    if (!result.ok) { setReport(null); setError(bilingual(language, 'تعذر تحميل التقرير. تأكد من صلاحية الأدمن ونطاق التاريخ.', 'Could not load report. Check administrator access and date range.')); return; }
+    if (!result.ok) { setReport(null); setKpis(null); setError(bilingual(language, 'تعذر تحميل التقرير. تأكد من صلاحية الأدمن ونطاق التاريخ.', 'Could not load report. Check administrator access and date range.')); return; }
     setReport(result.value);
+    // Independent availability: a KPI refusal (or older stack) keeps the
+    // charts above working and reports the tabs as unavailable.
+    if (kpiResult.ok) {
+      setKpis(kpiResult.value);
+    } else {
+      setKpiError(bilingual(language, 'تعذر تحميل مؤشرات الأداء لهذا النطاق.', 'Could not load the KPI families for this range.'));
+    }
   }, [doctor, fromDate, language, service, status, toDate]);
 
   useEffect(() => {
@@ -74,9 +105,12 @@ export default function AdminAnalyticsPanel() {
     catch { setError(bilingual(language, 'تعذر إنشاء الملف. اسمح بالنوافذ المنبثقة أو أعد المحاولة.', 'Could not create file. Allow popups or try again.')); }
     finally { setExporting(false); }
   };
-  const money = (amount: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { style: 'currency', currency: 'EGP', maximumFractionDigits: 2 }).format(amount);
+  // Delegating to the module-level KPI formatters keeps a single source of
+  // truth for money/count/percent formatting across the panel's cards and
+  // the issue #94 KPI tabs.
+  const money = (amount: number) => kpiMoney(language, amount);
   const moneyCompact = (amount: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { style: 'currency', currency: 'EGP', notation: 'compact', maximumFractionDigits: 1 }).format(amount);
-  const count = (value: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { maximumFractionDigits: 0 }).format(value);
+  const count = (value: number) => kpiCount(language, value);
   const countCompact = (value: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
 
   const statusLabel = (key: string) => ({
@@ -104,8 +138,35 @@ export default function AdminAnalyticsPanel() {
     {loading && <p className="text-sm text-neutral-500" aria-live="polite">{bilingual(language, 'جارٍ حساب التقرير...', 'Calculating report...')}</p>}
     {report && <>
       <p className="text-xs text-neutral-500">{bilingual(language, `الفترة: ${report.date_range.from} – ${report.date_range.to} · القاهرة · ج.م`, `Period: ${report.date_range.from} – ${report.date_range.to} · Cairo · EGP`)}</p>
-      // Issue #87: the booked value and ledger cards carry their own hue and
-      // wording — booked value is never presented as collected revenue.
+
+      {/* Issue #94: the KPI tabs — five server-computed families sharing the
+          report's filters. Every number below comes from the
+          `admin_kpi_analytics` payload; the browser renders, never computes. */}
+      {kpis && <section className="border border-neutral-200 rounded-xl p-4" data-testid="admin-kpi-tabs">
+        <div className="flex flex-wrap gap-1 mb-4" role="tablist" aria-label={bilingual(language, 'تبويبات مؤشرات الأداء', 'KPI family tabs')}>
+          {KPI_TABS.map((tab) => (
+            <button key={tab} role="tab" aria-selected={kpiTab === tab}
+              className={kpiTab === tab ? 'btn-primary text-xs' : 'btn-outline text-xs'}
+              onClick={() => setKpiTab(tab)}>
+              {{
+                attendance: bilingual(language, 'الحضور', 'Attendance'),
+                retention: bilingual(language, 'الاحتفاظ', 'Retention'),
+                utilization: bilingual(language, 'الاستفادة من المواعيد', 'Utilization'),
+                money: bilingual(language, 'الحركة المالية', 'Booked value & finance'),
+                operations: bilingual(language, 'إيقاع التشغيل', 'Operations'),
+              }[tab]}
+            </button>
+          ))}
+        </div>
+        {kpiTab === 'attendance' && <AdminKpiAttendance key="attendance" kpis={kpis} />}
+        {kpiTab === 'retention' && <AdminKpiRetention key="retention" kpis={kpis} />}
+        {kpiTab === 'utilization' && <AdminKpiUtilization key="utilization" kpis={kpis} />}
+        {kpiTab === 'money' && <AdminKpiMoney key="money" kpis={kpis} />}
+        {kpiTab === 'operations' && <AdminKpiOperations key="operations" kpis={kpis} />}
+      </section>}
+      {!kpis && !loading && kpiError && <p role="alert" className="text-sm text-amber-700">{kpiError}</p>}
+      {/* Issue #87: the booked value and ledger cards carry their own hue and
+          wording — booked value is never presented as collected revenue. */}
       <div className="grid sm:grid-cols-2 lg:grid-cols-6 gap-3">
         <article className="rounded-xl bg-white border border-neutral-200 p-4"><p className="text-xs text-neutral-500">{bilingual(language, 'الحجوزات', 'Appointments')}</p><strong className="text-lg">{count(report.summary.total_appointments)}</strong></article>
         <article className="rounded-xl bg-white border border-neutral-200 p-4"><p className="text-xs text-neutral-500">{bilingual(language, 'المرضى الفريدون', 'Unique patients')}</p><strong className="text-lg">{count(report.summary.unique_patients)}</strong></article>
@@ -234,4 +295,177 @@ export default function AdminAnalyticsPanel() {
       <p className="text-xs text-neutral-500">{bilingual(language, 'القيمة المحفوظة للحجوزات تتبع كل الفلاتر؛ قيود الدفتر تتبع نطاق التاريخ فقط.', 'Booked value follows every filter; ledger entries follow the date range only.')}</p>
     </>}
   </div>;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #94: the five KPI family panels. Each renders the
+// `admin_kpi_analytics` payload verbatim — the browser formats values, it
+// never computes aggregates. Server-side rates arrive rounded (4 dp) with
+// null meaning "empty denominator", rendered as an em dash.
+// ---------------------------------------------------------------------------
+
+// Formatting helpers shared by the main panel's cards and the KPI tabs
+// (single source of truth; percent/null doctrine lives in kpiPercent).
+const kpiMoney = (language: 'ar' | 'en', amount: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { style: 'currency', currency: 'EGP', maximumFractionDigits: 2 }).format(amount);
+const kpiCount = (language: 'ar' | 'en', value: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { maximumFractionDigits: 0 }).format(value);
+const kpiPercent = (rate: number | null) => (rate === null ? '—' : `${(rate * 100).toFixed(1)}%`);
+const EMPTY = '—';
+
+type KpiPanelProps = { kpis: ClinicKpis };
+
+const KpiStat = ({ labelAr, labelEn, value, hintAr, hintEn }: { labelAr: string; labelEn: string; value: string; hintAr?: string; hintEn?: string }) => {
+  const { language } = useLanguage();
+  return (
+    <article className="rounded-lg bg-white border border-neutral-200 p-3">
+      <p className="text-xs text-neutral-500">{bilingual(language, labelAr, labelEn)}</p>
+      <strong className="text-lg block">{value}</strong>
+      {(hintAr || hintEn) && <span className="mt-1 block text-[10px] text-neutral-400">{bilingual(language, hintAr ?? '', hintEn ?? '')}</span>}
+    </article>
+  );
+};
+
+const KpiTable = ({ headAr, headEn, body }: { headAr: string[]; headEn: string[]; body: Array<Array<string | number | null>> }) => {
+  const { language } = useLanguage();
+  const head = language === 'ar' ? headAr : headEn;
+  return (
+    <div className="overflow-x-auto mt-3">
+      <table className="w-full text-xs">
+        <thead><tr>{head.map((h) => <th key={h} className="text-start px-2 py-1 border-b border-neutral-200">{h}</th>)}</tr></thead>
+        <tbody>
+          {body.map((row, i) => (
+            <tr key={i}>
+              {row.map((cell, j) => <td key={j} className={`px-2 py-1 text-start ${j === 0 ? 'font-medium' : ''}`}>{cell === null ? EMPTY : cell}</td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+};
+
+function AdminKpiAttendance({ kpis }: KpiPanelProps) {
+  const { language } = useLanguage();
+  const a = kpis.kpis.attendance;
+  return <section data-testid="admin-kpi-attendance">
+    <p className="text-xs text-neutral-500 mb-3">{bilingual(language, 'كل رقم هنا محسوب على الخادم. "الزيارات المحسومة" = المكتملة + الإلغاءات التي فات موعدها؛ إلغاءات المستقبل لا تدخل المقام وتُعرض بعددها.', 'Every number is server-computed. "Resolved visits" = completed + cancellations whose date has passed; future-date cancellations never enter the denominator and are reported on their own.')}</p>
+    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
+      <KpiStat labelAr="الزيارات المكتملة" labelEn="Completed visits" value={kpiCount(language, a.counts.completed)} />
+      <KpiStat labelAr="الزيارات المحسومة (المقام)" labelEn="Resolved visits (denominator)" value={kpiCount(language, a.resolved_visits)} />
+      <KpiStat labelAr="لم يحضر (فات موعده)" labelEn="No-show (date passed)" value={kpiCount(language, a.no_show)} />
+      <KpiStat labelAr="إلغاء قبل الزيارة (خارج المقام)" labelEn="Pre-visit cancellations (excluded)" value={kpiCount(language, a.pre_visit_cancellations)} />
+    </div>
+    <div className="grid sm:grid-cols-2 gap-3 mb-4">
+      <KpiStat labelAr="نسبة الحضور" labelEn="Attendance rate" value={kpiPercent(a.attendance_rate)} hintAr="مكتملة ÷ محسومة" hintEn="completed ÷ resolved" />
+      <KpiStat labelAr="نسبة عدم الحضور" labelEn="No-show rate" value={kpiPercent(a.no_show_rate)} hintAr="لم يحضر ÷ محسومة" hintEn="no-show ÷ resolved" />
+    </div>
+    <KpiTable
+      headAr={['الطبيب', 'مكتملة', 'لم يحضر', 'محسومة', 'نسبة الحضور']}
+      headEn={['Doctor', 'Completed', 'No-show', 'Resolved', 'Attendance']}
+      body={a.per_doctor.map((row): Array<string | number | null> => [
+        language === 'ar' ? row.doctor_name_ar : row.doctor_name_en,
+        row.completed,
+        row.no_show,
+        row.resolved_visits,
+        kpiPercent(row.attendance_rate),
+      ])}
+    />
+  </section>;
+}
+
+function AdminKpiRetention({ kpis }: KpiPanelProps) {
+  const { language } = useLanguage();
+  const r = kpis.kpis.retention;
+  return <section data-testid="admin-kpi-retention">
+    <p className="text-xs text-neutral-500 mb-3">{bilingual(language, 'الاحتفاظ يتبع هوية المريض المركبة (سجل المريض القابل لإعادة الاستخدام، وإلا هاتف الحجز). عدّاد الانتظار للطلبات المُنشأة في النطاق: يطبَّق فلترا الطبيب والخدمة فقط.', 'Retention follows the composite patient identity (reusable patient record, else booking phone). Waitlist counts entries created in the range: doctor and service filters apply, status does not.')}</p>
+    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
+      <KpiStat labelAr="مرضى جدد" labelEn="New patients" value={kpiCount(language, r.new_patients)} hintAr="أول زيارة لهم ضمن النطاق" hintEn="first-ever visit inside the range" />
+      <KpiStat labelAr="مرضى عائدون" labelEn="Returning patients" value={kpiCount(language, r.returning_patients)} hintAr="لديهم زيارة سابقة قبل النطاق" hintEn="visited before the range" />
+    </div>
+    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
+      <KpiStat labelAr="مرتكزات إعادة الحجز" labelEn="Rebooking anchors" value={kpiCount(language, r.rebooking_anchors)} hintAr="زيارات مكتملة في النطاق" hintEn="completed visits in the range" />
+      <KpiStat labelAr="أعادوا الحجز خلال 30 يوماً" labelEn="Rebooked within 30 days" value={kpiCount(language, r.rebooked_30)} />
+      <KpiStat labelAr="أعادوا الحجز خلال 90 يوماً" labelEn="Rebooked within 90 days" value={kpiCount(language, r.rebooked_90)} />
+    </div>
+    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <KpiStat labelAr="طلبات انتظار مُنشأة" labelEn="Waitlist created" value={kpiCount(language, r.waitlist_created)} />
+      <KpiStat labelAr="تحولت إلى حجوزات" labelEn="Converted to bookings" value={kpiCount(language, r.waitlist_booked)} />
+      <KpiStat labelAr="لا تزال بانتظار" labelEn="Still waiting" value={kpiCount(language, r.waitlist_waiting)} />
+      <KpiStat labelAr="نسبة التحويل" labelEn="Conversion rate" value={kpiPercent(r.waitlist_conversion_rate)} hintAr="مُحوّلة ÷ مُنشأة" hintEn="converted ÷ created" />
+    </div>
+  </section>;
+}
+
+function AdminKpiUtilization({ kpis }: KpiPanelProps) {
+  const { language } = useLanguage();
+  const u = kpis.kpis.utilization;
+  return <section data-testid="admin-kpi-utilization">
+    <p className="text-xs text-neutral-500 mb-3">{bilingual(language, 'دقائق النشر تقرأ من نوافذ العمل التي يحترمها محرك الحجز: استثناء التاريخ يحل النوافذ الأسبوعية بالكامل، و"مغلق" ينشر صفراً. الدقائق المحجوزة تُلخّص الحجوزات غير الملغاة المثبتة بوقت (نطاق الطبيب + التاريخ فقط، خيار موثق لهذه القضية).', 'Published minutes read the windows the booking engine honors: a date exception fully replaces the weekly windows and a closed day publishes zero. Booked minutes sum anchored, non-cancelled reservations (doctor + date scope only — a documented #94 choice).')}</p>
+    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
+      <KpiStat labelAr="دقائق منشورة" labelEn="Published minutes" value={kpiCount(language, u.published_minutes)} />
+      <KpiStat labelAr="دقائق محجوزة" labelEn="Booked minutes" value={kpiCount(language, Math.round(u.booked_minutes))} />
+      <KpiStat labelAr="أيام مغلقة" labelEn="Closed days" value={kpiCount(language, u.closed_days)} />
+      <KpiStat labelAr="نسبة الاستفادة" labelEn="Utilization rate" value={kpiPercent(u.utilization_rate)} hintAr="محجوزة ÷ منشورة" hintEn="booked ÷ published" />
+    </div>
+    <KpiTable
+      headAr={['الطبيب', 'منشورة (د)', 'محجوزة (د)', 'نسبة الاستفادة']}
+      headEn={['Doctor', 'Published (min)', 'Booked (min)', 'Utilization']}
+      body={u.per_doctor.map((row): Array<string | number | null> => [
+        language === 'ar' ? row.doctor_name_ar : row.doctor_name_en,
+        kpiCount(language, row.published_minutes),
+        kpiCount(language, Math.round(row.booked_minutes)),
+        kpiPercent(row.utilization_rate),
+      ])}
+    />
+  </section>;
+}
+
+function AdminKpiMoney({ kpis }: KpiPanelProps) {
+  const { language } = useLanguage();
+  const m = kpis.kpis.money;
+  return <section data-testid="admin-kpi-money">
+    <p className="text-xs text-amber-700 mb-3">{bilingual(language, 'عائلتان ماليتان منفصلتان دائماً: أسعار وقت الحجز المحفوظة لا تختلط بقيود الدفتر المسجلة أبداً، والمال بالجنيه المصري فقط. تعديل الكتالوج بعد الحجز لا يحرّك شيئاً.', 'The two sanctioned money families stay separated: saved appointment-time snapshots are never mixed with the audited ledger, and money is EGP-only. Catalog edits after booking move nothing.')}</p>
+    <div className="grid lg:grid-cols-2 gap-4">
+      <fieldset className="border border-violet-200 rounded-lg p-3">
+        <legend className="text-xs font-semibold px-1 text-violet-800">{bilingual(language, 'من أسعار وقت الحجز المحفوظة (#85)', 'Saved booking-time snapshots (#85)')}</legend>
+        <div className="grid sm:grid-cols-2 gap-3">
+          <KpiStat labelAr="قيمة الحجوزات المحفوظة" labelEn="Saved booked value" value={kpiMoney(language, m.snapshots.booked_total)} hintAr="ليست إيراداً محصّلاً" hintEn="not collected revenue" />
+          <KpiStat labelAr="قيمة الزيارة المتوسطة" labelEn="Average visit value" value={m.snapshots.avg_visit_value_egp === null ? EMPTY : kpiMoney(language, m.snapshots.avg_visit_value_egp)} hintAr={`${kpiCount(language, m.snapshots.avg_visit_count)} زيارة مسعّرة`} hintEn={`${kpiCount(language, m.snapshots.avg_visit_count)} priced visits`} />
+          <KpiStat labelAr="موعد مسعّر" labelEn="Priced appointments" value={kpiCount(language, m.snapshots.priced_appointments)} />
+          <KpiStat labelAr="بلا سعر محفوظ" labelEn="Unpriced" value={kpiCount(language, m.snapshots.unpriced_appointments)} hintAr="تُعدّ صفراً ولا يُستعاد سعرها" hintEn="counts as zero, never re-quoted" />
+        </div>
+      </fieldset>
+      <fieldset className="border border-emerald-200 rounded-lg p-3">
+        <legend className="text-xs font-semibold px-1 text-emerald-800">{bilingual(language, 'من الدفتر المسجل (ADR-0005)', 'From the audited ledger (ADR-0005)')}</legend>
+        <div className="grid sm:grid-cols-2 gap-3">
+          <KpiStat labelAr="الإيراد المسجل" labelEn="Recorded revenue" value={kpiMoney(language, m.ledger.revenue)} />
+          <KpiStat labelAr="المصروف المسجل" labelEn="Recorded expenses" value={kpiMoney(language, m.ledger.expenses)} />
+          <KpiStat labelAr="الصافي المسجل" labelEn="Recorded net" value={kpiMoney(language, m.ledger.net)} />
+        </div>
+        <p className="text-[10px] text-neutral-500 mt-2">{m.ledger.filter_note ?? bilingual(language, 'قيود الدفتر تتبع نطاق التاريخ فقط — فلاتر الطبيب والخدمة والحالة تنطبق على مقاييس المواعيد.', 'Ledger amounts follow the date range only; doctor, service, and status filters apply to the appointment metrics.')}</p>
+      </fieldset>
+    </div>
+  </section>;
+}
+
+function AdminKpiOperations({ kpis }: KpiPanelProps) {
+  const { language } = useLanguage();
+  const o = kpis.kpis.operations;
+  const weekdayLabel = o.busiest_weekday?.weekday == null ? null : WEEKDAY_LABELS[o.busiest_weekday.weekday];
+  const hourLabel = o.busiest_hour?.hour == null ? null : `${String(o.busiest_hour.hour).padStart(2, '0')}:00`;
+  return <section data-testid="admin-kpi-operations">
+    <p className="text-xs text-neutral-500 mb-3">{bilingual(language, 'إيقاع التشغيل: متوسط الفارق الزمني (من الحجز إلى الموعد)، أعداد إعادة الجدولة من المسارين (الطاقم ورابط المريض)، أكثر يوم وساعة إشغالاً، ومصائر إشعارات التذكير وطلبات التقييم.', 'Operational cadence: average lead time (booking to visit), reschedule counts from both paths (staff and patient link), busiest weekday and hour, and the delivery outcomes of reminders and feedback requests.')}</p>
+    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
+      <KpiStat labelAr="متوسط الفارق الزمني" labelEn="Average lead time" value={o.lead.avg_lead_days === null ? EMPTY : `${o.lead.avg_lead_days} ${bilingual(language, 'يوم', 'days')}`} hintAr={`${kpiCount(language, o.lead.count)} موعد مثبت بوقت`} hintEn={`${kpiCount(language, o.lead.count)} anchored visits`} />
+      <KpiStat labelAr="إعادة جدولة (مجموع)" labelEn="Reschedules (total)" value={kpiCount(language, o.reschedule.count)} hintAr={`${kpiCount(language, o.reschedule.visits)} زيارة متأثرة`} hintEn={`${kpiCount(language, o.reschedule.visits)} visits affected`} />
+      <KpiStat labelAr="أكثر يوم إشغالاً" labelEn="Busiest weekday" value={weekdayLabel ? (language === 'ar' ? weekdayLabel.ar : weekdayLabel.en) : EMPTY} hintAr={o.busiest_weekday?.count == null ? undefined : `${kpiCount(language, o.busiest_weekday.count)} موعد`} hintEn={o.busiest_weekday?.count == null ? undefined : `${kpiCount(language, o.busiest_weekday.count)} visits`} />
+      <KpiStat labelAr="أكثر ساعة إشغالاً (القاهرة)" labelEn="Busiest hour (Cairo)" value={hourLabel ?? EMPTY} hintAr={o.busiest_hour?.count == null ? undefined : `${kpiCount(language, o.busiest_hour.count)} موعد`} hintEn={o.busiest_hour?.count == null ? undefined : `${kpiCount(language, o.busiest_hour.count)} visits`} />
+    </div>
+    <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3">
+      <KpiStat labelAr="إشعار بانتظار الإرسال" labelEn="Pending" value={kpiCount(language, o.notifications.pending)} />
+      <KpiStat labelAr="قيد الإرسال" labelEn="Sending" value={kpiCount(language, o.notifications.sending)} />
+      <KpiStat labelAr="أُرسلت" labelEn="Sent" value={kpiCount(language, o.notifications.sent)} />
+      <KpiStat labelAr="أُلغيت" labelEn="Cancelled" value={kpiCount(language, o.notifications.cancelled)} />
+      <KpiStat labelAr="فشلت" labelEn="Failed" value={kpiCount(language, o.notifications.failed)} />
+    </div>
+  </section>;
 }

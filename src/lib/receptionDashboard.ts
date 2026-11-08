@@ -38,6 +38,30 @@ export type ReceptionPatientActivityDay = {
   returning_patients: number;
 };
 
+export type ReceptionKpiStrip = {
+  // Attendance pointers keep the RESOLVED-denominator semantics of the
+  // administrator KPI seam (issue #94): cancellations on future dates are
+  // pre-visit cancellations and never enter the resolved denominator.
+  attendance: {
+    completed: number;
+    resolved_visits: number;
+    /** Past-date cancellations: missed visits that need follow-up. */
+    visits_requiring_followup: number;
+    pre_visit_cancellations: number;
+  };
+  scheduling: {
+    pending_confirmations: number;
+    /** Visits that were successfully rescheduled within the window. */
+    rescheduled_visits: number;
+  };
+  retention: {
+    /** Patients with a completed visit in the window (rebooking anchors). */
+    rebooking_anchors: number;
+    /** Anchors followed by another completed visit within 30 days. */
+    rebooked_30: number;
+  };
+};
+
 export type ReceptionDashboard = {
   ok: boolean;
   code: string | null;
@@ -62,6 +86,10 @@ export type ReceptionDashboard = {
     returning_patients: number;
     per_day: ReceptionPatientActivityDay[];
   };
+  // Issue #94: additive, non-financial strip. Optional so older payloads and
+  // unit fixtures without the migration keep rendering. It must never gain
+  // money fields — the finance vocabulary stays administrator-only.
+  kpi_strip?: ReceptionKpiStrip;
 };
 
 /** One-line plain-text summary of the dashboard for assistive technology. */

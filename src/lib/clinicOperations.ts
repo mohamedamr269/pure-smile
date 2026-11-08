@@ -173,6 +173,104 @@ export type ClinicAnalytics = {
   };
 };
 
+// Issue #94: server-computed KPI families for the administrator analytics
+// tabs. Field names mirror the `admin_kpi_analytics` payload exactly; every
+// rate is rounded server-side (4 dp) and reported as null when its
+// denominator is empty rather than zero.
+export type ClinicKpis = {
+  ok: boolean;
+  code: string | null;
+  date_range: { from: string; to: string };
+  currency: 'EGP';
+  filters: { doctor: string | null; service: string | null; status: string | null };
+  kpis: {
+    attendance: {
+      counts: {
+        pending: number;
+        confirmed: number;
+        cancelled: number;
+        completed: number;
+      };
+      /** Completed + cancellations whose visit date already passed. */
+      resolved_visits: number;
+      /** Future-date cancellations: excluded from the denominator, own count. */
+      pre_visit_cancellations: number;
+      no_show: number;
+      attendance_rate: number | null;
+      no_show_rate: number | null;
+      per_doctor: Array<{
+        doctor_slug: string;
+        doctor_name_ar: string;
+        doctor_name_en: string;
+        completed: number;
+        no_show: number;
+        resolved_visits: number;
+        attendance_rate: number | null;
+      }>;
+    };
+    retention: {
+      new_patients: number;
+      returning_patients: number;
+      rebooking_anchors: number;
+      rebooked_30: number;
+      rebooked_90: number;
+      waitlist_created: number;
+      waitlist_booked: number;
+      waitlist_waiting: number;
+      waitlist_conversion_rate: number | null;
+    };
+    utilization: {
+      published_minutes: number;
+      booked_minutes: number;
+      closed_days: number;
+      utilization_rate: number | null;
+      per_doctor: Array<{
+        doctor_slug: string;
+        doctor_name_ar: string;
+        doctor_name_en: string;
+        published_minutes: number;
+        booked_minutes: number;
+        utilization_rate: number | null;
+      }>;
+    };
+    money: {
+      // Appointment-time price snapshots (#85); never mixed with the ledger.
+      snapshots: {
+        booked_total: number;
+        priced_appointments: number;
+        unpriced_appointments: number;
+        avg_visit_sum_egp: number;
+        avg_visit_count: number;
+        avg_visit_value_egp: number | null;
+      };
+      // Audited ledger (ADR-0005); date-range-only filters.
+      ledger: {
+        revenue: number;
+        expenses: number;
+        net: number;
+        filter_note?: string;
+      };
+    };
+    operations: {
+      lead: {
+        minutes_total: number;
+        count: number;
+        avg_lead_days: number | null;
+      };
+      reschedule: { count: number; visits: number };
+      busiest_weekday: { weekday: number | null; count: number | null } | null;
+      busiest_hour: { hour: number | null; count: number | null } | null;
+      notifications: {
+        pending: number;
+        sending: number;
+        sent: number;
+        cancelled: number;
+        failed: number;
+      };
+    };
+  };
+};
+
 export type OperationResult<T> = { ok: true; value: T } | { ok: false; code: string };
 
 export type ClinicFinanceEntry = {
@@ -384,6 +482,29 @@ export async function fetchClinicAnalytics(filters: {
   });
   if (error || !data) return { ok: false, code: 'unavailable' };
   const result = data as ClinicAnalytics;
+  return result.ok ? { ok: true, value: result } : { ok: false, code: result.code ?? 'unavailable' };
+}
+
+// Issue #94: administrator-only KPI families for the analytics tabs. All
+// aggregates are computed server-side; the browser never does KPI math.
+// Receptionists (and any non-administrator role) are refused server-side.
+export async function fetchClinicKpis(filters: {
+  fromDate: string;
+  toDate: string;
+  doctor: string;
+  service: string;
+  status: string;
+}): Promise<OperationResult<ClinicKpis>> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('admin_kpi_analytics', {
+    p_from_date: filters.fromDate,
+    p_to_date: filters.toDate,
+    p_doctor: filters.doctor || null,
+    p_service: filters.service || null,
+    p_status: filters.status || null,
+  });
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  const result = data as ClinicKpis;
   return result.ok ? { ok: true, value: result } : { ok: false, code: result.code ?? 'unavailable' };
 }
 
