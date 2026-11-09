@@ -1926,6 +1926,148 @@ rollback;
     assert.match(misaligned.data.code, /misaligned|too_soon|out_of_range/);
   });
 
+  test('book_appointment rejects a midnight-crossing start with outside_hours (weekly and hours-exception branches)', async () => {
+    // Regression for the security-audit finding (FD-1): the within-hours gate
+    // compared `time + interval` against bare `time` window ends, which wraps
+    // at midnight — a 23:30 start whose 40-minute span ends 00:10 satisfied
+    // even a 09:00-17:00 window, persisting a confirmed appointment outside
+    // published hours. The bounded visit fit (integer minutes of day, the
+    // available_slots hotfix technique) must reject such starts instead.
+    const daysAhead = [3, 4, 5, 6, 7, 8, 9].map((n) => addDays(cairoToday(), n));
+    const exceptions = await service
+      .from('schedule_exceptions')
+      .select('exception_date')
+      .eq('doctor_slug', DOCTOR);
+    assert.ifError(exceptions.error);
+    const exceptionDates = new Set((exceptions.data ?? []).map((r) => String(r.exception_date)));
+    const exceptionFreeDays = daysAhead.filter((d) => !exceptionDates.has(d));
+    assert.ok(exceptionFreeDays.length >= 2, 'two exception-free future days exist within the horizon');
+
+    const wrapBooking = (day, phoneSuffix) => anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE,
+      p_start: instantForCairoWall(day, 23, 30),
+      p_full_name: 'Midnight Wrap', p_phone: FIXTURE_PHONE(phoneSuffix), p_email: null, p_notes: null,
+    });
+    const noRow = async (phoneSuffix) => {
+      const rows = await service.from('appointments').select('id')
+        .eq('doctor', DOCTOR)
+        .like('phone', `${PHONE_PREFIX}${String(phoneSuffix).padStart(2, '0')}%`);
+      assert.ifError(rows.error);
+      assert.equal(rows.data.length, 0, 'a rejected booking never persists a row');
+    };
+
+    // Weekly branch: exactly one 09:00-17:00 window for the chosen weekday
+    // (pre-existing rows come back through the suite's after() restore).
+    const weeklyDay = exceptionFreeDays[exceptionFreeDays.length - 1];
+    const weekday = new Date(`${weeklyDay}T12:00:00Z`).getUTCDay();
+    const existingHours = await service
+      .from('doctor_weekly_hours')
+      .select('id')
+      .eq('doctor_slug', DOCTOR)
+      .eq('weekday', weekday);
+    assert.ifError(existingHours.error);
+    if ((existingHours.data ?? []).length > 0) {
+      const del = await service.from('doctor_weekly_hours')
+        .delete().in('id', existingHours.data.map((r) => r.id));
+      assert.ifError(del.error);
+    }
+    const installed = await service.from('doctor_weekly_hours').insert([
+      { doctor_slug: DOCTOR, weekday, starts_at_local: '09:00:00', ends_at_local: '17:00:00' },
+    ]);
+    assert.ifError(installed.error);
+
+    const weekly = await wrapBooking(weeklyDay, 21);
+    assert.ifError(weekly.error);
+    assert.equal(weekly.data.ok, false);
+    assert.equal(weekly.data.code, 'outside_hours');
+    await noRow(21);
+
+    // Hours-exception branch: the same wrapped span must also fail against a
+    // day-specific hours row of identical shape.
+    const exceptionDay = exceptionFreeDays[0];
+    suiteExceptionDates.add(exceptionDay);
+    const insHours = await service.from('schedule_exceptions').insert({
+      doctor_slug: DOCTOR, exception_date: exceptionDay, kind: 'hours',
+      starts_at_local: '09:00:00', ends_at_local: '17:00:00',
+      reason_ar: '', reason_en: `midnight-wrap probe ${RUN_TAG}`,
+    });
+    assert.ifError(insHours.error);
+
+    const viaException = await wrapBooking(exceptionDay, 22);
+    assert.ifError(viaException.error);
+    assert.equal(viaException.data.ok, false);
+    assert.equal(viaException.data.code, 'outside_hours');
+    await noRow(22);
+  });
+
+  test('self-service reschedule rejects a midnight-crossing start with outside_hours (start and row unchanged)', async () => {
+    // Regression for the security-audit finding (FD-2): a token holder calling
+    // the RPC directly could move a confirmed appointment to 23:45 whose
+    // 40-minute span wrapped to 00:25, defeating the 06:00-23:59 window (and
+    // any published window) because the wrapped end satisfies the comparison.
+    const daysAhead = [4, 5, 6, 7, 8, 9].map((n) => addDays(cairoToday(), n));
+    const exceptions = await service
+      .from('schedule_exceptions')
+      .select('exception_date')
+      .eq('doctor_slug', DOCTOR);
+    assert.ifError(exceptions.error);
+    const exceptionDates = new Set((exceptions.data ?? []).map((r) => String(r.exception_date)));
+    const day = daysAhead.find((candidate) => !exceptionDates.has(candidate));
+    assert.ok(day, 'an exception-free future day exists within the horizon');
+
+    const { data: listing } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: day,
+    });
+    assert.ifError(listing.error);
+    assert.equal(listing.ok, true);
+    assert.ok(listing.slots.length > 0);
+
+    // Book a confirmed appointment beyond every cutoff window, then mint the
+    // e-mailed token exactly as the delivery edge function would.
+    let booked = null;
+    for (const slot of listing.slots.slice(0, 3)) {
+      const attempt = await anon.rpc('book_appointment', {
+        p_doctor: DOCTOR, p_service: SERVICE, p_start: slot.start,
+        p_full_name: 'Reschedule Wrap', p_phone: FIXTURE_PHONE(23), p_email: null, p_notes: null,
+      });
+      assert.ifError(attempt.error);
+      if (attempt.data.ok) {
+        booked = attempt.data;
+        break;
+      }
+      assert.equal(attempt.data.code, 'conflict', 'slots are conflict-free or failing for wrap reasons alone');
+    }
+    assert.ok(booked, 'a confirmed fixture appointment exists to move');
+
+    const token = tokenFor();
+    const insTok = await service.from('appointment_access_tokens').insert({
+      token_hash: hashOf(token), appointment_id: booked.id,
+    });
+    assert.ifError(insTok.error);
+
+    const before = await service.from('appointments').select('starts_at')
+      .eq('id', booked.id).maybeSingle();
+    assert.ifError(before.error);
+
+    // 23:45 + (30 duration + 10 buffer) = 00:25 next day — crosses midnight;
+    // the bounded fit must refuse it and leave the row untouched.
+    const wrapped = await anon.rpc('self_service_reschedule', {
+      p_token: token, p_start: instantForCairoWall(day, 23, 45),
+    });
+    assert.ifError(wrapped.error);
+    assert.equal(wrapped.data.ok, false);
+    assert.equal(wrapped.data.code, 'outside_hours');
+
+    const afterRow = await service.from('appointments').select('starts_at')
+      .eq('id', booked.id).maybeSingle();
+    assert.ifError(afterRow.error);
+    assert.equal(
+      new Date(afterRow.data.starts_at).getTime(),
+      new Date(before.data.starts_at).getTime(),
+      'a rejected reschedule leaves the appointment row unchanged',
+    );
+  });
+
   test('overlapping weekly windows are unioned: every valid start appears exactly once (issue #6)', async () => {
     assert.equal(SPAN, 40, 'the overlap math below assumes fixture duration 30 + buffer 10');
 
