@@ -14,14 +14,15 @@
  *             pairs and record whether they unify ("invalid credentials"
  *             family) or distinguish, with the exact strings.
  *   leg 2 (confirmations enabled):  the repo config governs
- *             enable_confirmations=false; the hosted contrast is mapped by
- *             recreating ONLY the auth container with
- *             GOTRUE_MAILER_AUTOCONFIRM=false (verified read-back), so a
- *             fresh signup stays unconfirmed and the supplementary
+ *             enable_confirmations=false; the provider's behavior under the
+ *             confirmations-enabled posture is mapped locally — NOT a
+ *             hosted-parity claim — by recreating ONLY the auth container
+ *             with GOTRUE_MAILER_AUTOCONFIRM=false (verified env read-back),
+ *             so a fresh signup stays unconfirmed and the supplementary
  *             distinction — if any — is captured for registered+correct
  *             password, registered+wrong password, and the unregistered
- *             pair. The original env is restored and verified in the
- *             always-running cleanup (three restore attempts allowed).
+ *             pair. The original captured env is restored and verified in
+ *             the always-running cleanup (three restore attempts allowed).
  *
  * Probe rows (auth.users) are swept in the finally phase; the leak check
  * must report zero. Fails closed when probe env is missing. Not wired
@@ -68,7 +69,8 @@ const EMAIL_MARKER = `probe-email-`;
 const EMAIL_LIKE = `${EMAIL_MARKER}%@${EMAIL_DOMAIN}`;
 const RUN_TAG = crypto.randomBytes(3).toString('hex');
 const REQUEST_TIMEOUT_MS = 30000;
-const HEALTH_TIMEOUT_MS = 30000;
+const HEALTH_POLL_MS = 500;
+const HEALTH_POLLS = 60; // bounded best-effort wait (~30 s + per-poll timeouts)
 const RESTART_ATTEMPTS = 3;
 
 const results = [];
@@ -167,6 +169,7 @@ const readAuthImage = () => execFileSync('docker', [
 const recreateAuth = (envPairs, image) => {
   for (const pair of envPairs) {
     if (!pair.includes('=')) throw new Error(`env pair without '=': ${pair.slice(0, 40)}`);
+    if (pair.includes('\n')) throw new Error(`env pair contains a newline: ${pair.slice(0, 40)}`);
   }
   const envFile = path.join(os.tmpdir(), `auth-env-${RUN_TAG}-${crypto.randomBytes(3).toString('hex')}.env`);
   fs.writeFileSync(envFile, envPairs.join('\n') + '\n');
@@ -208,18 +211,19 @@ const authHealthy = async () => {
 };
 
 const waitAuthHealthy = async () => {
-  for (let attempt = 0; attempt < HEALTH_TIMEOUT_MS / 500; attempt++) {
+  for (let attempt = 0; attempt < HEALTH_POLLS; attempt++) {
     if (await authHealthy()) return true;
-    await sleep(500);
+    await sleep(HEALTH_POLL_MS);
   }
   return false;
 };
 
 let originalEnv = null;
 // Any recreateAuth call (flip or a failed flip after rm) means the stack's
-// auth container must be restored with the captured env before we exit.
+// auth container must be restored with the captured env before we exit;
+// restoreAuth clears the flag on success and the finally block re-tries
+// whenever the flag is still set.
 let authTampered = false;
-let authRestored = true;
 let authImage = null;
 
 const restoreAuth = async () => {
@@ -229,16 +233,19 @@ const restoreAuth = async () => {
     try {
       recreateAuth(originalEnv, authImage);
       authTampered = false;
-      restored = await waitAuthHealthy();
+      if (await waitAuthHealthy()) {
+        restored = true;
+      } else {
+        lastError = 'auth /health did not return 200 within the wait budget';
+      }
     } catch (error) {
       lastError = String(error);
     }
   }
-  authRestored = authRestored && restored;
-  record('leg 2 teardown: auth restored to original env (autoconfirm=true) and healthy', restored,
+  record('leg 2 teardown: auth restored to the captured original env and healthy', restored,
     restored
       ? 'stop/rm/run with the captured original env succeeded; healthy=true'
-      : `RESTORE INCOMPLETE ${lastError.slice(0, 120)} — recreate the auth container manually before further probes`);
+      : `RESTORE INCOMPLETE — ${lastError} — recreate the auth container manually before further probes`);
 };
 
 try {
@@ -251,7 +258,6 @@ try {
   const registeredOk = fixture.response.status === 200 && (fixture.parsed?.user?.id || fixture.parsed?.id);
   record('leg 1 (repo config, autoconfirm): test user registered', Boolean(registeredOk),
     `HTTP ${fixture.response.status} ${registeredOk ? 'confirmed (session issued)' : fixture.response.body.slice(0, 120)}`);
-
   const pairA1 = await capturePair('leg 1 pair (a): registered + wrong password')({
     email: emailA, password: 'wrong-password-1',
   });
@@ -284,16 +290,17 @@ try {
       // The rm may have succeeded even if the run failed: the stack is now
       // missing its auth container — the restore below must bring it back.
       authTampered = true;
-      authRestored = false;
       recreationError = error;
     }
     record('leg 2 precondition: auth container recreated with autoconfirm=false', recreationError === null,
       `${recreationError === null ? 'recreated' : String(recreationError).slice(0, 160)}`);
     if (recreationError === null) {
       const healthy = await waitAuthHealthy();
-      flipped = healthy;
-      record('leg 2 precondition: auth healthy after recreate', healthy,
-        `GOTRUE_MAILER_AUTOCONFIRM read-back: ${healthy ? 'false (flip effective)' : 'not healthy'}`);
+      const envReadBack = readAuthEnv().find((p) => p.startsWith('GOTRUE_MAILER_AUTOCONFIRM='));
+      const flippedReadBack = healthy && envReadBack === 'GOTRUE_MAILER_AUTOCONFIRM=false';
+      flipped = flippedReadBack;
+      record('leg 2 precondition: auth healthy after recreate with autoconfirm=false', flippedReadBack,
+        `healthy=${healthy}, env read-back: ${envReadBack ?? 'GOTRUE_MAILER_AUTOCONFIRM missing'}`);
     }
 
     if (flipped) {
@@ -313,8 +320,10 @@ try {
       const pairB2 = await capturePair('leg 2 pair (b): unregistered + any password')({
         email: emailB, password: 'whatever-2',
       });
+      const leg2Unified = pairA2?.code === pairB2?.code && pairA2?.msg === pairB2?.msg;
       note('leg 2 classification (confirmations enabled)',
-        `registered+wrong -> ${JSON.stringify(pairA2?.code)} | registered+correct(unconfirmed) -> ${JSON.stringify(pairA2confirmed?.code)} | unregistered -> ${JSON.stringify(pairB2?.code)}`);
+        `${leg2Unified ? 'UNIFIED — registered+wrong and unregistered carry the same error' : 'DISTINCT — registered+wrong and unregistered differ'}`
+        + ` | registered+wrong -> ${JSON.stringify(pairA2)} | registered+correct(unconfirmed) -> ${JSON.stringify(pairA2confirmed)} | unregistered -> ${JSON.stringify(pairB2)}`);
 
       // Supplementary mapping sanity: confirming the user in DB makes the
       // correct-password login succeed, proving the only blocker was
@@ -322,8 +331,7 @@ try {
       // nulling the stored confirmation_token breaks GoTrue's login query
       // with a 500, so the natural token value stays in place.)
       psql(`update auth.users set email_confirmed_at = now() where email = '${emailC}';`);
-      const confirmedLogin = await postJson(`${URL_BASE}/auth/v1/token?grant_type=password`,
-        { email: emailC, password: 'correct-horse-1' });
+      const confirmedLogin = await login(emailC, 'correct-horse-1');
       const confirmedOk = confirmedLogin.status === 200;
       record('leg 2 mapping sanity: confirmed user logs in with correct password', confirmedOk,
         `HTTP ${confirmedLogin.status} code=${parseError(confirmedLogin)?.code ?? 'none'}`);
@@ -333,9 +341,9 @@ try {
 } finally {
   // ---------------- cleanup (always runs) -----------------------------------
   try {
-    if (authTampered || !authRestored) await restoreAuth();
+    if (authTampered) await restoreAuth();
   } catch (error) {
-    record('leg 2 teardown: auth restored to original env (autoconfirm=true) and healthy', false,
+    record('leg 2 teardown: auth restored to the captured original env and healthy', false,
       `restore attempt failed: ${String(error).slice(0, 160)}`);
   }
   try {
