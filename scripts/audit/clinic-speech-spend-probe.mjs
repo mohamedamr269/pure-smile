@@ -52,6 +52,7 @@ if (configProblem) {
 const FUNCTION_URL = `${PROBE_STACK_URL.replace(/\/$/, '')}/functions/v1/clinic-speech`;
 const MOCK_PORT = Number(process.env.MOCK_PORT ?? 58326);
 const MOCK_PATH = '/mock/v2/tts';
+const MOCK_COST = '0.0161';
 const NEAR_CAP_CHARS = 4999; // text sent in the 50-loop (near the 5000 cap)
 const SEQUENTIAL_INVOKES = 50;
 const MAX_INVOKABLE_MS = 15000; // any single call longer than this looks throttled
@@ -67,25 +68,28 @@ const record = (name, ok, detail) => {
 // returns shaped cost headers the playback handler forwards.
 const mockLog = [];
 const server = http.createServer((req, res) => {
+  if (req.url !== MOCK_PATH) {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'mock: unexpected upstream path' }));
+    return;
+  }
   let body = '';
   req.on('data', (c) => { body += c; });
   req.on('end', () => {
     let textChars = 0;
-    let authorization = null;
     try {
       const parsed = JSON.parse(body);
       textChars = parsed?.text?.length ?? 0;
     } catch { /* malformed only if the handler under test corrupts bodies */ }
-    authorization = req.headers.authorization ?? null;
     mockLog.push({
       hits: mockLog.length + 1,
       at: Date.now(),
       bodyChars: textChars,
-      authorization,
+      authorization: req.headers.authorization ?? null,
     });
     res.writeHead(200, {
       'Content-Type': 'audio/wav',
-      'x-cost': '0.0161',
+      'x-cost': MOCK_COST,
       'x-model': 'probe-model-1',
       'x-request-id': `hit-${mockLog.length}`,
       'x-voice-id': 'probe-voice',
@@ -98,8 +102,7 @@ const server = http.createServer((req, res) => {
 server.listen(MOCK_PORT, '127.0.0.1');
 
 // ------------------------------------------------------------ invoke ------
-const invoke = (text) => new Promise((resolve, reject) => {
-  const started = Date.now();
+const invoke = (text) => new Promise((resolve, reject) => {  const started = Date.now();
   const req = http.request(
     FUNCTION_URL,
     {
@@ -137,6 +140,10 @@ try {
   console.log(`probe stack: ${FUNCTION_URL}`);
   console.log(`mock upstream: 127.0.0.1:${MOCK_PORT}${MOCK_PATH} (embedded, no paid network)`);
 
+  // Fail fast and clear when the mock port is held instead of letting the
+  // first invoke crash into an unhandled bind error.
+  await waitForMock();
+
   // Warmup: boot the edge-runtime worker before timing anything.
   const warmup = await invoke('warmup probe text');
   if (warmup.status === 503) {
@@ -144,7 +151,7 @@ try {
   }
   record(
     'warmup: playback handler + upstream mapping live (200 audio, cost header forwarded)',
-    warmup.status === 200 && warmup.isAudio && warmup.headers['x-cost'] === '0.0161',
+    warmup.status === 200 && warmup.isAudio && warmup.headers['x-cost'] === MOCK_COST,
     `status ${warmup.status}, ${warmup.duration}ms`,
   );
   if (warmup.status !== 200) {
@@ -163,7 +170,7 @@ try {
     const okShape = r.status === 200 && r.isAudio;
     if (!okShape) failed += 1;
     if (r.status === 429 || /rate|quota|limit/i.test(r.text)) throttled += 1;
-    if (r.headers['x-cost'] === '0.0161' && /^hit-\d+$/.test(r.headers['x-request-id'] ?? '')) forwarded += 1;
+    if (r.headers['x-cost'] === MOCK_COST && /^hit-\d+$/.test(r.headers['x-request-id'] ?? '')) forwarded += 1;
     if (i % 10 === 0) {
       console.log(`  after ${i} invokes: fails=${failed}, forwarded=${forwarded}, worst=${worst}ms`);
     }
@@ -184,6 +191,9 @@ try {
     worst <= MAX_INVOKABLE_MS && mean < MAX_INVOKABLE_MS / 10,
     `mean ${mean.toFixed(0)}ms, worst ${worst}ms`,
   );
+  // The mean bound is deliberately 10x tighter than the single-call bound so a
+  // systemic added-delay control fails this record even if each call squeaks
+  // under the single-call ceiling.
 
   // The ONLY per-invoker shaping is the static per-request text cap.
   const atCap = await invoke('a'.repeat(5000));
