@@ -11,13 +11,14 @@
  * "entry snapshot then hold before the update" window is reproduced with a
  * row lock held open in front of it):
  *
- *   session O (flipper):  begin; select ... for update;  <- parks every
- *                         later mutator waiting on that row
- *   visitor/mutator:      self-service RPC call fires and blocks acquiring
- *                         the appointment row lock (both mutators re-read
- *                         the status under `for update` before acting), so
- *                         the locked re-read is parked between its entry
- *                         snapshot and its guarded UPDATE
+ *   session O (flipper):  begin; select ... for update;  <- parks the
+ *                         mutator waiting on that row lock
+ *   visitor/mutator:      self-service RPC call fires and blocks on the
+ *                         appointment row lock (cancel's entry snapshot
+ *                         read; reschedule's locked status re-check), so
+ *                         the staff flip lands while the mutator is
+ *                         parked between its snapshot and its guarded
+ *                         UPDATE
  *   session O:            update appointments set status = '<flip>';
  *                         commit;  <- the flip lands while the mutator is
  *                                     parked at its own re-check
@@ -27,7 +28,12 @@
  *
  * Outcomes are exercised for cancel and reschedule, under the stack's
  * default transaction isolation and again after switching the database
- * default to REPEATABLE READ (restored + pool recycled after the leg).
+ * default to REPEATABLE READ (restored after the leg). Both commit
+ * orderings are recorded: the mutator parked on the row lock while the
+ * flip commits (cancel's entry snapshot read IS that lock read; for
+ * reschedule it is the locked status re-check after its unlocked entry
+ * read), and the reverse ordering where the flip commits first and the
+ * mutator runs after it.
  *
  * Run: node scripts/audit/selfservice-status-race-probe.mjs
  * Requires (fails closed when missing):
@@ -78,6 +84,7 @@ const RESCHEDULE_URL = `${BASE}/rest/v1/rpc/self_service_reschedule`;
 const REQUEST_TIMEOUT_MS = 120000;
 const PARK_POLL_MS = 200;
 const PARK_POLLS = 40; // 8 s ceiling for block-park detection
+const SERIALIZATION_RX = /40001|could not serialize/i;
 // Distinct booking slots: anchors 0-5 (one per scenario) and target hours
 // 6-7 (reschedule p_start) so the doctor-overlap exclusion never blocks a
 // fresh confirmed fixture row and targets never collide with an anchor.
@@ -269,8 +276,8 @@ const sweepProbeRows = () => psql(`begin;
       where appointment_id in (select id from public.appointments
                                 where full_name like '${NAME_MARKER} %');
      delete from public.appointments where full_name like '${NAME_MARKER} %';
-     delete from public.doctor_services where service_slug like 'race-%';
-     delete from public.services where slug like 'race-%';
+     delete from public.doctor_services where service_slug like '${SERVICE_MARKER}-%';
+     delete from public.services where slug like '${SERVICE_MARKER}-%';
      delete from public.schedule_exceptions
       where doctor_slug = '${DOCTOR}' and exception_date = date '${dayIso}'
         and starts_at_local = '09:00:00' and ends_at_local = '23:30:00';
@@ -287,19 +294,21 @@ const leakCheck = () => psql(
       where appointment_id in (select id from public.appointments
                                 where full_name like '${NAME_MARKER} %')),
     (select count(*) from public.services
-      where slug like 'race-%');`,
+      where slug like '${SERVICE_MARKER}-%');`,
 );
 
 /**
- * Wait until the mutator's session is parked on our held lock: count
- * backend waiters on the appointments row. Returns true if parked was
- * observed (sharpest interleaving evidence), false if we proceeded to the
- * flip anyway (classification still correct — commit ordering decides).
+ * Wait until the mutator's own backend is parked on our held lock. Narrow
+ * to the mutator's query text so a stray instance waiter cannot satisfy
+ * this. Returns true when observed (sharpest interleaving evidence), false
+ * if we proceeded to the flip anyway (classification still correct —
+ * commit ordering decides).
  */
 const waitParked = async () => {
   const check = `select count(*) from pg_stat_activity
                    where wait_event_type = 'Lock'
-                     and pid <> pg_backend_pid();`;
+                     and (query ilike '%self_service_cancel%'
+                          or query ilike '%self_service_reschedule%');`;
   for (let attempt = 0; attempt < PARK_POLLS; attempt++) {
     const count = Number(psql(check).trim());
     if (count >= 1) return true;
@@ -310,27 +319,38 @@ const waitParked = async () => {
 
 /**
  * One race scenario under the current session isolation.
- * flip = the staff direct-table status write while the mutator is parked.
+ * flip = the staff direct-table status write; ordering:
+ *   'park-first'  - the mutator is parked on the row lock while the flip
+ *                   commits (the primary two-window reproduction), or
+ *   'flip-first'  - the staff flip commits before the mutator runs
+ *                   (reverse commit ordering).
  */
-const runRace = async ({ mutator, flip, leg, anchorIndex, targetIndex }) => {
+const runRace = async ({ mutator, flip, leg, anchorIndex, targetIndex, ordering = 'park-first' }) => {
   const scenario = `${mutator} vs staff ${flip} flip`;
-  const owner = new PsqlSession();
+  const outcomeLabel = ordering === 'park-first' ? 'mutator parked on the lock during the flip' : 'flip committed before the mutator';
+  const owner = ordering === 'park-first' ? new PsqlSession() : null;
   let parkedObserved = false;
   let rpcCall = null;
   let rpcSession = null;
-  let outcome;
+  let rpcTimer = null;
   try {
     // Leak-safety: clear any leftover probe rows (a previously failed
     // scenario may leave a confirmed row parked on the anchor slot).
     sweepRaceRows();
-    const { id, token } = fixtureAppointment(anchorIndex, `${leg} ${mutator} ${flip}`);
-    // Park: hold the appointment row lock in an uncommitted transaction.
-    const parked = await owner.send(
-      `begin; select id from public.appointments where id = '${id}' for update;`,
-    );
-    if (parked.status !== 'ok') {
-      record(`${scenario} (${leg}): park (row lock) acquired`, false, parked.text || 'session exited at park');
-      return;
+    const { id, token } = fixtureAppointment(anchorIndex, `${leg} ${mutator} ${ordering} ${flip}`);
+
+    if (ordering === 'flip-first') {
+      // Reverse commit ordering: the staff write lands before the mutator.
+      psql(`update public.appointments set status = '${flip}' where id = '${id}';`);
+    } else {
+      // Park: hold the appointment row lock in an uncommitted transaction.
+      const parked = await owner.send(
+        `begin; select id from public.appointments where id = '${id}' for update;`,
+      );
+      if (parked.status !== 'ok') {
+        record(`${scenario} (${leg}): park (row lock) acquired`, false, parked.text || 'session exited at park');
+        return;
+      }
     }
 
     // Fire the visitor call without awaiting: it must park on the lock.
@@ -358,22 +378,30 @@ const runRace = async ({ mutator, flip, leg, anchorIndex, targetIndex }) => {
           const commit = await rpcSession.send('commit;');
           return { status: 'ok', text: commit.text.trim() };
         })(),
-        new Promise((resolve) => setTimeout(() => resolve({ status: 'timeout', text: 'no outcome in 120 s' }), REQUEST_TIMEOUT_MS)),
+        new Promise((resolve) => {
+          rpcTimer = setTimeout(() => resolve({ status: 'timeout', text: `no outcome in ${REQUEST_TIMEOUT_MS} ms` }), REQUEST_TIMEOUT_MS);
+          rpcTimer.unref?.();
+        }),
       ]);
     }
 
-    parkedObserved = await waitParked();
-    if (!parkedObserved) {
-      note('park detection', 'mutator not observed parked on the lock before the flip (proceeding; commit ordering still decides)');
-    }
+    if (ordering === 'park-first') {
+      parkedObserved = await waitParked();
+      if (!parkedObserved) {
+        note('park detection', 'mutator not observed parked on the lock before the flip (proceeding; commit ordering still decides)');
+      }
 
-    // Flip the status + release the lock in the same committed transaction.
-    const flipStep = await owner.send(
-      `update public.appointments set status = '${flip}' where id = '${id}'; commit;`,
-    );
-    if (flipStep.status !== 'ok') {
-      record(`${scenario} (${leg}): flip committed while mutator parked`, false, flipStep.text || 'session exited at flip');
-      return;
+      // Flip the status + release the lock in the same committed transaction.
+      const flipStep = await owner.send(
+        `update public.appointments set status = '${flip}' where id = '${id}'; commit;`,
+      );
+      if (flipStep.status !== 'ok') {
+        // The parked call is still pending: swallow its eventual rejection
+        // (an unhandled rejection would kill the process post-summary).
+        rpcCall.catch(() => {});
+        record(`${scenario} (${leg}): flip committed while mutator parked`, false, flipStep.text || 'session exited at flip');
+        return;
+      }
     }
 
     // The mutator outcome: a rejected HTTP call must record FAIL, not die.
@@ -384,30 +412,36 @@ const runRace = async ({ mutator, flip, leg, anchorIndex, targetIndex }) => {
       record(`${scenario} (${leg}): mutator call resolved`, false, String(error).slice(0, 160));
       return;
     }
-    const r = outcome;
-    const text = (r.text ?? '').trim().slice(0, 160);
-    const body = (r.body ?? '').trim();
-    const status = r.status ?? null;
-    const aborted = /40001|could not serialize/i.test(text) || (r.status === 'exited' && /40001|could not serialize/i.test(r.text ?? ''));
+    const text = (outcome.text ?? '').trim();
+    const body = (outcome.body ?? '').trim();
+    const status = outcome.status ?? null;
+    const aborted = SERIALIZATION_RX.test(text.slice(0, 160));
     const rpcSaysUnavailable = body ? /"ok"\s*:\s*false/i.test(body) : /"ok"\s*:\s*false/i.test(text);
     const rpcSaysOk = body ? /"ok"\s*:\s*true/i.test(body) : /"ok"\s*:\s*true/i.test(text);
+    const unresolved = outcome.status === 'timeout' || (!body && !rpcSaysUnavailable && !rpcSaysOk && !aborted);
 
     const state = rowState(id);
-    const mutated = rpcSaysOk
+    const silentMutation = rpcSaysOk
       || (mutator === 'reschedule' && state.rescheduleCount !== 0)
       || state.tokens === 0;
-    const detail = `${leg}: ${leg === 'read committed' ? `HTTP ${status} ${body || text}` : `${text} ${body}`.trim()} | final row: status=${state.status} reschedule_count=${state.rescheduleCount} tokens=${state.tokens}`;
-    if (mutated) {
-      record(`${scenario} (${leg}): non-confirmed row NOT silently mutated (safe)`, false, detail);
+    const rowDetail = `final row: status=${state.status} reschedule_count=${state.rescheduleCount} tokens=${state.tokens}`;
+    const outcomeText = unresolved
+      ? 'outcome UNRESOLVED'
+      : aborted ? 'aborted (SQLSTATE 40001)' : `rejected ${rpcSaysUnavailable ? '(ok:false unavailable)' : `(status ${status})`}`;
+    const detail = `${leg}: ${leg === 'read committed' ? `HTTP ${status} ${body.slice(0, 160)}` : `${text.slice(0, 160)}`.trim()} | ${rowDetail}`;
+    if (silentMutation) {
+      record(`${scenario} (${leg}, ${outcomeLabel}): SILENT MUTATION of the non-confirmed row (race confirmed)`, false, detail);
+    } else if (unresolved) {
+      record(`${scenario} (${leg}, ${outcomeLabel}): non-confirmed row preserved`, false, `${outcomeText} — evidence incomplete, treat as FAIL | ${detail}`);
     } else {
       record(
-        `${scenario} (${leg}): non-confirmed row NOT silently mutated (safe)`,
+        `${scenario} (${leg}, ${outcomeLabel}): non-confirmed row preserved`,
         true,
-        `${aborted ? 'aborted (SQLSTATE 40001)' : `rejected ${rpcSaysUnavailable ? '(ok:false unavailable)' : `(status ${status})`}`}${parkedObserved ? ' | mutator observed parked on the lock during the flip' : ''} | ${detail}`,
+        `${outcomeText}${parkedObserved ? ' | mutator observed parked on the lock during the flip' : ''} | ${detail}`,
       );
     }
   } finally {
-    closeSession(owner);
+    if (owner) closeSession(owner);
     if (rpcSession) closeSession(rpcSession);
   }
 };
@@ -436,7 +470,7 @@ try {
   const windowRows = Number(psql(
     `select count(*) from public.schedule_exceptions
       where doctor_slug = '${DOCTOR}' and exception_date = date '${dayIso}'
-        and kind = 'hours';`,
+        and kind = 'hours' and starts_at_local = '09:00:00' and ends_at_local = '23:30:00';`,
   ).trim());
   record('fixture: probe service installed and the hours window actually applied', windowRows === 1, `days after: ${dayIso}, window rows: ${windowRows}`);
 
@@ -449,12 +483,15 @@ try {
     defaultIso,
   );
 
-  // cancel vs cancelled flip (anchor slot 0)
+  // cancel vs cancelled flip, mutator parked first (anchor 0)
   await runRace({ mutator: 'cancel', flip: 'cancelled', leg: 'read committed', anchorIndex: 0, targetIndex: 6 });
-  // cancel vs completed flip (anchor slot 1)
+  // cancel vs completed flip, mutator parked first (anchor 1)
   await runRace({ mutator: 'cancel', flip: 'completed', leg: 'read committed', anchorIndex: 1, targetIndex: 6 });
-  // reschedule vs cancelled flip (anchor slot 2, target hour 6)
+  // reschedule vs cancelled flip, mutator parked first (anchor 2, target hour 7)
   await runRace({ mutator: 'reschedule', flip: 'cancelled', leg: 'read committed', anchorIndex: 2, targetIndex: 7 });
+  // reverse commit ordering: the staff flip commits before the mutator runs
+  await runRace({ mutator: 'cancel', flip: 'cancelled', leg: 'read committed', anchorIndex: 3, targetIndex: 6, ordering: 'flip-first' });
+  await runRace({ mutator: 'reschedule', flip: 'cancelled', leg: 'read committed', anchorIndex: 4, targetIndex: 7, ordering: 'flip-first' });
 
   // ---------------- leg 2: switch the database default to REPEATABLE READ --
   try {
@@ -469,9 +506,9 @@ try {
 
     // The mutator leg runs the RPC inside an explicit RR transaction, so the
     // PostgREST pool's stale connection never mutes the tested isolation.
-    await runRace({ mutator: 'cancel', flip: 'cancelled', leg: 'repeatable read', anchorIndex: 3, targetIndex: 6 });
-    await runRace({ mutator: 'cancel', flip: 'completed', leg: 'repeatable read', anchorIndex: 4, targetIndex: 7 });
-    await runRace({ mutator: 'reschedule', flip: 'cancelled', leg: 'repeatable read', anchorIndex: 5, targetIndex: 6 });
+    await runRace({ mutator: 'cancel', flip: 'cancelled', leg: 'repeatable read', anchorIndex: 5, targetIndex: 6 });
+    await runRace({ mutator: 'cancel', flip: 'completed', leg: 'repeatable read', anchorIndex: 6, targetIndex: 7 });
+    await runRace({ mutator: 'reschedule', flip: 'cancelled', leg: 'repeatable read', anchorIndex: 7, targetIndex: 6 });
 
     // ---- restore the stack default (never leave the probe leg behind) -----
     psql(`alter database postgres set default_transaction_isolation = DEFAULT;`);
