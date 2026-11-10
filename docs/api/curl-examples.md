@@ -475,6 +475,25 @@ Cancellation is allowed only more than three hours before the appointment.
 Inside that cutoff the API returns `422 cutoff`; the secure token is invalidated
 after cancellation.
 
+## POST /v1/appointments/verification/request — ask for a phone verification code
+
+A patient who lost the booking link can prove possession of the booking's
+phone: the clinic's messaging workflow sends a 6-digit code to the registered
+number. The answer is identical whether the reference exists or not, so a
+reference can never be probed. Codes expire in 10 minutes and one booking
+can ask at most once per 60 seconds (three per hour) — suppression is silent.
+
+```sh
+curl -sS "$BASE/v1/appointments/verification/request" \
+  -H "apikey: $ANON" \
+  -H "Authorization: Bearer $ANON" \
+  -H "Content-Type: application/json" \
+  -d '{"booking_reference":"MRWSWKF2"}'
+```
+
+The response never contains the code, the phone, or any booking data — the
+code travels only through the clinic's own messaging channel.
+
 ## Staff patient records (issue #66)
 
 Production base (canonical): `STAFF_BASE = $BASE = https://pure-smile-clinic-egypt.vercel.app/api`

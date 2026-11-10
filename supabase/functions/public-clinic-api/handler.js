@@ -133,6 +133,19 @@ export const DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60;
 /** POST-only route table: `/v1/appointments/<action>`. */
 export const APPOINTMENT_ACTIONS = new Set(['booking', 'lookup', 'cancel', 'reschedule']);
 
+/** POST-only route table: `/v1/appointments/verification/<action>` (issue #123).
+ *  The executor map inside the handler (request now; confirm with #124)
+ *  defines which actions exist — unknown actions answer 404. */
+
+/** Readable Booking ID shape (the same alphabet the booking route returns;
+ *  uppercase, 8 characters, no confusable digits). */
+export const BOOKING_REFERENCE_PATTERN = /^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$/;
+
+/** Verification endpoints carry their own tighter IP budget (spec #122):
+ *  the per-client fixed window is 20 requests/minute. */
+export const VERIFICATION_RATE_LIMIT = 20;
+export const VERIFICATION_RATE_LIMIT_WINDOW_SECONDS = 60;
+
 export const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
 // A patient-supplied key is an opaque correlation marker, not data: bounded
 // length only (the server hashes it; its content never matters to logic).
@@ -380,16 +393,21 @@ export function makeHandler(deps = {}) {
    * the server-side source (`x-forwarded-for`, which the edge gateway owns —
    * the caller's own headers are never trusted as a key input alone) plus a
    * scope salt; a missing/blank header degrades to one shared bucket.
+   * Route families can carry their own scope salt and per-client budget
+   * (the verification endpoints run a tighter 20/minute).
    */
-  const checkRateLimit = async (forwardedFor) => {
+  const checkRateLimit = async (forwardedFor, {
+    scope = 'public-clinic-api/v1',
+    clientLimit = perLimit,
+  } = {}) => {
     const [clientKey, globalKey] = await Promise.all([
-      sha256Hex(`${forwardedFor ?? ''}\npublic-clinic-api/v1`),
-      sha256Hex('public-clinic-api/v1\n__global__'),
+      sha256Hex(`${forwardedFor ?? ''}\n${scope}`),
+      sha256Hex(`${scope}\n__global__`),
     ]);
     const [perClient, globalBucket] = await Promise.all([
       restServiceRpc('check_public_api_rate_limit', {
         p_client_key: clientKey,
-        p_limit: perLimit,
+        p_limit: clientLimit,
         p_window_seconds: windowSeconds,
       }),
       restServiceRpc('check_public_api_rate_limit', {
@@ -400,7 +418,7 @@ export function makeHandler(deps = {}) {
     ]);
 
     const limit = Math.min(
-      Number.isFinite(Number(perClient.limit)) ? Number(perClient.limit) : perLimit,
+      Number.isFinite(Number(perClient.limit)) ? Number(perClient.limit) : clientLimit,
       Number.isFinite(Number(globalBucket.limit)) ? Number(globalBucket.limit) : globalLimit,
     );
     const refusal = [perClient, globalBucket].find((r) => r.allowed === false);
@@ -932,6 +950,67 @@ export function makeHandler(deps = {}) {
     return okData({ rescheduled: true });
   };
 
+  /** A verification-code request (issue #123, spec #122): the patient
+   *  supplies only the readable Booking ID. The service-role RPC resolves it,
+   *  generates/stores the code hash-only, and answers the raw code ONLY to
+   *  this boundary — which forwards it into the webhook event while the
+   *  patient always sees the same indistinguishable envelope, whether the
+   *  reference exists, is not confirmable, or the per-booking throttles
+   *  (1/60s, 3/hour) silently suppress the send to protect the owner's
+   *  phone. No phone number, booking detail, or existence hint ever leaves. */
+  const handleVerificationRequest = async (req) => {
+    const body = await readJsonBody(req);
+    checkBodyFields(body, ['booking_reference']);
+    const reference = requireString(body, 'booking_reference', {
+      pattern: BOOKING_REFERENCE_PATTERN, min: 8, max: 8,
+    });
+
+    const result = await restServiceRpc('appointment_verification_request', {
+      p_booking_reference: reference,
+    });
+
+    if (result.ok === true) {
+      if (typeof result.code !== 'string' || !/^\d{6}$/.test(result.code)
+        || typeof result.appointment_id !== 'string'
+        || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(result.appointment_id)) {
+        throw new BackendUnavailable('verification verdict');
+      }
+      dispatchVerificationWebhook({
+        appointmentId: result.appointment_id,
+        verificationId: typeof result.verification_id === 'string' ? result.verification_id : null,
+        code: result.code,
+        expiresAt: typeof result.expires_at === 'string' ? result.expires_at : null,
+      });
+    }
+    return { status: 'sent_if_found', expires_in_seconds: 600 };
+  };
+
+  /** Best-effort dispatch of the verification-code delivery: the webhook
+   *  function owns the clinic's n8n endpoint configuration and builds the
+   *  full event. Failure never changes the patient-facing envelope (the
+   *  verification row expires on its own; the patient can request again). */
+  const dispatchVerificationWebhook = ({ appointmentId, verificationId, code, expiresAt }) => {
+    const delivery = Promise.resolve()
+      .then(() => fetchImpl(`${String(env.SUPABASE_URL).replace(/\/+$/, '')}/functions/v1/appointment-webhook`, {
+        method: 'POST',
+        headers: anonHeaders(),
+        body: JSON.stringify({
+          delivery: 'verification',
+          appointmentId,
+          ...(verificationId ? { verificationId } : {}),
+          code,
+          ...(expiresAt ? { expiresAt } : {}),
+        }),
+        signal: AbortSignal.timeout(5000),
+      }))
+      .then(() => undefined, () => undefined);
+    try {
+      waitUntil(delivery);
+    } catch {
+      // The request answer is already fixed; delivery is best-effort.
+    }
+  };
+
   // --- routing -------------------------------------------------------------
 
   /** Cheap path-shape validation, answered BEFORE the rate limiter so a
@@ -965,6 +1044,12 @@ export function makeHandler(deps = {}) {
     reschedule: handleSelfServiceReschedule,
   };
 
+  const verificationExecutors = {
+    request: handleVerificationRequest,
+    // `confirm` arrives with slice 2 (issue #124); until then the route
+    // shape is reserved and answers not_found like any unknown action.
+  };
+
   return async function handler(req) {
     if (req.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: { ...corsHeaders } });
@@ -993,6 +1078,25 @@ export function makeHandler(deps = {}) {
 
       // Patient appointment routes (issue #65): POST-only, exact action.
       if (segments[0] === 'appointments') {
+        // Verification sub-routes (issue #123): `/appointments/verification/<action>`,
+        // POST-only, with their own tighter scoped IP budget.
+        if (segments[1] === 'verification') {
+          const verificationAction = segments[2];
+          const executor = verificationExecutors[verificationAction];
+          if (segments.length !== 3 || !executor) {
+            throw new RequestError('not_found', 404);
+          }
+          if (req.method !== 'POST') {
+            throw new RequestError('method_not_allowed', 405, { allow: 'POST, OPTIONS' });
+          }
+          const verdict = await checkRateLimit(req.headers.get('x-forwarded-for'), {
+            scope: 'public-clinic-api/v1/verification',
+            clientLimit: VERIFICATION_RATE_LIMIT,
+          });
+          if (!verdict.allowed) return rateLimitRefusalResponse(verdict);
+          const result = await executor(req);
+          return json(result, 200, rateLimitSuccessHeaders(verdict));
+        }
         const action = segments[1];
         if (segments.length !== 2 || !APPOINTMENT_ACTIONS.has(action)) {
           throw new RequestError('not_found', 404);

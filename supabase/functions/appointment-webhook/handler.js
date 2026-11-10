@@ -185,11 +185,17 @@ export function makeHandler(deps = {}) {
     let appointmentId;
     let delivery;
     let patientToken;
+    let verificationId;
+    let verificationCode;
+    let verificationExpiresAt;
     try {
       const body = await req.json();
       appointmentId = body?.appointmentId;
       delivery = body?.delivery;
       patientToken = body?.token;
+      verificationId = body?.verificationId;
+      verificationCode = body?.code;
+      verificationExpiresAt = body?.expiresAt;
     } catch {
       appointmentId = undefined;
     }
@@ -199,6 +205,22 @@ export function makeHandler(deps = {}) {
         appointmentId,
         patientToken,
         req,
+        env,
+        fetchImpl,
+        nowMs,
+        webhookUrl,
+        authHeader,
+        authValue: APPOINTMENT_WEBHOOK_AUTH_VALUE,
+        webhookTimeoutMs,
+      });
+    }
+
+    if (delivery === 'verification') {
+      return deliverVerificationCode({
+        appointmentId,
+        verificationId,
+        code: verificationCode,
+        expiresAt: verificationExpiresAt,
         env,
         fetchImpl,
         nowMs,
@@ -354,6 +376,99 @@ export function makeHandler(deps = {}) {
       return json({ sent: false, reason: 'error' });
     }
   };
+}
+
+/** Deliver a verification-code event (issue #123, spec #122). Called by the
+ * public-clinic-api Edge Function right after the service-role verification
+ * RPC minted a code for a confirmed booking. The RAW code exists only inside
+ * the delivered event — it is hash-only in the database and never stored in
+ * any queued table. Delivery mirrors the booking event's conventions
+ * (optional auth header, bounded timeout, Idempotency-Key) and stays
+ * fail-safe: a delivery failure never alters the patient's already-answered
+ * request, and the code simply expires unused. */
+async function deliverVerificationCode({
+  appointmentId,
+  verificationId,
+  code,
+  expiresAt,
+  env,
+  fetchImpl,
+  nowMs,
+  webhookUrl,
+  authHeader,
+  authValue,
+  webhookTimeoutMs,
+}) {
+  if (
+    typeof appointmentId !== 'string'
+    || appointmentId.length === 0
+    || appointmentId.length > 100
+    || typeof verificationId !== 'string'
+    || verificationId.length === 0
+    || verificationId.length > 100
+    || typeof code !== 'string'
+    || !/^\d{6}$/.test(code)
+  ) {
+    return json({ sent: false, reason: 'bad_request' }, 400);
+  }
+
+  const serviceHeaders = {
+    apikey: env.SUPABASE_SERVICE_ROLE_KEY,
+    Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+  };
+
+  // Confirm the appointment exists and is confirmed. Unlike the
+  // booking-created event there is NO recent-creation window: a code request
+  // is patient-driven and can come at any point in the visit's life.
+  let appointment;
+  try {
+    const res = await fetchImpl(
+      `${env.SUPABASE_URL}/rest/v1/appointments?id=eq.${encodeURIComponent(appointmentId)}&select=id,status,booking_reference,phone`,
+      { headers: serviceHeaders },
+    );
+    if (!res.ok) return json({ sent: false, reason: 'lookup_failed' });
+    const rows = await res.json();
+    appointment = Array.isArray(rows) ? rows[0] : undefined;
+  } catch {
+    return json({ sent: false, reason: 'lookup_failed' });
+  }
+  if (!appointment) return json({ sent: false, reason: 'not_found' });
+  if (appointment.status !== 'confirmed') return json({ sent: false, reason: 'not_confirmable' });
+
+  // The verification id (the minted row's UUID) keeps the idempotency key
+  // unique per minted code: a later, legitimate re-request for the same
+  // booking must never be deduplicated away by the clinic's endpoint.
+  const eventId = `verification.requested:${verificationId}`;
+  const event = {
+    event_id: eventId,
+    event: 'verification.requested',
+    type: 'verification.requested',
+    booking_reference: appointment.booking_reference ?? null,
+    patient: { phone: appointment.phone ?? null },
+    verification: {
+      code,
+      ...(typeof expiresAt === 'string' && expiresAt.length > 0 ? { expires_at: expiresAt } : {}),
+    },
+    occurred_at: new Date(nowMs()).toISOString(),
+  };
+
+  try {
+    const headers = { 'content-type': 'application/json', 'Idempotency-Key': eventId };
+    if (authHeader) {
+      headers[authHeader] = authValue.trim();
+    }
+    const send = await fetchImpl(webhookUrl.toString(), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(event),
+      signal: AbortSignal.timeout(webhookTimeoutMs),
+    });
+    if (!send.ok) return json({ sent: false, reason: 'webhook_failed' });
+  } catch {
+    return json({ sent: false, reason: 'webhook_failed' });
+  }
+
+  return json({ sent: true });
 }
 
 /** Deliver database-triggered change snapshots. The trigger records either the

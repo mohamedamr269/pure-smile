@@ -617,6 +617,138 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     }
   });
 
+  test('verification request (issue #123): a confirmed reference answers the indistinguishable envelope and stores the code hash-only', async () => {
+    // Fixture: a confirmed booking on an otherwise-unused late slot.
+    const from = addDays(cairoToday(), 5);
+    const to = addDays(cairoToday(), 7);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    assert.equal(availability.status, 200, JSON.stringify(availability.body));
+    const minInstant = Date.now() + 3 * 60 * 60 * 1000;
+    let verificationSlot = null;
+    for (const day of availability.body.data.days) {
+      for (const slot of day.slots ?? []) {
+        if (day.code === null && Date.parse(slot.start) > minInstant) { verificationSlot = slot.start; break; }
+      }
+      if (verificationSlot) break;
+    }
+    assert.ok(verificationSlot, 'the fixture schedule must offer a late bookable slot');
+    const booked = await bookViaApi({
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: verificationSlot,
+      full_name: `مريض تحقق ${RUN_TAG}`,
+      phone: phoneFor('z'),
+    }, `it-${RUN_TAG}-verif`);
+    assert.equal(booked.status, 200, JSON.stringify(booked.body));
+    const reference = booked.body.data.booking_reference;
+    const appointmentRow = await trackCreatedRows(reference);
+
+    const { status, body } = await apiCall('/appointments/verification/request', {
+      body: { booking_reference: reference },
+    });
+    assert.equal(status, 200, JSON.stringify(body));
+    assert.deepEqual(body, { status: 'sent_if_found', expires_in_seconds: 600 });
+    assert.ok(!JSON.stringify(body).includes(phoneFor('z')), 'the phone never crosses the envelope');
+    assert.ok(!JSON.stringify(body).includes(reference), 'no booking data is echoed');
+
+    // Hash-only storage: the row carries a SHA-256 hex digest and no raw
+    // code column exists at all.
+    const rows = await service.from('appointment_verifications')
+      .select('*').eq('appointment_id', appointmentRow.id);
+    assert.ifError(rows.error);
+    assert.equal(rows.data.length, 1, 'exactly one verification row was minted');
+    const row = rows.data[0];
+    assert.match(row.code_hash, /^[0-9a-f]{64}$/);
+    assert.equal('code' in row, false, 'no raw code column');
+    assert.equal(row.consumed_at, null);
+    assert.ok(Date.parse(row.expires_at) > Date.now() + 9 * 60 * 1000, 'the code lives ~10 minutes');
+
+    // A request for an unknown (shape-valid) reference is byte-identical.
+    const unknown = await apiCall('/appointments/verification/request', {
+      body: { booking_reference: 'ZZZZZZZZ' },
+    });
+    assert.equal(unknown.status, 200);
+    assert.deepEqual(unknown.body, body, 'existence is never distinguishable');
+    const unknownRows = await service.from('appointment_verifications')
+      .select('id', { count: 'exact', head: true })
+      .eq('appointment_id', appointmentRow.id);
+    assert.ifError(unknownRows.error);
+    assert.equal(unknownRows.count, 1, 'an unknown reference stores nothing');
+
+    // The 60-second per-booking throttle silently suppresses: the patient
+    // sees the same envelope, and no second row is minted.
+    const repeat = await apiCall('/appointments/verification/request', {
+      body: { booking_reference: reference },
+    });
+    assert.equal(repeat.status, 200);
+    assert.deepEqual(repeat.body, body, 'throttled requests stay indistinguishable');
+    const afterRepeat = await service.from('appointment_verifications')
+      .select('id', { count: 'exact', head: true })
+      .eq('appointment_id', appointmentRow.id);
+    assert.ifError(afterRepeat.error);
+    assert.equal(afterRepeat.count, 1, 'the 60-second throttle minted no second code');
+
+    // The 3-per-rolling-hour cap: with two older rows added, the booking is
+    // at its hourly budget — the next request is silently suppressed too.
+    const backdated = [1, 2].map((n) => ({
+      appointment_id: appointmentRow.id,
+      code_hash: 'a'.repeat(64),
+      expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      created_at: new Date(Date.now() - n * 60 * 1000).toISOString(),
+    }));
+    const ins = await service.from('appointment_verifications').insert(backdated);
+    assert.ifError(ins.error);
+    const third = await apiCall('/appointments/verification/request', {
+      body: { booking_reference: reference },
+    });
+    assert.equal(third.status, 200);
+    assert.deepEqual(third.body, body, 'the hourly cap is equally silent');
+    const afterHourly = await service.from('appointment_verifications')
+      .select('id', { count: 'exact', head: true })
+      .eq('appointment_id', appointmentRow.id);
+    assert.ifError(afterHourly.error);
+    assert.equal(afterHourly.count, 3, 'the hourly cap minted no fourth code');
+  });
+
+  test('verification RPC is service-role-only: anon keys can neither mint codes nor read them', async () => {
+    const res = await globalThis.fetch(`${URL}/rest/v1/rpc/appointment_verification_request`, {
+      method: 'POST',
+      headers: {
+        apikey: ANON_KEY,
+        authorization: `Bearer ${ANON_KEY}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ p_booking_reference: 'ZZZZZZZZ' }),
+    });
+    assert.notEqual(res.status, 200, 'anon callers must never drive the verification RPC');
+    assert.ok(!JSON.stringify(await res.json()).includes('"ok":true'));
+
+    // Contrast: the service role CAN call it (this is the edge function's
+    // own credential), and an unknown reference honestly answers not_found.
+    const serviceCall = await service.rpc('appointment_verification_request', { p_booking_reference: 'ZZZZZZZZ' });
+    assert.ifError(serviceCall.error);
+    assert.deepEqual(serviceCall.data, { ok: false, code: 'not_found' });
+  });
+
+  test('verification IP budget: the scoped 20/minute bucket answers 429 with Retry-After', async () => {
+    // Shape-valid unknown references: cheap, store nothing, and identical
+    // until the scoped per-client window closes. This block runs last among
+    // the verification tests because it exhausts that scope's budget.
+    let refused = null;
+    for (let i = 0; i < 30 && !refused; i++) {
+      const res = await apiCall('/appointments/verification/request', {
+        body: { booking_reference: `Z${'2'.repeat(7)}`.slice(0, 8) },
+      });
+      if (res.status === 429) refused = res;
+      else assert.equal(res.status, 200, `unexpected status ${res.status} at ${i}: ${JSON.stringify(res.body)}`);
+    }
+    assert.ok(refused, 'the scoped verification counter must eventually refuse');
+    assert.deepEqual(refused.body, { ok: false, code: 'too_many_requests' });
+    assert.ok(Number(refused.headers.get('retry-after')) >= 1);
+  });
+
   test('rate limiting: POST routes answer 429 through the bounded counters', async () => {
     // Drive real requests until the per-client window closes — bounded loop,
     // the counters clamp at 240 hits. Every accepted-but-unauthorized lookup

@@ -713,4 +713,127 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
       assert.equal(body.code, 'unavailable');
     });
   });
+
+  describe('verification code request (issue #123, spec #122)', () => {
+    const REQUEST_PATH = '/v1/appointments/verification/request';
+    const REFERENCE = 'MRWSWKF2';
+
+    const TEST_APPOINTMENT_ID = '6b0f9c1e-a1b2-4c3d-8e4f-5a6b7c8d9e0f';
+
+    const verificationRoutes = (
+      rpcBody = { ok: true, code: '482913', appointment_id: TEST_APPOINTMENT_ID },
+    ) => [
+      ['/rpc/check_public_api_rate_limit', () => ({ status: 200, body: granted() })],
+      ['/rpc/appointment_verification_request', () => ({ status: 200, body: rpcBody })],
+      ['/functions/v1/appointment-webhook', () => ({ status: 200, body: { sent: true } })],
+    ];
+
+    const postVerification = (fetchImpl, defaultBody = { booking_reference: REFERENCE }) => {
+      const handler = makeHandler({ env: ENV, fetchImpl, nowMs: () => NOW });
+      return async (body = defaultBody) => {
+        const res = await handler(new Request(`${BASE}${REQUEST_PATH}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.9' },
+          body: JSON.stringify(body),
+        }));
+        return { status: res.status, headers: res.headers, body: await res.json().catch(() => null) };
+      };
+    };
+
+    test('a confirmed booking dispatches the code through the webhook function and answers the indistinguishable envelope', async () => {
+      const fetchImpl = mockFetch(verificationRoutes());
+      const { status, body } = await postVerification(fetchImpl)();
+      assert.equal(status, 200);
+      assert.deepEqual(body, { status: 'sent_if_found', expires_in_seconds: 600 });
+
+      // The verification logic runs under the SERVICE role: the raw code must
+      // never be obtainable by a caller holding only the anon key.
+      const rpcCall = fetchImpl.calls.find((c) => c.url.includes('/rpc/appointment_verification_request'));
+      assert.ok(rpcCall, 'the verification RPC must be consulted');
+      assert.equal(rpcCall.body.p_booking_reference, REFERENCE);
+      assert.equal(rpcCall.headers.Authorization, `Bearer ${SERVICE_KEY}`);
+
+      // The code leaves only toward the webhook function (fire-and-forget
+      // dispatch), never in the patient-facing response.
+      const webhookCall = fetchImpl.calls.find((c) => c.url.includes('/functions/v1/appointment-webhook'));
+      assert.ok(webhookCall, 'the code delivery must be dispatched');
+      assert.equal(webhookCall.body.delivery, 'verification');
+      assert.equal(webhookCall.body.code, '482913');
+    });
+
+    test('an unknown reference answers the byte-identical envelope and dispatches nothing', async () => {
+      const fetchImpl = mockFetch(verificationRoutes({ ok: false, code: 'not_found' }));
+      const { status, body } = await postVerification(fetchImpl)();
+      assert.equal(status, 200);
+      assert.deepEqual(body, { status: 'sent_if_found', expires_in_seconds: 600 });
+      assert.ok(!fetchImpl.calls.some((c) => c.url.includes('/functions/v1/appointment-webhook')),
+        'a not-found reference must not dispatch any delivery');
+    });
+
+    test('request-shape validation: unknown fields, malformed references, wrong method, non-JSON bodies', async () => {
+      const fetchImpl = mockFetch(verificationRoutes());
+      const run = postVerification(fetchImpl);
+
+      let r = await run({ booking_reference: REFERENCE, phone: '+201000000000' });
+      assert.equal(r.status, 400, 'unknown fields are client errors, never ignored');
+      assert.equal(r.body.code, 'unknown_field');
+
+      for (const bad of ['', 'MRWSWKf2', 'MRWSWKF', 'MRWSWKF22', '0RWSWKF2']) {
+        r = await run({ booking_reference: bad });
+        assert.equal(r.status, 400, `reference ${JSON.stringify(bad)} must fail validation before any RPC`);
+      }
+      assert.ok(!fetchImpl.calls.some((c) => c.url.includes('/rpc/appointment_verification_request')),
+        'invalid shapes must never reach the data layer');
+
+      const handler = makeHandler({ env: ENV, fetchImpl, nowMs: () => NOW });
+      const get = await handler(new Request(`${BASE}${REQUEST_PATH}`, { method: 'GET' }));
+      assert.equal(get.status, 405);
+    });
+
+    test('verification endpoints run their own tighter IP budget with a scope-salted key (20/minute)', async () => {
+      const fetchImpl = mockFetch(verificationRoutes());
+      const { status } = await postVerification(fetchImpl)();
+      assert.equal(status, 200);
+
+      const rateCalls = fetchImpl.calls.filter((c) => c.url.includes('/rpc/check_public_api_rate_limit'));
+      assert.equal(rateCalls.length, 2);
+      const clientCall = rateCalls.find((c) => c.body.p_limit === 20);
+      const globalCall = rateCalls.find((c) => c.body.p_limit === 600);
+      assert.ok(clientCall, 'the per-client verification budget must be 20/minute');
+      assert.ok(globalCall, 'the global bucket stays in effect');
+      assert.ok(
+        rateCalls.every((c) => c.body.p_window_seconds === 60 && /^[0-9a-f]{64}$/.test(c.body.p_client_key)),
+        'same bounded window and hashed keys',
+      );
+
+      // The scope salt must isolate the verification buckets from the main
+      // API buckets: the same client IP yields different keys.
+      const mainApiFetch = mockFetch([
+        ...rateLimitRoutes(granted(5)),
+        ['/rest/v1/services?', () => ({ status: 200, body: [] })],
+      ]);
+      const mainHandler = makeHandler({ env: ENV, fetchImpl: mainApiFetch, nowMs: () => NOW });
+      await mainHandler(new Request(`${BASE}/v1/services`, { headers: { 'x-forwarded-for': '203.0.113.9' } }));
+      const mainKeys = mainApiFetch.calls
+        .filter((c) => c.url.includes('/rpc/check_public_api_rate_limit'))
+        .map((c) => c.body.p_client_key);
+      assert.equal(new Set([...mainKeys, ...rateCalls.map((c) => c.body.p_client_key)]).size, 4,
+        'verification buckets must not share keys with the main API buckets');
+    });
+
+    test('verification budget refusal answers 429 before the reference is read', async () => {
+      const fetchImpl = mockFetch([
+        ['/rpc/check_public_api_rate_limit', () => ({
+          status: 200,
+          body: { allowed: false, limit: 20, remaining: 0, retry_after_seconds: 17 },
+        })],
+      ]);
+      const { status, body } = await postVerification(fetchImpl)();
+      assert.equal(status, 429);
+      assert.equal(body.code, 'too_many_requests');
+      assert.equal(body.ok, false);
+      assert.ok(!fetchImpl.calls.some((c) => c.url.includes('/rpc/appointment_verification_request')),
+        'a refused request must never reach the verification RPC');
+    });
+  });
 });
