@@ -11,10 +11,19 @@ A visit for a patient with a selected service, doctor, and date and time.
 An appointment whose time has been reserved after availability was checked. Staff approval is not part of confirmation.
 
 **Booking ID**:
-A readable identifier displayed for a booking. Patients may share it with clinic staff for lookup in the authenticated panel; it does not grant public access. Patient self-service uses the secure token link delivered by e-mail.
+A readable identifier displayed for a booking. Patients may share it with clinic staff for lookup in the authenticated panel; it does not grant public access. Patient self-service uses the secure token link delivered through the clinic's booking webhook; a patient who loses the link can recover access with a **verification code** (ADR-0009).
 
 **Doctor availability**:
 The times when a doctor can see patients, based on their recurring working hours and date-specific exceptions.
+
+**Verification code**:
+A 6-digit code sent to the phone number registered on a confirmed booking when the patient requests recovery (ADR-0009). Stored SHA-256 hash-only, valid 10 minutes, single use; wrong attempts are counted on the issued code and the third locks that booking's verification for 15 minutes — a lockout that also silently suppresses new code requests. The raw code exists only inside the delivered `verification.requested` webhook event — never in any table.
+
+**Session token**:
+The 15-minute credential minted by the verification confirm endpoint (ADR-0009). Random 32-byte base64url, stored SHA-256 hash-only, scoped to exactly one appointment; lookup, reschedule, and cancel accept it as an alternative to the long-lived link token, exactly one credential per request. Its residual power after a cancellation is bounded by its own expiry and the same patient cutoffs.
+
+**Verification session**:
+The `appointment_sessions` row backing a **session token** — the storage-level proof that a patient proved possession of the booking's phone within the last 15 minutes. Service-role-only access, expiry checked at use time, stale rows trimmed on any call (no cron).
 
 **Schedule exception**:
 A date-specific change to a doctor's regular availability, such as leave, a closure, or adjusted hours.

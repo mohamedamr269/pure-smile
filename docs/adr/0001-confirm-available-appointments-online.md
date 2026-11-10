@@ -1,6 +1,6 @@
 # Confirm Available Appointments Online
 
-**Status: accepted; patient-facing booking-ID access superseded by issue #32; patient cutoffs revised by issue #33; confirmation delivery moved to the webhook of issue #7 ([ADR-0008](0008-booking-webhook-delivery.md))**
+**Status: accepted; patient-facing booking-ID access superseded by issue #32; patient cutoffs revised by issue #33; confirmation delivery moved to the webhook of issue #7 ([ADR-0008](0008-booking-webhook-delivery.md)); lost-link recovery added by issues #122–#126 ([ADR-0009](0009-phone-verification-self-service-recovery.md)) without changing the verification-free booking posture**
 
 The website will confirm an appointment immediately when the selected doctor has enough available time for the service and its configurable buffer. The availability check and reservation must prevent two patients from taking overlapping time with the same doctor; staff do not approve individual bookings. Patients choose a doctor first and then a service offered by that doctor. Staff maintain recurring weekly hours and date-specific exceptions in a restricted scheduling panel. Booking starts are offered every 15 minutes, appointments use Cairo time (`Africa/Cairo`), bookings are limited to the next 30 days and must start at least two hours from now, and only services with a defined duration are bookable online. Doctor availability is the only capacity constraint in the first version; no deposit or phone verification is required.
 
