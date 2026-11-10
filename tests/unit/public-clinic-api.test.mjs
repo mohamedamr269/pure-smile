@@ -925,4 +925,117 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
       assert.equal(get.status, 405);
     });
   });
+
+  describe('dual self-service credentials (issue #125, spec #122)', () => {
+    const SESSION = 'L5Km2V8QpXx7bN3cR9dT4Ww6Yz1Aa5Ee0Ii8Oo2Uu7y';
+    const LINK = 'x'.repeat(43);
+
+    /** One self-service route call: POST with a JSON body, rate limit granted. */
+    const postSelfService = (fetchImpl, path, body) => {
+      const handler = makeHandler({ env: ENV, fetchImpl, nowMs: () => NOW });
+      return async (override) => {
+        const res = await handler(new Request(`${BASE}/v1/appointments/${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.9' },
+          body: JSON.stringify(override ?? body),
+        }));
+        return { status: res.status, body: await res.json().catch(() => null) };
+      };
+    };
+
+    /** Routes for one self-service action: the granting limiter plus the
+     *  action's RPC answering the RPC's ok verdict. */
+    const selfServiceRoutes = (rpcName, rpcBody = { ok: true, code: null, appointment: {} }) => [
+      ['/rpc/check_public_api_rate_limit', () => ({ status: 200, body: granted() })],
+      [`/rpc/${rpcName}`, () => ({ status: 200, body: rpcBody })],
+      ['/functions/v1/appointment-webhook', () => ({ status: 200, body: { sent: true } })],
+    ];
+
+    test('lookup accepts session_token alone and calls the same RPC with the session credential', async () => {
+      const fetchImpl = mockFetch(selfServiceRoutes('self_service_get'));
+      const run = postSelfService(fetchImpl, 'lookup', { session_token: SESSION });
+      const { status, body } = await run();
+      assert.equal(status, 200);
+      assert.deepEqual(body, { ok: true, code: null, data: { appointment: {} } });
+
+      const rpc = fetchImpl.calls.find((c) => c.url.includes('/rpc/self_service_get'));
+      assert.equal(rpc.body.p_token, null, 'no link credential is inferred');
+      assert.equal(rpc.body.p_session_token, SESSION);
+    });
+
+    test('cancel accepts session_token alone; the change webhook carries the session credential', async () => {
+      const fetchImpl = mockFetch(selfServiceRoutes('self_service_cancel'));
+      const run = postSelfService(fetchImpl, 'cancel', { session_token: SESSION });
+      const { status, body } = await run();
+      assert.equal(status, 200);
+      assert.deepEqual(body, { ok: true, code: null, data: { cancelled: true } });
+
+      const rpc = fetchImpl.calls.find((c) => c.url.includes('/rpc/self_service_cancel'));
+      assert.equal(rpc.body.p_token, null);
+      assert.equal(rpc.body.p_session_token, SESSION);
+
+      const webhook = fetchImpl.calls.find((c) => c.url.includes('/functions/v1/appointment-webhook'));
+      assert.ok(webhook, 'the change event must be offered for delivery');
+      assert.equal(webhook.body.delivery, 'changes');
+      assert.equal(webhook.body.token, SESSION,
+        'the queued event records the session credential hash, so delivery must filter by it');
+    });
+
+    test('reschedule accepts session_token alone and keeps its start parameter', async () => {
+      const fetchImpl = mockFetch(selfServiceRoutes('self_service_reschedule'));
+      const run = postSelfService(fetchImpl, 'reschedule', { session_token: SESSION, start: '2026-11-20T09:00:00Z' });
+      const { status, body } = await run();
+      assert.equal(status, 200);
+      assert.deepEqual(body, { ok: true, code: null, data: { rescheduled: true } });
+
+      const rpc = fetchImpl.calls.find((c) => c.url.includes('/rpc/self_service_reschedule'));
+      assert.equal(rpc.body.p_token, null);
+      assert.equal(rpc.body.p_session_token, SESSION);
+      assert.equal(rpc.body.p_start, '2026-11-20T09:00:00Z');
+    });
+
+    test('sending both credentials is a client error before any RPC', async () => {
+      for (const [path, rpcName, extra] of [
+        ['lookup', 'self_service_get', {}],
+        ['cancel', 'self_service_cancel', {}],
+        ['reschedule', 'self_service_reschedule', { start: '2026-11-20T09:00:00Z' }],
+      ]) {
+        const fetchImpl = mockFetch(selfServiceRoutes(rpcName));
+        const run = postSelfService(fetchImpl, path, { token: LINK, session_token: SESSION, ...extra });
+        const { status, body } = await run();
+        assert.equal(status, 400, `${path}: both credentials must be rejected`);
+        assert.equal(body.code, 'invalid_input');
+        assert.ok(!fetchImpl.calls.some((c) => c.url.includes(`/rpc/${rpcName}`)),
+          `${path}: an ambiguous request never reaches the data layer`);
+      }
+    });
+
+    test('sending neither credential, or a malformed session token, is a client error before any RPC', async () => {
+      for (const [path, rpcName, extra] of [
+        ['lookup', 'self_service_get', {}],
+        ['cancel', 'self_service_cancel', {}],
+        ['reschedule', 'self_service_reschedule', { start: '2026-11-20T09:00:00Z' }],
+      ]) {
+        for (const body of [{ ...extra }, { session_token: 'short', ...extra }]) {
+          const fetchImpl = mockFetch(selfServiceRoutes(rpcName));
+          const run = postSelfService(fetchImpl, path, body);
+          const { status } = await run();
+          assert.equal(status, 400, `${path}: ${JSON.stringify(body)} must be rejected`);
+          assert.ok(!fetchImpl.calls.some((c) => c.url.includes(`/rpc/${rpcName}`)),
+            `${path}: an unauthenticated request never reaches the data layer`);
+        }
+      }
+    });
+
+    test('the link-token path is byte-for-byte unchanged: p_session_token is null', async () => {
+      const fetchImpl = mockFetch(selfServiceRoutes('self_service_get'));
+      const run = postSelfService(fetchImpl, 'lookup', { token: LINK });
+      const { status } = await run();
+      assert.equal(status, 200);
+
+      const rpc = fetchImpl.calls.find((c) => c.url.includes('/rpc/self_service_get'));
+      assert.equal(rpc.body.p_token, LINK);
+      assert.equal(rpc.body.p_session_token, null);
+    });
+  });
 });

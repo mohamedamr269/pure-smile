@@ -721,6 +721,23 @@ export function makeHandler(deps = {}) {
   const requireToken = (body) =>
     requireString(body, 'token', { pattern: TOKEN_PATTERN, max: MAX_TOKEN_LENGTH });
 
+  /** Exactly one of the two self-service credentials (issue #125, spec
+   *  #122): `token` (the long-lived WhatsApp-link token, unchanged) or
+   *  `session_token` (the 15-minute credential from the confirm endpoint).
+   *  Sending both or neither is a client error before any RPC runs. The
+   *  used credential is passed to the RPC — eligibility, cutoffs, and
+   *  verdicts stay computed in one place there. */
+  const requireSelfServiceCredential = (body) => {
+    const hasToken = body.token !== undefined;
+    const hasSession = body.session_token !== undefined;
+    if (hasToken === hasSession) throw new RequestError('invalid_input', 400);
+    if (hasToken) return { token: requireToken(body), sessionToken: null };
+    return {
+      token: null,
+      sessionToken: requireString(body, 'session_token', { pattern: TOKEN_PATTERN, max: MAX_TOKEN_LENGTH }),
+    };
+  };
+
   /** Envelope for the patient appointment routes. */
   const okData = (data) => ({ ok: true, code: null, data });
 
@@ -906,47 +923,61 @@ export function makeHandler(deps = {}) {
     throw new RequestError(code, status);
   };
 
-  /** Read the appointment through the secure self-service token. ONLY the
-   *  unguessable token from the body authorizes this: the RPC resolves the
-   *  SHA-256 hash against `appointment_access_tokens`, so a Booking ID or
-   *  appointment UUID supplied as the token simply answers not_found —
-   *  there is no lookup-by-reference seam at all. */
+  /** Read the appointment through either self-service credential. ONLY the
+   *  unguessable credential from the body authorizes this: the RPC resolves
+   *  the SHA-256 hash against `appointment_access_tokens` (link token) or
+   *  `appointment_sessions` (session token, expiry checked at use time), so
+   *  a Booking ID or appointment UUID supplied as either credential simply
+   *  answers not_found — there is no lookup-by-reference seam at all. */
   const handleSelfServiceLookup = async (req) => {
     const body = await readJsonBody(req);
-    checkBodyFields(body, ['token']);
-    const token = requireToken(body);
-    const result = await restRpc('self_service_get', { p_token: token });
+    checkBodyFields(body, ['token', 'session_token']);
+    const cred = requireSelfServiceCredential(body);
+    const result = await restRpc('self_service_get', {
+      p_token: cred.token,
+      p_session_token: cred.sessionToken,
+    });
     if (result.ok !== true) throwSelfServiceVerdict(result.code);
     return okData({ appointment: narrowAppointment(result.appointment) });
   };
 
-  /** Cancellation through the token; the server-side >3-hour cutoff lives
-   *  in the RPC and answers `cutoff` (422) when it no longer permits this. */
+  /** Cancellation through either credential; the server-side >3-hour cutoff
+   *  lives in the RPC and answers `cutoff` (422) when it no longer permits
+   *  this. Cancellation deletes the long-token rows under either credential
+   *  (the session's residual power stays bounded by its own expiry). */
   const handleSelfServiceCancel = async (req) => {
     const body = await readJsonBody(req);
-    checkBodyFields(body, ['token']);
-    const token = requireToken(body);
-    const result = await restRpc('self_service_cancel', { p_token: token });
+    checkBodyFields(body, ['token', 'session_token']);
+    const cred = requireSelfServiceCredential(body);
+    const result = await restRpc('self_service_cancel', {
+      p_token: cred.token,
+      p_session_token: cred.sessionToken,
+    });
     if (result.ok !== true) throwSelfServiceVerdict(result.code);
-    dispatchAppointmentChangeWebhook({ token });
+    // The change event's queue trigger records the hash of the credential
+    // the patient used (issue #125: session-driven changes too), so the
+    // delivery hint carries exactly the credential that drove the change.
+    dispatchAppointmentChangeWebhook({ token: cred.token ?? cred.sessionToken });
     return okData({ cancelled: true });
   };
 
-  /** Reschedule through the token; the RPC re-checks the published schedule,
-   *  the 2-hour lead / 30-day horizon and overlap atomically, and keeps its
-   *  own looser cutoff (until the visit starts) — surfaced as documented
-   *  conflict/cutoff codes, never lost. */
+  /** Reschedule through either credential; the RPC re-checks the published
+   *  schedule, the 2-hour lead / 30-day horizon and overlap atomically, and
+   *  keeps its own looser cutoff (until the visit starts) — surfaced as
+   *  documented conflict/cutoff codes, never lost. */
   const handleSelfServiceReschedule = async (req) => {
     const body = await readJsonBody(req);
-    checkBodyFields(body, ['token', 'start']);
-    const token = requireToken(body);
+    checkBodyFields(body, ['token', 'session_token', 'start']);
+    const cred = requireSelfServiceCredential(body);
     const start = requireInstant(body);
     const result = await restRpc('self_service_reschedule', {
-      p_token: token,
+      p_token: cred.token,
       p_start: start,
+      p_session_token: cred.sessionToken,
     });
     if (result.ok !== true) throwSelfServiceVerdict(result.code);
-    dispatchAppointmentChangeWebhook({ token });
+    // Same attribution contract as the cancel handler above.
+    dispatchAppointmentChangeWebhook({ token: cred.token ?? cred.sessionToken });
     return okData({ rescheduled: true });
   };
 

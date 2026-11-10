@@ -447,6 +447,22 @@ carry the immutable per-service EGP snapshots (`price_egp`) as confirmed and
 `total_price_egp` the confirmed total; later catalog edits never rewrite
 them. A bad/expired token returns `404 not_found`.
 
+Every self-service action also accepts the 15-minute `session_token` minted
+by `POST /v1/appointments/verification/confirm` instead of the link token —
+exactly one of the two per request; sending both or neither is a `400`.
+Verdicts and cutoffs are identical under either credential: an expired or
+unknown session token answers the same `404 not_found` class as an unknown
+link token, and the same server-side timing rules apply no matter which
+credential was used.
+
+```sh
+curl -sS "$BASE/v1/appointments/lookup" \
+  -H "apikey: $ANON" \
+  -H "Authorization: Bearer $ANON" \
+  -H "Content-Type: application/json" \
+  -d '{"session_token":"<session-token-from-the-verification-confirm>"}'
+```
+
 ## POST /v1/appointments/reschedule — move a booking
 
 ```sh
