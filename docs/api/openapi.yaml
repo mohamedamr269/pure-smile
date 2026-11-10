@@ -2582,9 +2582,21 @@ components:
     SelfServiceTokenRequest:
       type: object
       additionalProperties: false
-      required: [token]
+      oneOf:
+        - required: [token]
+        - required: [session_token]
+      description: Exactly one credential per request — the long-lived link token (unchanged) or the 15-minute session token from the confirm endpoint; sending both or neither is a client error.
       properties:
-        token: { type: string, minLength: 16, maxLength: 200 }
+        token:
+          type: string
+          minLength: 16
+          maxLength: 200
+          description: The long-lived self-service token delivered in the WhatsApp confirmation link.
+        session_token:
+          type: string
+          minLength: 16
+          maxLength: 200
+          description: The 15-minute session credential minted by the verification confirm endpoint; expiry is checked at use time and its power is scoped to its one appointment.
     VerificationCodeRequest:
       type: object
       additionalProperties: false
@@ -2641,9 +2653,22 @@ components:
     RescheduleRequest:
       type: object
       additionalProperties: false
-      required: [token, start]
+      required: [start]
+      oneOf:
+        - required: [token]
+        - required: [session_token]
+      description: Exactly one credential per request alongside the new start — the link token or the session token; sending both or neither is a client error.
       properties:
-        token: { type: string, minLength: 16, maxLength: 200 }
+        token:
+          type: string
+          minLength: 16
+          maxLength: 200
+          description: The long-lived self-service token delivered in the WhatsApp confirmation link.
+        session_token:
+          type: string
+          minLength: 16
+          maxLength: 200
+          description: The 15-minute session credential minted by the verification confirm endpoint.
         start: { type: string, format: date-time }
     SelfServiceLookupResponse:
       type: object

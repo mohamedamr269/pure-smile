@@ -744,6 +744,18 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.ifError(ins.error);
   };
 
+  /** Link tokens are minted exactly like the delivery flow: the raw
+   *  material exists only here, the row keeps the hash. */
+  const mintLinkToken = async (appointmentId) => {
+    const raw = crypto.randomBytes(32).toString('base64url');
+    const ins = await service.from('appointment_access_tokens').insert({
+      appointment_id: appointmentId,
+      token_hash: crypto.createHash('sha256').update(raw).digest('hex'),
+    });
+    assert.ifError(ins.error);
+    return raw;
+  };
+
   test('verification confirm (issue #124): a correct code exchanges for a hash-only session, replay never works', async () => {
     // Fixture: a confirmed booking plus a live verification row minted
     // hash-first (see mintCode above).
@@ -914,6 +926,296 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
       body: JSON.stringify({ p_booking_reference: 'ZZZZZZZZ', p_code: '123456' }),
     });
     assert.notEqual(anonRpc.status, 200, 'anon callers must never drive the confirm RPC');
+  });
+
+  test('dual credentials (issue #125): lookup, reschedule and cancel behave identically under the link token and a session token', async () => {
+    // Two fixture bookings: A is driven through the session path, B through
+    // the link path, and their verdicts are compared action by action.
+    const from = addDays(cairoToday(), 5);
+    const to = addDays(cairoToday(), 7);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    assert.equal(availability.status, 200, JSON.stringify(availability.body));
+    const minInstant = Date.now() + 3 * 60 * 60 * 1000;
+    const lateSlots = [];
+    for (const day of availability.body.data.days) {
+      for (const slot of day.slots ?? []) {
+        if (day.code === null && Date.parse(slot.start) > minInstant) lateSlots.push(slot.start);
+      }
+    }
+    assert.ok(lateSlots.length >= 4, 'the fixture schedule must offer four late bookable slots');
+    // Slots already reserved by other tests in this run: the horizon grid is
+    // shared, so the picker avoids both taken starts and (durations +
+    // buffers being longer than the grid step) anything within an hour of a
+    // chosen instant — the exclusion constraint would honestly answer
+    // conflict otherwise.
+    const bookedRows = await service.from('appointments').select('starts_at')
+      .eq('doctor', DOCTOR).in('status', ['confirmed', 'pending']);
+    assert.ifError(bookedRows.error);
+    const takenInstants = bookedRows.data.map((r) => Date.parse(r.starts_at));
+    const spacedPick = (exclude) => {
+      for (let i = lateSlots.length - 1; i >= 0; i--) {
+        const t = Date.parse(lateSlots[i]);
+        if (takenInstants.every((u) => Math.abs(u - t) >= 60 * 60 * 1000)
+          && exclude.every((u) => Math.abs(u - t) >= 60 * 60 * 1000)) {
+          return lateSlots[i];
+        }
+      }
+      return null;
+    };
+    const bookAt = async (slot, name, suffix, idemTag) => {
+      const booked = await bookViaApi({
+        doctor: DOCTOR, services: [SERVICE], start: slot,
+        full_name: `${name} ${RUN_TAG}`, phone: phoneFor(suffix),
+      }, `it-${RUN_TAG}-${idemTag}`);
+      assert.equal(booked.status, 200, JSON.stringify(booked.body));
+      return trackCreatedRows(booked.body.data.booking_reference);
+    };
+
+    const slotA0 = spacedPick([]);
+    const slotB0 = spacedPick([Date.parse(slotA0)]);
+    assert.ok(slotA0 && slotB0, 'the fixture schedule must offer two spaced free slots');
+    const bookingA = await bookAt(slotA0, 'مريض جلسة', 'e', 'verif-e');
+    const bookingB = await bookAt(slotB0, 'مريض رابط', 'f', 'verif-f');
+    const linkA = await mintLinkToken(bookingA.id);
+    const linkB = await mintLinkToken(bookingB.id);
+
+    // A session for exactly booking A (request → confirm, the #123/#124 flow).
+    await mintCode(bookingA.id, '246810');
+    const confirm = await apiCall('/appointments/verification/confirm', {
+      body: { booking_reference: bookingA.booking_reference, code: '246810' },
+    });
+    assert.equal(confirm.status, 200, JSON.stringify(confirm.body));
+    const session = confirm.body.session_token;
+
+    // Credential equivalence on data: the SAME appointment view under both
+    // credentials — byte-identical envelope.
+    const viaLink = await apiCall('/appointments/lookup', { body: { token: linkA } });
+    const viaSession = await apiCall('/appointments/lookup', { body: { session_token: session } });
+    assert.equal(viaLink.status, 200, JSON.stringify(viaLink.body));
+    assert.equal(viaSession.status, 200, JSON.stringify(viaSession.body));
+    assert.deepEqual(viaSession.body, viaLink.body,
+      'the session answers the identical lookup envelope for the same appointment');
+    assert.equal(viaSession.body.data.appointment.booking_reference, bookingA.booking_reference,
+      'a session is scoped to exactly its own appointment');
+
+    // Credential equivalence on reschedule: A moves under the session, B
+    // under the link — same 200 envelope.
+    const slotA1 = spacedPick([Date.parse(slotA0), Date.parse(slotB0)]);
+    const slotB1 = spacedPick([Date.parse(slotA0), Date.parse(slotB0), Date.parse(slotA1)]);
+    assert.ok(slotA1 && slotB1, 'the fixture schedule must offer two more spaced free slots');
+    const resA = await apiCall('/appointments/reschedule', { body: { session_token: session, start: slotA1 } });
+    assert.equal(resA.status, 200, JSON.stringify(resA.body));
+    assert.deepEqual(resA.body, { ok: true, code: null, data: { rescheduled: true } });
+    const resB = await apiCall('/appointments/reschedule', { body: { token: linkB, start: slotB1 } });
+    assert.equal(resB.status, 200, JSON.stringify(resB.body));
+    assert.deepEqual(resB.body, { ok: true, code: null, data: { rescheduled: true } });
+
+    // Scoping: the session's actions touched ONLY its own appointment —
+    // B kept the time its own link credential moved it to.
+    const rowA = await service.from('appointments').select('starts_at').eq('id', bookingA.id).maybeSingle();
+    const rowB = await service.from('appointments').select('starts_at').eq('id', bookingB.id).maybeSingle();
+    assert.ifError(rowA.error);
+    assert.ifError(rowB.error);
+    assert.equal(new Date(rowA.data.starts_at).toISOString(), new Date(slotA1).toISOString());
+    assert.equal(new Date(rowB.data.starts_at).toISOString(), new Date(slotB1).toISOString());
+
+    // Credential equivalence on cancellation: B under the link (existing
+    // behavior preserved), A under the session — same envelope, and BOTH
+    // drop the long-token rows (a session-driven cancel kills the link
+    // exactly as a link-driven one does).
+    const cancelB = await apiCall('/appointments/cancel', { body: { token: linkB } });
+    assert.equal(cancelB.status, 200, JSON.stringify(cancelB.body));
+    assert.deepEqual(cancelB.body, { ok: true, code: null, data: { cancelled: true } });
+    const cancelA = await apiCall('/appointments/cancel', { body: { session_token: session } });
+    assert.equal(cancelA.status, 200, JSON.stringify(cancelA.body));
+    assert.deepEqual(cancelA.body, { ok: true, code: null, data: { cancelled: true } });
+
+    const tokensA = await service.from('appointment_access_tokens')
+      .select('token_hash', { count: 'exact', head: true }).eq('appointment_id', bookingA.id);
+    const tokensB = await service.from('appointment_access_tokens')
+      .select('token_hash', { count: 'exact', head: true }).eq('appointment_id', bookingB.id);
+    assert.ifError(tokensA.error);
+    assert.ifError(tokensB.error);
+    assert.equal(tokensA.count, 0, 'a session-driven cancel deletes the long-token rows');
+    assert.equal(tokensB.count, 0, 'the link-driven cancel keeps its single-use behavior');
+
+    // The link can no longer even read the cancelled visit; the session's
+    // residual power is bounded by its own expiry — it still resolves, and
+    // now reports the cancelled state with both action flags false.
+    const afterA = await apiCall('/appointments/lookup', { body: { token: linkA } });
+    assert.equal(afterA.status, 404);
+    assert.equal(afterA.body.code, 'not_found');
+    const residual = await apiCall('/appointments/lookup', { body: { session_token: session } });
+    assert.equal(residual.status, 200, JSON.stringify(residual.body));
+    assert.equal(residual.body.data.appointment.status, 'cancelled');
+    assert.equal(residual.body.data.appointment.editable, false);
+    assert.equal(residual.body.data.appointment.cancellable, false);
+    const recancel = await apiCall('/appointments/cancel', { body: { session_token: session } });
+    assert.equal(recancel.status, 422, JSON.stringify(recancel.body));
+    assert.equal(recancel.body.code, 'unavailable');
+
+    // An unknown session token answers the SAME not-found class as an
+    // unknown link token — no oracle between the credential classes.
+    const unknownSession = await apiCall('/appointments/lookup', {
+      body: { session_token: crypto.randomBytes(32).toString('base64url') },
+    });
+    const unknownLink = await apiCall('/appointments/lookup', {
+      body: { token: crypto.randomBytes(32).toString('base64url') },
+    });
+    assert.equal(unknownSession.status, 404);
+    assert.equal(unknownSession.body.code, 'not_found');
+    assert.deepEqual(unknownSession.body, unknownLink.body);
+
+    // An expired session is the same verdict — and its stale row expired
+    // on the call (no cron).
+    const rawExpired = crypto.randomBytes(32).toString('base64url');
+    const expIns = await service.from('appointment_sessions').insert({
+      appointment_id: bookingA.id,
+      token_hash: crypto.createHash('sha256').update(rawExpired).digest('hex'),
+      expires_at: new Date(Date.now() - 60 * 1000).toISOString(),
+    });
+    assert.ifError(expIns.error);
+    const expiredSession = await apiCall('/appointments/lookup', { body: { session_token: rawExpired } });
+    assert.equal(expiredSession.status, 404);
+    assert.equal(expiredSession.body.code, 'not_found');
+    const sessionRows = await service.from('appointment_sessions')
+      .select('token_hash, expires_at').eq('appointment_id', bookingA.id);
+    assert.ifError(sessionRows.error);
+    assert.equal(sessionRows.data.length, 1,
+      'the expired fixture row expired on the call; the confirm session remains');
+    assert.equal(sessionRows.data[0].token_hash,
+      crypto.createHash('sha256').update(session).digest('hex'),
+      'the surviving row is the live confirm session');
+  });
+
+  test('dual credentials: cutoffs are credential-independent — the session is never a loophole', async () => {
+    const from = addDays(cairoToday(), 5);
+    const to = addDays(cairoToday(), 7);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    const minInstant = Date.now() + 3 * 60 * 60 * 1000;
+    const lateSlots = [];
+    for (const day of availability.body.data.days) {
+      for (const slot of day.slots ?? []) {
+        if (day.code === null && Date.parse(slot.start) > minInstant) lateSlots.push(slot.start);
+      }
+    }
+    assert.ok(lateSlots.length >= 2, 'the fixture schedule must offer late bookable slots');
+    // Two visits an hour apart: the second's slot is the conflict target
+    // the session will later be pointed at.
+    const spacedFrom = (exclude) => {
+      for (let i = lateSlots.length - 1; i >= 0; i--) {
+        const t = Date.parse(lateSlots[i]);
+        if (exclude.every((u) => Math.abs(u - t) >= 60 * 60 * 1000)) return lateSlots[i];
+      }
+      return null;
+    };
+    const cutoffSlot = spacedFrom([]);
+    const occupiedSlot = spacedFrom([Date.parse(cutoffSlot)]);
+    assert.ok(cutoffSlot && occupiedSlot, 'the fixture schedule must offer two spaced free slots');
+    const booked = await bookViaApi({
+      doctor: DOCTOR, services: [SERVICE], start: cutoffSlot,
+      full_name: `مريض قصوى ${RUN_TAG}`, phone: phoneFor('g'),
+    }, `it-${RUN_TAG}-verif-g`);
+    assert.equal(booked.status, 200, JSON.stringify(booked.body));
+    const cutoffRow = await trackCreatedRows(booked.body.data.booking_reference);
+
+    // A second booking owns a slot the session will later be pointed at.
+    const r2 = await bookViaApi({
+      doctor: DOCTOR, services: [SERVICE], start: occupiedSlot,
+      full_name: `مريض مشغول ${RUN_TAG}`, phone: phoneFor('h'),
+    }, `it-${RUN_TAG}-verif-h`);
+    assert.equal(r2.status, 200, JSON.stringify(r2.body));
+    await trackCreatedRows(r2.body.data.booking_reference);
+
+    const link = await mintLinkToken(cutoffRow.id);
+    await mintCode(cutoffRow.id, '135791');
+    const confirm = await apiCall('/appointments/verification/confirm', {
+      body: { booking_reference: cutoffRow.booking_reference, code: '135791' },
+    });
+    assert.equal(confirm.status, 200, JSON.stringify(confirm.body));
+    const session = confirm.body.session_token;
+
+    // Anchor the visit just under the 3-hour cancellation cutoff (but not
+    // started): the 2-hour booking lead is past, the visit has not begun.
+    const backdated = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const upd = await service.from('appointments')
+      .update({ starts_at: backdated }).eq('id', cutoffRow.id);
+    assert.ifError(upd.error);
+
+    // Cancellation inside the 3-hour window: identical 422 under BOTH
+    // credentials — the cutoff is computed in one place.
+    const cutSession = await apiCall('/appointments/cancel', { body: { session_token: session } });
+    assert.equal(cutSession.status, 422, JSON.stringify(cutSession.body));
+    assert.equal(cutSession.body.code, 'cutoff');
+    const cutLink = await apiCall('/appointments/cancel', { body: { token: link } });
+    assert.equal(cutLink.status, 422, JSON.stringify(cutLink.body));
+    assert.deepEqual(cutLink.body, cutSession.body,
+      'the cutoff verdict is byte-identical under either credential');
+
+    // Rescheduling inside the 2-hour lead: identical 422 under BOTH
+    // credentials (the visit itself has not started, so its own reschedule
+    // cutoff passes; the lead refuses the target).
+    const tooSoon = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+    const soonSession = await apiCall('/appointments/reschedule', { body: { session_token: session, start: tooSoon } });
+    assert.equal(soonSession.status, 422, JSON.stringify(soonSession.body));
+    assert.equal(soonSession.body.code, 'too_soon');
+    const soonLink = await apiCall('/appointments/reschedule', { body: { token: link, start: tooSoon } });
+    assert.equal(soonLink.status, 422, JSON.stringify(soonLink.body));
+    assert.deepEqual(soonLink.body, soonSession.body,
+      'the lead verdict is byte-identical under either credential');
+
+    // A taken target conflicts under BOTH credentials — the session is
+    // pointed at the other booking's own start.
+    const conflictSession = await apiCall('/appointments/reschedule', {
+      body: { session_token: session, start: occupiedSlot },
+    });
+    assert.equal(conflictSession.status, 409, JSON.stringify(conflictSession.body));
+    assert.equal(conflictSession.body.code, 'conflict');
+    const conflictLink = await apiCall('/appointments/reschedule', {
+      body: { token: link, start: occupiedSlot },
+    });
+    assert.equal(conflictLink.status, 409, JSON.stringify(conflictLink.body));
+    assert.deepEqual(conflictLink.body, conflictSession.body,
+      'the conflict verdict is byte-identical under either credential');
+
+    // A start outside the published hours is refused under the session
+    // (03:00 Cairo, on-grid, inside the horizon, past the lead).
+    const outsideDay = addDays(cairoToday(), 10);
+    const outsideHours = `${outsideDay}T01:00:00Z`; // 03:00 Africa/Cairo (UTC+2)
+    const outSession = await apiCall('/appointments/reschedule', {
+      body: { session_token: session, start: outsideHours },
+    });
+    assert.equal(outSession.status, 422, JSON.stringify(outSession.body));
+    assert.equal(outSession.body.code, 'outside_hours');
+
+    // After the visit STARTS, reschedule is refused under BOTH credentials
+    // with the same cutoff verdict — the session never outlives the rules.
+    const started = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const startedUpd = await service.from('appointments')
+      .update({ starts_at: started }).eq('id', cutoffRow.id);
+    assert.ifError(startedUpd.error);
+    const doneSession = await apiCall('/appointments/reschedule', {
+      body: { session_token: session, start: cutoffSlot },
+    });
+    assert.equal(doneSession.status, 422, JSON.stringify(doneSession.body));
+    assert.equal(doneSession.body.code, 'cutoff');
+    const doneLink = await apiCall('/appointments/reschedule', {
+      body: { token: link, start: cutoffSlot },
+    });
+    assert.equal(doneLink.status, 422, JSON.stringify(doneLink.body));
+    assert.deepEqual(doneLink.body, doneSession.body,
+      'the started-visit cutoff is byte-identical under either credential');
+
+    // Nothing changed: the visit keeps its started instant and both
+    // credentials still resolve it.
+    const row = await service.from('appointments').select('starts_at, status').eq('id', cutoffRow.id).maybeSingle();
+    assert.ifError(row.error);
+    assert.equal(new Date(row.data.starts_at).toISOString(), started);
+    assert.equal(row.data.status, 'confirmed');
   });
 
   test('verification IP budget: the scoped 20/minute bucket answers 429 with Retry-After', async () => {
