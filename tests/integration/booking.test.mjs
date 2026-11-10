@@ -1405,6 +1405,63 @@ describeHelper('online booking (issue #1) against isolated Supabase', () => {
     assert.equal(tokRows.length, 0, 'the booking RPC alone never mints a self-service token');
   });
 
+  test('anon booking free-text caps: schema rejects oversized notes, boundary accepted (#114)', async () => {
+    const day = addDays(cairoToday(), 1);
+    const { data: listing } = await anon.rpc('available_slots', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_day: day,
+    });
+    assert.ok(listing.ok && listing.slots.length > 0, 'fixture must expose at least one future slot');
+    const start = listing.slots.at(-1).start;
+
+    // One char beyond the sibling contact_messages.message cap: the RPC
+    // minimums pass (notes have no RPC-side rule by design), so the schema
+    // CHECK is the enforcing layer. The failed insert persists nothing —
+    // proven by the boundary booking below succeeding at the SAME slot.
+    const oversizedNotes = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: start,
+      p_full_name: 'Cap Probe Patient', p_phone: FIXTURE_PHONE(41),
+      p_email: null, p_notes: 'A'.repeat(5001),
+    });
+    assert.ok(oversizedNotes.error, 'notes beyond the cap must be rejected');
+    assert.equal(oversizedNotes.error.code, '23514', 'rejection is the schema CHECK violation, not an RPC code');
+    assert.match(oversizedNotes.error.message, /appointments_notes_length/);
+
+    // Boundary: exactly 5000 chars books successfully at the same slot.
+    const boundary = await anon.rpc('book_appointment', {
+      p_doctor: DOCTOR, p_service: SERVICE, p_start: start,
+      p_full_name: 'Boundary Patient', p_phone: FIXTURE_PHONE(42),
+      p_email: null, p_notes: 'B'.repeat(5000),
+    });
+    assert.ifError(boundary.error);
+    assert.equal(boundary.data.ok, true, 'notes at exactly the cap are accepted');
+
+    // Sibling name policy (contact_messages.full_name 2–160): 161 chars pass
+    // the RPC minimum (≥ 2) and must be rejected by the schema CHECK.
+    assert.ok(
+      listing.slots.length > 1,
+      'fixture must expose at least two future slots so the name-cap half runs unconditionally',
+    );
+    {
+      const start2 = listing.slots[0].start;
+      const oversizedName = await anon.rpc('book_appointment', {
+        p_doctor: DOCTOR, p_service: SERVICE, p_start: start2,
+        p_full_name: 'N'.repeat(161), p_phone: FIXTURE_PHONE(43),
+        p_email: null, p_notes: null,
+      });
+      assert.ok(oversizedName.error, 'names beyond the cap must be rejected');
+      assert.equal(oversizedName.error.code, '23514');
+      assert.match(oversizedName.error.message, /appointments_full_name_length/);
+
+      const nameBoundary = await anon.rpc('book_appointment', {
+        p_doctor: DOCTOR, p_service: SERVICE, p_start: start2,
+        p_full_name: 'N'.repeat(160), p_phone: FIXTURE_PHONE(44),
+        p_email: null, p_notes: null,
+      });
+      assert.ifError(nameBoundary.error);
+      assert.equal(nameBoundary.data.ok, true, 'names at exactly the cap are accepted');
+    }
+  });
+
   test('2-hour lead time is enforced at booking time', async () => {
     const day = addDays(cairoToday(), 1);
     const { data: listing } = await anon.rpc('available_slots', {

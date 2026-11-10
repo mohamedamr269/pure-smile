@@ -291,5 +291,6 @@ and settled decisions below; the glossary holds the complete term list.
   stack (missing config fails the run; it is never a passing skip).
 - `tests/unit/` â€” Node 22 unit tests for the booking webhook handler, the
   notification delivery boundary, the workflow definition, the public
-  clinic API handler, booking orchestration seam, and patient record
-  helpers.
+  clinic API handler, booking orchestration seam, the booking free-text
+  cap mirror (client `maxLength` ↔ schema CHECK lockstep), and patient
+  record helpers.
