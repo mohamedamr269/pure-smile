@@ -510,4 +510,91 @@ describe('appointment-webhook handler (Node 22, mocked HTTP)', () => {
     }
     assert.equal(seen.size, 500, 'tokens are unique (non-guessable)');
   });
+
+  describe('verification.requested delivery (issue #123, spec #122)', () => {
+    const VERIFICATION_ID = '9f1d2a3b-1111-4222-8333-444455556666';
+    const verificationRequest = (overrides = {}) => postRequest({
+      delivery: 'verification',
+      appointmentId: APPOINTMENT.id,
+      verificationId: VERIFICATION_ID,
+      code: '482913',
+      expiresAt: new Date(NOW + 600_000).toISOString(),
+      ...overrides,
+    });
+
+    test('delivers the verification.requested event with the raw code, phone, and idempotency key', async () => {
+      const fetchImpl = mockFetch(successRoutes());
+      const handler = makeHandler({ env: ENV, fetchImpl, nowMs: () => NOW });
+      const res = await handler(verificationRequest());
+      assert.equal((await res.json()).sent, true);
+
+      assert.equal(fetchImpl.calls.filter((c) => c.url.includes('appointment_access_tokens')).length, 0,
+        'verification delivery mints no self-service token');
+      const webhookCall = webhookCalls(fetchImpl)[0];
+      assert.ok(webhookCall, 'the event must be posted to the configured endpoint');
+      const event = JSON.parse(webhookCall.init.body);
+      assert.equal(event.event_id, `verification.requested:${VERIFICATION_ID}`);
+      assert.equal(event.event, 'verification.requested');
+      assert.equal(event.type, 'verification.requested');
+      assert.equal(event.booking_reference, APPOINTMENT.booking_reference);
+      assert.equal(event.patient.phone, APPOINTMENT.phone);
+      assert.equal(event.verification.code, '482913');
+      assert.equal(event.verification.expires_at, new Date(NOW + 600_000).toISOString());
+      assert.equal(event.occurred_at, new Date(NOW).toISOString());
+      assert.equal(webhookCall.init.headers['Idempotency-Key'], `verification.requested:${VERIFICATION_ID}`);
+      assert.equal(webhookCall.init.headers['x-webhook-secret'], ENV.APPOINTMENT_WEBHOOK_AUTH_VALUE);
+      // The raw code never leaks anywhere except the delivered event payload.
+      assert.ok(!JSON.stringify(fetchImpl.calls.filter((c) => !c.url.startsWith('https://n8n')).map((c) => c.init?.body ?? '')).includes('482913'));
+    });
+
+    test('confirmed-status gating without the recent-booking window: an old confirmed booking still delivers', async () => {
+      const oldBooking = { ...APPOINTMENT, created_at: new Date(NOW - 86_400_000).toISOString() };
+      const fetchImpl = mockFetch(successRoutes({ appointments: [oldBooking] }));
+      const handler = makeHandler({ env: ENV, fetchImpl, nowMs: () => NOW });
+      const res = await handler(verificationRequest());
+      assert.equal((await res.json()).sent, true,
+        'a code request is patient-driven, not booking-creation-driven — no recent window applies');
+    });
+
+    test('non-confirmed appointment refuses delivery fail-safe', async () => {
+      const fetchImpl = mockFetch(successRoutes({ appointments: [{ ...APPOINTMENT, status: 'cancelled' }] }));
+      const handler = makeHandler({ env: ENV, fetchImpl, nowMs: () => NOW });
+      const res = await handler(verificationRequest());
+      const result = await res.json();
+      assert.equal(result.sent, false);
+      assert.equal(result.reason, 'not_confirmable');
+      assert.equal(webhookCalls(fetchImpl).length, 0);
+    });
+
+    test('malformed request (bad shape / missing code) answers 400 without any lookup', async () => {
+      for (const body of [
+        { delivery: 'verification', appointmentId: APPOINTMENT.id },
+        { delivery: 'verification', appointmentId: APPOINTMENT.id, code: '48291' },
+        { delivery: 'verification', appointmentId: APPOINTMENT.id, code: '482913x' },
+        { delivery: 'verification', appointmentId: '', code: '482913' },
+      ]) {
+        const fetchImpl = mockFetch(successRoutes());
+        const handler = makeHandler({ env: ENV, fetchImpl, nowMs: () => NOW });
+        const res = await handler(postRequest(body));
+        assert.equal(res.status, 400);
+        assert.equal((await res.json()).reason, 'bad_request');
+        assert.equal(fetchImpl.calls.length, 0, `${JSON.stringify(body)}: no backend calls`);
+      }
+    });
+
+    test('webhook failure and timeout stay fail-safe: { sent: false }', async () => {
+      const failing = mockFetch([...successRoutes().slice(0, 1),
+        ['https://n8n.clinic-test.local', () => ({ status: 500, body: {} })]]);
+      const handler = makeHandler({ env: ENV, fetchImpl: failing, nowMs: () => NOW });
+      let res = await handler(verificationRequest());
+      assert.deepEqual(await res.json(), { sent: false, reason: 'webhook_failed' });
+
+      const throwing = mockFetch([
+        ['/rest/v1/appointments?', () => ({ status: 200, body: [APPOINTMENT] })],
+        ['https://n8n.clinic-test.local', () => ({ throw: true })],
+      ]);
+      res = await makeHandler({ env: ENV, fetchImpl: throwing, nowMs: () => NOW })(verificationRequest());
+      assert.deepEqual(await res.json(), { sent: false, reason: 'webhook_failed' });
+    });
+  });
 });

@@ -407,6 +407,37 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/appointments/verification/request:
+    post:
+      operationId: requestVerificationCode
+      tags: [patient-appointments]
+      summary: Request a verification code for a booking reference
+      description: |
+        A patient holding only the readable Booking ID can request a 6-digit
+        verification code, delivered to the appointment's registered phone
+        through the clinic's messaging workflow. The answer is byte-identical
+        whether the reference exists, is not confirmable, or a per-booking
+        throttle (at most one per 60 seconds, three per rolling hour) silently
+        suppresses the send — existence is never distinguishable. The code
+        expires in 10 minutes and is stored hash-only server-side.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerificationCodeRequest' }
+      responses:
+        '200':
+          description: Always the same envelope; the code is delivered out of band or not at all.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationCodeResponse' }
+        '400':
+          description: Malformed request (unknown field or reference shape).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /v1/staff/patients:
     get:
       tags: [staff-patients]
@@ -2517,6 +2548,24 @@ components:
       required: [token]
       properties:
         token: { type: string, minLength: 16, maxLength: 200 }
+    VerificationCodeRequest:
+      type: object
+      additionalProperties: false
+      required: [booking_reference]
+      properties:
+        booking_reference:
+          type: string
+          pattern: '^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$'
+          description: The readable Booking ID printed in the booking confirmation.
+    VerificationCodeResponse:
+      type: object
+      required: [status, expires_in_seconds]
+      properties:
+        status:
+          type: string
+          const: sent_if_found
+          description: Identical for confirmed, non-confirmed, unknown, and throttled requests.
+        expires_in_seconds: { type: integer, const: 600 }
     RescheduleRequest:
       type: object
       additionalProperties: false
