@@ -32,6 +32,14 @@ and settled decisions below; the glossary holds the complete term list.
   the token rows, making the link single-use. The delivery channel is the
   clinic's own booking webhook (issue #7, [ADR-0008](docs/adr/0008-booking-webhook-delivery.md));
   the earlier e-mail-only channel is retired.
+- **Verification recovery** â€” a patient who lost the link proves control of
+  the booking's registered phone with a **verification code** (6 digits,
+  hash-only storage, 10-minute single use, delivered as a direct-POST
+  `verification.requested` event) and exchanges it for a **session token**
+  (15 minutes, one appointment) that lookup/reschedule/cancel accept as an
+  alternative credential, exactly one per request (issues #122â#126,
+  [ADR-0009](docs/adr/0009-phone-verification-self-service-recovery.md));
+  recovery only â booking creation stays verification-free.
 - **Patient record** â€” a staff-only record containing a patient's booking
   contact details (name, phone, email) and optional demographics (date of
   birth, gender), accompanied by append-only administrative notes and contact
@@ -215,6 +223,24 @@ and settled decisions below; the glossary holds the complete term list.
   live `appointment_access_tokens` row per appointment prevents duplicate
   events on replays and concurrent requests, and a failed POST drops the
   undelivered token so a retry can still deliver once).
+- **Issues #122–#126 (verification-code self-service recovery)** â€”
+  [ADR-0009](docs/adr/0009-phone-verification-self-service-recovery.md):
+  phone-possession verification is adopted for **self-service recovery
+  only** (a lost-link patient proves control of the booking's phone;
+  creation stays verification-free per ADR-0001). Two service-role-only
+  RPCs behind the public API edge function mint a hash-only 6-digit code
+  (10-minute single use, 3 wrong attempts â 15-minute booking-wide lockout
+  that also suppresses new requests, 1/60 s and 3/hour per-booking request
+  caps, 20 req/min IP limit) delivered as a direct-POST
+  `verification.requested` event â the queued-events path is rejected
+  because its payloads persist in tables and the raw code must never sit
+  in any table. The confirm exchange returns a 15-minute **session token**
+  scoped to exactly one appointment, and lookup/reschedule/cancel accept
+  either credential, exactly one per request, with verdicts, envelopes,
+  and cutoffs byte-identical under both (computed in one place in the
+  self-service RPCs); a session-driven cancellation still deletes the
+  long-token rows, and the change-event trigger records the hash of
+  whichever credential the patient actually used.
 - **Issue #49 (clinic finance ledger)** â€” [ADR-0005](docs/adr/0005-auditable-finance-ledger.md): administrators maintain an RLS-protected EGP ledger of collected revenue and paid expenses, dated in the Africa/Cairo business calendar. Revenue may reference an appointment; corrections preserve creator/creation time and stamp updater/time without changing appointment history. Receptionists and anonymous callers cannot access the ledger.
 - **Issue #64 (public clinic discovery & availability API)** â€” [ADR-0006](docs/adr/0006-public-clinic-discovery-api.md): one read-only Edge Function (`public-clinic-api`) serves versioned `/v1` routes for doctors, services, clinic info, FAQs, and availability. Catalog and availability reads use the anon key so RLS stays the access authority, and each response is narrowed further to handler-side field allowlists, so ids, timestamps, patient or appointment data can never cross the boundary. Availability reuses `available_slots` unchanged (Cairo clock, published schedule, duration + buffer, 2-hour lead, 30-day horizon); method and route shape are rejected before the rate limiter so malformed paths never consume budget, while every accepted route request â€” including invalid query inputs â€” spends one rate-limit unit before query validation or data processing, and limiting is a Postgres fixed-window limiter (per-client via salted gateway `x-forwarded-for`, plus a global key) invoked with the function's own service-role credential â€” its EXECUTE privilege is granted to `service_role` only, so anonymous callers can never drive the counters directly â€” that fails closed with 503 if unreachable.
 - **Issue #68 (administrator clinic settings API)** â€” [ADR-0007](docs/adr/0007-administrator-api-audience.md): the administrator-only `admin-clinic-api` Edge Function gates `GET/PATCH /v1/admin/clinic-settings` behind TWO independent credentials â€” the caller's Supabase access token re-verified server-side by SECURITY DEFINER RPCs, and the dedicated `ADMIN_API_AUDIENCE` Edge Function secret presented in the `x-admin-audience` header and compared in constant time â€” so a leaked access token alone can never change the clinic's public configuration. Updates are strictly field-allowlisted (unknown fields and out-of-bounds values refused, nothing partially applied), recorded in an append-only `clinic_settings_audit` table with the acting administrator and before/after values, and surfaced through the public discovery seam only when the row is published.
@@ -256,22 +282,37 @@ and settled decisions below; the glossary holds the complete term list.
   and spreadsheet reporting.
 - `supabase/demo/setup-demo-clinic.mjs` â€” guarded operator provisioning of
   the showcase clinic, including the two showcase role accounts.
-- `supabase/migrations/` â€” server-authoritative schema, RPCs, RLS, grants.
+- `supabase/migrations/` â€” server-authoritative schema, RPCs, RLS, grants;
+  includes the verification-recovery storage (issues #122â#126,
+  ADR-0009): `appointment_verifications` (hash-only 6-digit codes,
+  attempt counts, lockouts) and `appointment_sessions` (hash-only
+  15-minute session tokens), both RLS-enabled with every grant revoked
+  except service_role.
 - `supabase/functions/appointment-webhook/` â€” deployment-only booking webhook
   Edge Function (issue #7, ADR-0008): one best-effort `appointment.created`
   POST per confirmed booking to the clinic's own WhatsApp workflow endpoint,
   with the single-use self-service token, fail-safe/idempotent delivery, and
-  bounded timeout (`handler.js` is the shared, dependency-injected core run
-  under Deno in production and under Node 22 in unit tests).
+  bounded timeout; also delivers the `verification.requested` event
+  (issue #123, ADR-0009) as a direct POST â the raw code exists only inside
+  the event, never in any queued table (`handler.js` is the shared,
+  dependency-injected core run under Deno in production and under Node 22
+  in unit tests).
 - `supabase/functions/notification-delivery/` â€” the worker-facing
   notification delivery boundary (issue #35): claim/report only, worker
   token auth, eligibility re-check; `handler.js` shared core, `index.ts` the
   Deno entry.
-- `supabase/functions/public-clinic-api/` â€” the public read-only discovery
-  API (issue #64, ADR-0006): versioned `/v1` routes over doctors, services,
+- `supabase/functions/public-clinic-api/` â€” the public clinic API
+  (issues #64 and #122–#126, ADR-0006 and ADR-0009): versioned `/v1`
+  routes over doctors, services,
   clinic info, FAQs, and slot availability with field allowlists and
-  Postgres-backed rate limiting; `handler.js` shared core, `index.ts` the
-  Deno entry.
+  Postgres-backed rate limiting; the verification-recovery routes:
+  `POST /v1/appointments/verification/request`
+  (indistinguishable `sent_if_found` envelope) and
+  `POST /v1/appointments/verification/confirm` (code-to-session exchange),
+  both driving their service-role-only RPCs; and the self-service
+  lookup/cancel/reschedule routes accepting either credential
+  (link token or session token, exactly one); `handler.js` shared core,
+  `index.ts` the Deno entry.
 - `supabase/functions/admin-clinic-api/` â€” the administrator-only clinic
   settings, doctor/service/catalog, and schedule API (issues #68 and #69,
   ADR-0007): `GET/PATCH /v1/admin/clinic-settings`, doctors/services
@@ -288,9 +329,16 @@ and settled decisions below; the glossary holds the complete term list.
 - `docs/n8n/whatsapp-delivery-setup.md` â€” operator setup: secrets, credential
   binding, import/configuration, activation, safe verification.
 - `tests/integration/` â€” API-boundary suites against an isolated Supabase
-  stack (missing config fails the run; it is never a passing skip).
-- `tests/unit/` â€” Node 22 unit tests for the booking webhook handler, the
+  stack (missing config fails the run; it is never a passing skip);
+  `patient-booking-api.test.mjs` covers the deployed verification-recovery
+  surface (issues #122â#126): request/confirm flow, indistinguishable
+  envelopes, attempt lockout and request caps, hash-only code storage,
+  credential equivalence and cutoff independence under the link token and
+  session token, session expiry and single-appointment scoping.
+- `tests/unit/` â€” Node 22 unit tests for the booking webhook handler
+  (including the `verification.requested` delivery shape), the
   notification delivery boundary, the workflow definition, the public
-  clinic API handler, booking orchestration seam, the booking free-text
+  clinic API handler (including the verification routes and dual-credential
+  body parsing), booking orchestration seam, the booking free-text
   cap mirror (client `maxLength` ↔ schema CHECK lockstep), and patient
   record helpers.
