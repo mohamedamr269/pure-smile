@@ -980,6 +980,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                       onChange={(e) => update('full_name', e.target.value)}
                       placeholder={bilingual(language, 'مثال: أحمد محمد', 'e.g. John Doe')}
                       className="input-field"
+                      maxLength={160}
                     />
                   </div>
                   <div>
@@ -1034,6 +1035,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     )}
                     rows={3}
                     className="input-field resize-none"
+                    maxLength={5000}
                   />
                 </div>
 
