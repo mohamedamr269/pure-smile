@@ -95,6 +95,15 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     get visitATotal() { return SECOND ? this.servicePrice + this.secondPrice : this.servicePrice; },
     get visitBTotal() { return this.servicePrice; },
     get bookedTotal() { return this.visitATotal + this.visitBTotal; },
+    // Per-item service attribution (issue #107 decision): a
+    // `service_booked_value` row sums only its own appointment-time line
+    // items, so a multi-service visit contributes each line to its own
+    // service row and the rows stay additive with `total_booked` (no
+    // per-visit double-counting). The shared service carries one line item
+    // per visit (2 total); the second service carries only the multi-service
+    // visit's own line (1).
+    get sharedServiceTotal() { return this.servicePrice * 2; },
+    get secondServiceTotal() { return this.secondPrice; },
   };
 
   // --- Fixture cleanup helpers ----------------------------------------------
@@ -493,20 +502,43 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     assert.equal(Number(doctorRow.booked_total), EXPECTED.bookedTotal);
     assert.equal(doctorRow.unpriced_count, 0);
 
-    // Service booked value: the shared service carries both line items, and
-    // the second service carries only the multi-service item.
+    // Service booked value: per-item semantics (issue #107 decision) — each
+    // service row sums only its own appointment-time line items, so the rows
+    // stay additive with `total_booked` (the EXPECTED block above records the
+    // attribution rationale).
     const sharedValue = report.charts.service_booked_value.find((row) => row.service_slug === SERVICE);
     assert.ok(sharedValue);
-    assert.equal(Number(sharedValue.booked_total), EXPECTED.bookedTotal);
+    assert.equal(Number(sharedValue.booked_total), EXPECTED.sharedServiceTotal);
     assert.equal(sharedValue.item_count, 2);
+    assert.equal(sharedValue.unpriced_items, 0);
+    if (SECOND) {
+      const secondValue = report.charts.service_booked_value.find((row) => row.service_slug === SECOND);
+      assert.ok(secondValue, 'second fixture service is present in the service booked-value series');
+      assert.equal(Number(secondValue.booked_total), EXPECTED.secondServiceTotal);
+      assert.equal(secondValue.item_count, 1);
+      assert.equal(secondValue.unpriced_items, 0);
+      assert.equal(
+        Number(sharedValue.booked_total) + Number(secondValue.booked_total),
+        EXPECTED.bookedTotal,
+        'service rows stay additive with total_booked (per-item, no double-count)',
+      );
+    }
 
     // Snapshot immutability: rewriting catalog prices (base + doctor pair)
-    // leaves every displayed historic amount untouched.
+    // for BOTH fixture services leaves every displayed historic amount
+    // untouched — including the per-item service rows themselves.
     const catalogBump = await service.from('services').update({ price_egp: 999 }).eq('slug', SERVICE);
     assert.ifError(catalogBump.error);
     const pairBump = await service.from('doctor_services').update({ price_egp: 888 })
       .match({ doctor_slug: DOCTOR, service_slug: SERVICE });
     assert.ifError(pairBump.error);
+    if (SECOND) {
+      const secondBump = await service.from('services').update({ price_egp: 999 }).eq('slug', SECOND);
+      assert.ifError(secondBump.error);
+      const secondPairBump = await service.from('doctor_services').update({ price_egp: 888 })
+        .match({ doctor_slug: DOCTOR, service_slug: SECOND });
+      assert.ifError(secondPairBump.error);
+    }
 
     const afterEdit = await load();
     assert.equal(afterEdit.ok, true);
@@ -515,6 +547,16 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     assert.equal(Number(editedDoctorRow.booked_total), EXPECTED.bookedTotal);
     const editedDayARow = afterEdit.value.charts.booked_value_daily.find((row) => row.date === bookedAppointments[0].day);
     assert.equal(Number(editedDayARow.booked_total), EXPECTED.visitATotal);
+    const editedSharedRow = afterEdit.value.charts.service_booked_value.find((row) => row.service_slug === SERVICE);
+    assert.ok(editedSharedRow);
+    assert.equal(Number(editedSharedRow.booked_total), EXPECTED.sharedServiceTotal);
+    assert.equal(editedSharedRow.item_count, 2);
+    if (SECOND) {
+      const editedSecondRow = afterEdit.value.charts.service_booked_value.find((row) => row.service_slug === SECOND);
+      assert.ok(editedSecondRow);
+      assert.equal(Number(editedSecondRow.booked_total), EXPECTED.secondServiceTotal);
+      assert.equal(editedSecondRow.item_count, 1);
+    }
   });
 
   test('ledger revenue, expenses, and net stay ledger-only and follow the date range even under doctor/status filters', async () => {
