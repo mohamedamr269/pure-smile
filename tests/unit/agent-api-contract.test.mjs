@@ -20,6 +20,7 @@ const operations = [
   ['POST', '/v1/appointments/cancel'],
   ['POST', '/v1/appointments/reschedule'],
   ['POST', '/v1/appointments/verification/request'],
+  ['POST', '/v1/appointments/verification/confirm'],
   ['GET', '/v1/staff/patients'],
   ['POST', '/v1/staff/patients'],
   ['GET', '/v1/staff/patients/{patientId}'],

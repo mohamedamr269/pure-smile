@@ -836,4 +836,93 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
         'a refused request must never reach the verification RPC');
     });
   });
+
+  describe('verification code confirm (issue #124, spec #122)', () => {
+    const CONFIRM_PATH = '/v1/appointments/verification/confirm';
+    const REFERENCE = 'MRWSWKF2';
+    const SESSION_TOKEN = 'L5Km2V8QpXx7bN3cR9dT4Ww6Yz1Aa5Ee0Ii8Oo2Uu7y';
+    const CODE = '482913';
+
+    const confirmRoutes = (
+      rpcBody = { ok: true, session_token: SESSION_TOKEN, expires_in_seconds: 900 },
+    ) => [
+      ['/rpc/check_public_api_rate_limit', () => ({ status: 200, body: granted() })],
+      ['/rpc/appointment_verification_confirm', () => ({ status: 200, body: rpcBody })],
+    ];
+
+    const postConfirm = (fetchImpl, defaultBody = { booking_reference: REFERENCE, code: CODE }) => {
+      const handler = makeHandler({ env: ENV, fetchImpl, nowMs: () => NOW });
+      return async (body = defaultBody) => {
+        const res = await handler(new Request(`${BASE}${CONFIRM_PATH}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.9' },
+          body: JSON.stringify(body),
+        }));
+        return { status: res.status, headers: res.headers, body: await res.json().catch(() => null) };
+      };
+    };
+
+    test('a correct code exchanges for the session envelope through the service-role RPC', async () => {
+      const fetchImpl = mockFetch(confirmRoutes());
+      const { status, body } = await postConfirm(fetchImpl)();
+      assert.equal(status, 200);
+      assert.deepEqual(body, { session_token: SESSION_TOKEN, expires_in_seconds: 900 });
+
+      const rpcCall = fetchImpl.calls.find((c) => c.url.includes('/rpc/appointment_verification_confirm'));
+      assert.ok(rpcCall, 'the confirm RPC must be consulted');
+      assert.equal(rpcCall.body.p_booking_reference, REFERENCE);
+      assert.equal(rpcCall.body.p_code, CODE);
+      assert.equal(rpcCall.headers.Authorization, `Bearer ${SERVICE_KEY}`);
+      assert.ok(!fetchImpl.calls.some((c) => c.url.includes('/functions/v1/appointment-webhook')),
+        'confirm dispatches no webhook');
+    });
+
+    test('a failed exchange answers the owner envelope with attempts_left, never the raw verdicts', async () => {
+      for (const rpcBody of [
+        { ok: false, code: 'invalid_or_expired_code', attempts_left: 2 },
+        { ok: false, code: 'invalid_or_expired_code', attempts_left: 0 },
+      ]) {
+        const fetchImpl = mockFetch(confirmRoutes(rpcBody));
+        const { status, body } = await postConfirm(fetchImpl)();
+        assert.equal(status, 401);
+        assert.deepEqual(body, { error: 'invalid_or_expired_code', attempts_left: rpcBody.attempts_left });
+        assert.equal('session_token' in body, false);
+      }
+    });
+
+    test('a malformed confirm RPC verdict is a fail-closed 503, never an envelope', async () => {
+      for (const rpcBody of [
+        { ok: false, code: 'something_unexpected', attempts_left: 2 },
+        { ok: true, expires_in_seconds: 900 },
+        { ok: true, session_token: 'too-short' },
+      ]) {
+        const fetchImpl = mockFetch(confirmRoutes(rpcBody));
+        const { status, body } = await postConfirm(fetchImpl)();
+        assert.equal(status, 503, JSON.stringify(rpcBody));
+        assert.equal(body.code, 'unavailable');
+      }
+    });
+
+    test('request-shape validation: unknown fields, malformed code or reference, wrong method', async () => {
+      const fetchImpl = mockFetch(confirmRoutes());
+      const run = postConfirm(fetchImpl);
+
+      let r = await run({ booking_reference: REFERENCE, code: CODE, token: 'x'.repeat(64) });
+      assert.equal(r.status, 400, 'unknown fields are client errors, never ignored');
+      assert.equal(r.body.code, 'unknown_field');
+
+      for (const bad of ['48291', '4829131', '48291x', '', '4 2913']) {
+        r = await run({ booking_reference: REFERENCE, code: bad });
+        assert.equal(r.status, 400, `code ${JSON.stringify(bad)} must fail validation before any RPC`);
+      }
+      r = await run({ booking_reference: 'MRWSWKf2', code: CODE });
+      assert.equal(r.status, 400);
+      assert.ok(!fetchImpl.calls.some((c) => c.url.includes('/rpc/appointment_verification_confirm')),
+        'invalid shapes must never reach the data layer');
+
+      const handler = makeHandler({ env: ENV, fetchImpl, nowMs: () => NOW });
+      const get = await handler(new Request(`${BASE}${CONFIRM_PATH}`, { method: 'GET' }));
+      assert.equal(get.status, 405);
+    });
+  });
 });
