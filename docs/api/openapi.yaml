@@ -438,6 +438,43 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/appointments/verification/confirm:
+    post:
+      operationId: confirmVerificationCode
+      tags: [patient-appointments]
+      summary: Exchange a verification code for a bounded session token
+      description: |
+        A correct, unconsumed, unexpired code returns a session token valid
+        for 15 minutes scoped to exactly that one appointment. Any wrong,
+        expired, consumed, or locked-out exchange — and any unknown
+        reference — answers the same `{error, attempts_left}` envelope;
+        the failure shapes are indistinguishable from each other. The third
+        wrong attempt locks the booking's verification for 15 minutes (a
+        correct code is refused during lockout with the identical envelope);
+        a successful confirm consumes the code, so replay never works.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerificationConfirmRequest' }
+      responses:
+        '200':
+          description: The code was exchanged for a session token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationConfirmResponse' }
+        '400':
+          description: Malformed request (unknown field or shape).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: The exchange failed; see attempts_left.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationConfirmError' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /v1/staff/patients:
     get:
       tags: [staff-patients]
@@ -2566,6 +2603,41 @@ components:
           const: sent_if_found
           description: Identical for confirmed, non-confirmed, unknown, and throttled requests.
         expires_in_seconds: { type: integer, const: 600 }
+    VerificationConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [booking_reference, code]
+      properties:
+        booking_reference:
+          type: string
+          pattern: '^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$'
+          description: The readable Booking ID printed in the booking confirmation.
+        code:
+          type: string
+          pattern: '^\d{6}$'
+          description: The 6-digit code delivered to the booking's registered phone.
+    VerificationConfirmResponse:
+      type: object
+      required: [session_token, expires_in_seconds]
+      properties:
+        session_token:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: A 15-minute credential for exactly this appointment; accepted by lookup, reschedule, and cancel.
+        expires_in_seconds: { type: integer, const: 900 }
+    VerificationConfirmError:
+      type: object
+      required: [error, attempts_left]
+      properties:
+        error:
+          type: string
+          const: invalid_or_expired_code
+          description: Identical for wrong, expired, consumed, and locked-out codes, and for unknown references.
+        attempts_left:
+          type: integer
+          minimum: 0
+          maximum: 3
+          description: Remaining wrong attempts before the 15-minute lockout; 0 during a lockout. For a live booking this counts down across attempts; an unknown reference always answers the full fresh budget (3), so the count itself must not be read as an existence oracle.
     RescheduleRequest:
       type: object
       additionalProperties: false

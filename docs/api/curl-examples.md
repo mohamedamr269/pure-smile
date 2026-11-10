@@ -494,6 +494,27 @@ curl -sS "$BASE/v1/appointments/verification/request" \
 The response never contains the code, the phone, or any booking data — the
 code travels only through the clinic's own messaging channel.
 
+## POST /v1/appointments/verification/confirm — exchange the code for a session
+
+A correct code returns a session token valid for 15 minutes, scoped to that
+one appointment. Wrong, expired, consumed, and locked-out exchanges all
+answer the same envelope with the remaining-attempts count; the third wrong
+attempt locks the booking's verification for 15 minutes (during a lockout
+even the correct code is refused, identically). A confirmed code is spent —
+replay never works.
+
+```sh
+curl -sS "$BASE/v1/appointments/verification/confirm" \
+  -H "apikey: $ANON" \
+  -H "Authorization: Bearer $ANON" \
+  -H "Content-Type: application/json" \
+  -d '{"booking_reference":"MRWSWKF2","code":"482913"}'
+```
+
+Success: `{ "session_token": "<random>", "expires_in_seconds": 900 }`.
+Failure: `{ "error": "invalid_or_expired_code", "attempts_left": 2 }` with
+HTTP 401.
+
 ## Staff patient records (issue #66)
 
 Production base (canonical): `STAFF_BASE = $BASE = https://pure-smile-clinic-egypt.vercel.app/api`

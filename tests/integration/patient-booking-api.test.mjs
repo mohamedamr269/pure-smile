@@ -732,6 +732,190 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.deepEqual(serviceCall.data, { ok: false, code: 'not_found' });
   });
 
+  /** Fixture codes are minted hash-first: codes are stored hash-only, so a
+   *  test knows the code only by constructing the row itself (the
+   *  delivery-flow minting prior art). */
+  const mintCode = async (appointmentId, code, expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString()) => {
+    const ins = await service.from('appointment_verifications').insert({
+      appointment_id: appointmentId,
+      code_hash: crypto.createHash('sha256').update(code).digest('hex'),
+      expires_at: expiresAt,
+    });
+    assert.ifError(ins.error);
+  };
+
+  test('verification confirm (issue #124): a correct code exchanges for a hash-only session, replay never works', async () => {
+    // Fixture: a confirmed booking plus a live verification row minted
+    // hash-first (see mintCode above).
+    const from = addDays(cairoToday(), 5);
+    const to = addDays(cairoToday(), 7);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    assert.equal(availability.status, 200, JSON.stringify(availability.body));
+    const minInstant = Date.now() + 3 * 60 * 60 * 1000;
+    const takenSlots = new Set();
+    const pickSlot = () => {
+      for (const day of availability.body.data.days) {
+        for (const slot of day.slots ?? []) {
+          if (day.code === null && Date.parse(slot.start) > minInstant && !takenSlots.has(slot.start)) {
+            takenSlots.add(slot.start);
+            return slot.start;
+          }
+        }
+      }
+      return null;
+    };
+    const bookFixture = async (phoneSuffix, idemTag) => {
+      const slot = pickSlot();
+      assert.ok(slot, 'the fixture schedule must offer another late bookable slot');
+      const booked = await bookViaApi({
+        doctor: DOCTOR, services: [SERVICE], start: slot,
+        full_name: `مريض تأكيد ${RUN_TAG}`, phone: phoneFor(phoneSuffix),
+      }, `it-${RUN_TAG}-${idemTag}`);
+      assert.equal(booked.status, 200, JSON.stringify(booked.body));
+      return trackCreatedRows(booked.body.data.booking_reference);
+    };
+
+    const successBooking = await bookFixture('c', 'verif-c');
+    await mintCode(successBooking.id, '135790');
+    const confirmCall = (reference, code) => apiCall('/appointments/verification/confirm', {
+      body: { booking_reference: reference, code },
+    });
+
+    const good = await confirmCall(successBooking.booking_reference, '135790');
+    assert.equal(good.status, 200, JSON.stringify(good.body));
+    assert.deepEqual(good.body, { session_token: good.body.session_token, expires_in_seconds: 900 },
+      'the owner envelope: session token + 900-second expiry, exactly these keys');
+    assert.match(good.body.session_token, /^[A-Za-z0-9_-]{43}$/, '32-byte base64url token');
+    assert.equal(good.body.error, undefined);
+    assert.ok(!JSON.stringify(good.body).includes('135790'), 'the code is never echoed');
+
+    // Session storage is hash-only, scoped to the one appointment, ~15 min.
+    const sessions = await service.from('appointment_sessions')
+      .select('*').eq('appointment_id', successBooking.id);
+    assert.ifError(sessions.error);
+    assert.equal(sessions.data.length, 1, 'exactly one session row');
+    assert.equal(sessions.data[0].token_hash,
+      crypto.createHash('sha256').update(good.body.session_token).digest('hex'));
+    assert.equal('token' in sessions.data[0], false, 'no raw token column');
+    assert.ok(Date.parse(sessions.data[0].expires_at) > Date.now() + 14 * 60 * 1000, 'lives ~15 minutes');
+
+    // The sessions table is service-role-only at the storage layer too:
+    // grants are revoked from anon, so direct REST reads fail (RLS alone
+    // would return an empty array — revocation is what refuses loudly).
+    const anonRead = await globalThis.fetch(`${URL}/rest/v1/appointment_sessions?select=*`, {
+      headers: { apikey: ANON_KEY, authorization: `Bearer ${ANON_KEY}` },
+    });
+    assert.notEqual(anonRead.status, 200, 'anon keys can never read the sessions table');
+
+    // Single use: the same code (or any code) can never confirm again.
+    const replay = await confirmCall(successBooking.booking_reference, '135790');
+    assert.equal(replay.status, 401, JSON.stringify(replay.body));
+    assert.equal(replay.body.error, 'invalid_or_expired_code');
+    assert.equal(typeof replay.body.attempts_left, 'number');
+    const stillOne = await service.from('appointment_sessions')
+      .select('id', { count: 'exact', head: true }).eq('appointment_id', successBooking.id);
+    assert.ifError(stillOne.error);
+    assert.equal(stillOne.count, 1, 'replay minted no second session');
+
+    // An expired code is the identical envelope — and its stale row is
+    // dropped eagerly by the call itself (no cron). The first (consumed)
+    // row keeps living until its own expiry passes.
+    await mintCode(successBooking.id, '246801', new Date(Date.now() - 60 * 1000).toISOString());
+    const expired = await confirmCall(successBooking.booking_reference, '246801');
+    assert.equal(expired.status, 401);
+    assert.equal(expired.body.error, 'invalid_or_expired_code');
+    const afterExpiry = await service.from('appointment_verifications')
+      .select('consumed_at, expires_at').eq('appointment_id', successBooking.id);
+    assert.ifError(afterExpiry.error);
+    assert.equal(afterExpiry.data.length, 1, 'the expired row expired on the call');
+    assert.equal(afterExpiry.data[0].consumed_at !== null, true, 'only the consumed row remains');
+  });
+
+  test('verification confirm: wrong attempts count down and the third locks the whole booking for 15 minutes', async () => {
+    const from = addDays(cairoToday(), 5);
+    const to = addDays(cairoToday(), 7);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    const minInstant = Date.now() + 3 * 60 * 60 * 1000;
+    let lockSlot = null;
+    for (const day of availability.body.data.days) {
+      for (const slot of day.slots ?? []) {
+        if (day.code === null && Date.parse(slot.start) > minInstant) {
+          lockSlot = slot.start; // keep the last free late slot of the horizon
+        }
+      }
+    }
+    assert.ok(lockSlot, 'the fixture schedule must offer a late bookable slot');
+    const booked = await bookViaApi({
+      doctor: DOCTOR, services: [SERVICE], start: lockSlot,
+      full_name: `مريض قفل ${RUN_TAG}`, phone: phoneFor('d'),
+    }, `it-${RUN_TAG}-verif-d`);
+    assert.equal(booked.status, 200, JSON.stringify(booked.body));
+    const lockReference = booked.body.data.booking_reference;
+    const lockRow = await trackCreatedRows(lockReference);
+
+    await mintCode(lockRow.id, '987654');
+
+    const confirmCall = (code) => apiCall('/appointments/verification/confirm', {
+      body: { booking_reference: lockReference, code },
+    });
+
+    // Two wrong attempts count down 2, 1 — identical envelopes.
+    let r = await confirmCall('111111');
+    assert.equal(r.status, 401);
+    assert.deepEqual(r.body, { error: 'invalid_or_expired_code', attempts_left: 2 });
+    r = await confirmCall('222222');
+    assert.equal(r.status, 401);
+    assert.deepEqual(r.body, { error: 'invalid_or_expired_code', attempts_left: 1 });
+
+    // The third wrong attempt locks: attempts_left hits 0 and the booking's
+    // verification is locked for 15 minutes — even the CORRECT code is
+    // refused, with the same envelope.
+    r = await confirmCall('333333');
+    assert.equal(r.status, 401);
+    assert.deepEqual(r.body, { error: 'invalid_or_expired_code', attempts_left: 0 });
+    r = await confirmCall('987654');
+    assert.equal(r.status, 401);
+    assert.deepEqual(r.body, { error: 'invalid_or_expired_code', attempts_left: 0 },
+      'the correct code is refused during lockout with the identical envelope');
+    const locked = await service.from('appointment_verifications')
+      .select('lockout_until, attempts').eq('appointment_id', lockRow.id).maybeSingle();
+    assert.ifError(locked.error);
+    assert.ok(locked.data.lockout_until > new Date(Date.now() + 14 * 60 * 1000).toISOString(),
+      'a 15-minute lockout is recorded');
+    assert.equal(locked.data.attempts, 3);
+
+    // While locked, a fresh code request is silently suppressed: the
+    // patient envelope stays indistinguishable and no new row is minted
+    // (the lock cannot be walked around with a new code).
+    const requestDuring = await apiCall('/appointments/verification/request', {
+      body: { booking_reference: lockReference },
+    });
+    assert.equal(requestDuring.status, 200);
+    assert.deepEqual(requestDuring.body, { status: 'sent_if_found', expires_in_seconds: 600 });
+    const rowsDuring = await service.from('appointment_verifications')
+      .select('id', { count: 'exact', head: true }).eq('appointment_id', lockRow.id);
+    assert.ifError(rowsDuring.error);
+    assert.equal(rowsDuring.count, 1, 'the lockout suppresses new codes silently');
+
+    // An unknown reference confirms to the identical failure envelope.
+    const unknown = await confirmCall('444444');
+    assert.equal(unknown.status, 401);
+    assert.equal(unknown.body.error, 'invalid_or_expired_code');
+    assert.equal(typeof unknown.body.attempts_left, 'number');
+
+    // Anon keys can neither mint sessions nor drive the confirm RPC.
+    const anonRpc = await globalThis.fetch(`${URL}/rest/v1/rpc/appointment_verification_confirm`, {
+      method: 'POST',
+      headers: { apikey: ANON_KEY, authorization: `Bearer ${ANON_KEY}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ p_booking_reference: 'ZZZZZZZZ', p_code: '123456' }),
+    });
+    assert.notEqual(anonRpc.status, 200, 'anon callers must never drive the confirm RPC');
+  });
+
   test('verification IP budget: the scoped 20/minute bucket answers 429 with Retry-After', async () => {
     // Shape-valid unknown references: cheap, store nothing, and identical
     // until the scoped per-client window closes. This block runs last among

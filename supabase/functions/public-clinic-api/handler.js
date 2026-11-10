@@ -982,7 +982,48 @@ export function makeHandler(deps = {}) {
         expiresAt: typeof result.expires_at === 'string' ? result.expires_at : null,
       });
     }
-    return { status: 'sent_if_found', expires_in_seconds: 600 };
+    return { status: 200, body: { status: 'sent_if_found', expires_in_seconds: 600 } };
+  };
+
+  /** A verification-code confirm (issue #124, spec #122): the patient
+   *  exchanges the code they received for a bounded session token. The
+   *  service-role RPC compares hashes, counts wrong attempts (3rd locks the
+   *  booking's verification for 15 minutes), consumes the code single-use,
+   *  and mints the hash-only session scoped to exactly one appointment.
+   *  The owner-specified failure envelope `{error, attempts_left}` answers
+   *  401 identically for wrong, expired, consumed, locked-out, and unknown
+   *  references — the raw verdict never distinguishes them. */
+  const handleVerificationConfirm = async (req) => {
+    const body = await readJsonBody(req);
+    checkBodyFields(body, ['booking_reference', 'code']);
+    const reference = requireString(body, 'booking_reference', {
+      pattern: BOOKING_REFERENCE_PATTERN, min: 8, max: 8,
+    });
+    const code = requireString(body, 'code', {
+      pattern: /^\d{6}$/, min: 6, max: 6,
+    });
+
+    const result = await restServiceRpc('appointment_verification_confirm', {
+      p_booking_reference: reference,
+      p_code: code,
+    });
+
+    if (result.ok === true) {
+      if (typeof result.session_token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(result.session_token)
+        || result.expires_in_seconds !== 900) {
+        throw new BackendUnavailable('verification confirm verdict');
+      }
+      return { status: 200, body: { session_token: result.session_token, expires_in_seconds: 900 } };
+    }
+    if (result.code === 'invalid_or_expired_code'
+      && Number.isInteger(result.attempts_left)
+      && result.attempts_left >= 0 && result.attempts_left <= 3) {
+      return {
+        status: 401,
+        body: { error: 'invalid_or_expired_code', attempts_left: result.attempts_left },
+      };
+    }
+    throw new BackendUnavailable('verification confirm verdict');
   };
 
   /** Best-effort dispatch of the verification-code delivery: the webhook
@@ -1046,8 +1087,7 @@ export function makeHandler(deps = {}) {
 
   const verificationExecutors = {
     request: handleVerificationRequest,
-    // `confirm` arrives with slice 2 (issue #124); until then the route
-    // shape is reserved and answers not_found like any unknown action.
+    confirm: handleVerificationConfirm,
   };
 
   return async function handler(req) {
@@ -1094,8 +1134,12 @@ export function makeHandler(deps = {}) {
             clientLimit: VERIFICATION_RATE_LIMIT,
           });
           if (!verdict.allowed) return rateLimitRefusalResponse(verdict);
+          // Verification executors answer their own status: 200 with the
+          // indistinguishable/owner envelope, or 401 with the failed-exchange
+          // envelope (issue #124). Only success carries the budget headers.
           const result = await executor(req);
-          return json(result, 200, rateLimitSuccessHeaders(verdict));
+          return json(result.body, result.status,
+            result.status === 200 ? rateLimitSuccessHeaders(verdict) : {});
         }
         const action = segments[1];
         if (segments.length !== 2 || !APPOINTMENT_ACTIONS.has(action)) {
