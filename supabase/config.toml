@@ -425,6 +425,16 @@ verify_jwt = false
 # validation.
 verify_jwt = false
 
+[functions.clinic-speech]
+# Paid TTS proxy (issues #96/#110). Requires a caller the operator intends
+# to pay for, so the gateway JWT check stays ON: the pin filters
+# structurally invalid JWTs at the edge, and the handler independently
+# verifies the caller's user JWT against GoTrue before any paid upstream
+# fetch — anon-key-only and no-JWT callers are rejected in-function either
+# way. The in-function gate is the authoritative check (audit lead 2 of
+# #99); see supabase/functions/clinic-speech/handler.js.
+verify_jwt = true
+
 # [edge_runtime.secrets]
 # secret_key = "env(SECRET_VALUE)"
 
