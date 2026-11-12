@@ -264,6 +264,9 @@ and settled decisions below; the glossary holds the complete term list.
   self-service, patient records, staff actions; bilingual code-to-message map.
 - `src/lib/bookingFlow.ts` â€” pure orchestration of the final booking step
   (confirmed outcome surfaces before the optional webhook event resolves).
+- `src/lib/voiceCall.ts` — the chat's link-based ElevenLabs voice-call
+  seam (issue #135): exact Milo Talk To URL, activation-only new-tab open,
+  bilingual entry copy.
 - `src/pages/Booking.tsx`, `src/pages/AppointmentSelfService.tsx` â€” patient
   flows; `src/pages/Staff.tsx` â€” staff scheduling panel (role-aware:
   receptionists render the shared appointment & patient workflow, administrators

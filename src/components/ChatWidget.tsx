@@ -9,9 +9,11 @@ import {
   Clock,
   Sparkles,
   MessageCircle,
+  Phone,
 } from 'lucide-react';
 import { useLanguage } from '../lib/language-context';
 import { supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
+import { openVoiceCall, voiceCallCopy } from '../lib/voiceCall';
 
 const MAX_TEXT_LENGTH = 2_000;
 const MAX_MEDIA_BYTES = 2 * 1024 * 1024;
@@ -53,6 +55,11 @@ const quickReplies = [
   { label: 'See our services', icon: Stethoscope, action: 'services' },
   { label: 'Clinic hours', icon: Clock, action: 'hours' },
 ];
+
+// Shared shape for the chat entry options (issue #135): both actions keep
+// the same layout and keyboard-focus ring; color tokens differ per action.
+const ENTRY_OPTION_BASE_CLASS =
+  'flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition-all duration-200 text-left shadow-sm w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400';
 
 const botResponses: Record<string, string> = {
   booking: "I'd be happy to help you book an appointment! You can reserve a slot right here on our booking page. Just tap the button below to get started.",
@@ -100,6 +107,12 @@ export default function ChatWidget() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotification, setShowNotification] = useState(true);
   const [sessionId, setSessionId] = useState<string | null>(loadChatSessionId);
+  // Issue #135: the chat entry offers an explicit choice — continue the
+  // written conversation on-site, or start a voice call with Milo, which
+  // opens the ElevenLabs Talk To agent in a separate tab. Sending any
+  // written message settles the choice as written chat.
+  const [entryChoice, setEntryChoice] = useState<'undecided' | 'written'>('undecided');
+  const entryCopy = voiceCallCopy[isArabic ? 'ar' : 'en'];
   const sendingRef = useRef(false);
   const mediaObjectUrlsRef = useRef(new Set<string>());
 
@@ -152,6 +165,7 @@ export default function ChatWidget() {
       timestamp: Date.now(),
     };
     addMessage(userMsg);
+    setEntryChoice('written');
     setTyping(true);
     try {
       let replyType: Message['type'] = 'text';
@@ -453,8 +467,31 @@ export default function ChatWidget() {
               </div>
             )}
 
-            {/* Quick replies (only show after welcome) */}
-            {messages.length === 1 && !typing && (
+            {/* Entry choice (issue #135): written chat vs. voice call with Milo */}
+            {messages.length === 1 && !typing && entryChoice === 'undecided' && (
+              <div className="flex flex-col gap-2 pt-2">
+                <button
+                  onClick={() => setEntryChoice('written')}
+                  className={`${ENTRY_OPTION_BASE_CLASS} bg-white border border-primary-100 text-primary-700 hover:bg-primary-50 hover:border-primary-300`}
+                >
+                  <MessageCircle className="w-4 h-4 text-primary-500 flex-shrink-0" />
+                  {entryCopy.writtenChat}
+                </button>
+                <button
+                  onClick={() => { void openVoiceCall(window); }}
+                  className={`${ENTRY_OPTION_BASE_CLASS} bg-primary-600 border border-primary-600 text-white hover:bg-primary-700 focus-visible:ring-offset-2`}
+                >
+                  <Phone className="w-4 h-4 flex-shrink-0" />
+                  {entryCopy.voiceCall}
+                </button>
+                <p className="text-xs text-neutral-500 leading-relaxed px-1" role="note">
+                  {entryCopy.notice}
+                </p>
+              </div>
+            )}
+
+            {/* Quick replies (after the patient chose the written chat) */}
+            {messages.length === 1 && !typing && entryChoice === 'written' && (
               <div className="flex flex-col gap-2 pt-2">
                 {quickReplies.map((qr) => (
                   <button

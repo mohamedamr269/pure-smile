@@ -558,6 +558,7 @@ export function addCairoDays(days: number): string {
 // All appointment times are displayed as Cairo-local 24-hour HH:MM, matching
 // the availability API and avoiding AM/PM ambiguity in either language.
 export function formatSlotLabel(label: string, _language?: 'ar' | 'en'): string {
+  void _language; // 24-hour HH:MM reads identically in both languages
   const match = label.trim().match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
   if (!match) return label;
   let hour = Number(match[1]);
