@@ -1,6 +1,7 @@
 const MAX_TEXT_LENGTH = 2_000;
 const MAX_MEDIA_DATA_URL_LENGTH = 3_000_000;
 const MAX_REPLY_LENGTH = 4_000;
+const MAX_PROVIDER_MEDIA_BYTES = 10_000_000;
 const WEBHOOK_TIMEOUT_MS = 20_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
@@ -19,6 +20,7 @@ const corsHeaders = (origin: string | null, allowedOrigins: Set<string>) => {
   const headers = new Headers({
     'Access-Control-Allow-Headers': 'authorization, apikey, content-type, x-client-info',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Expose-Headers': 'x-chat-session-id, x-chat-message-id, x-chat-reply-message-id',
     'Vary': 'Origin',
   });
   if (origin && allowedOrigins.has(origin)) headers.set('Access-Control-Allow-Origin', origin);
@@ -119,6 +121,34 @@ async function readLimitedBody(response: Response, maxBytes: number): Promise<st
   return new TextDecoder().decode(bytes);
 }
 
+async function readLimitedBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new Error('response_too_large');
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
+
+function mediaContentType(response: Response): string | null {
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() ?? '';
+  return /^(audio|image|video)\/[a-z0-9][a-z0-9.+-]{0,63}$/.test(contentType) && contentType !== 'image/svg+xml'
+    ? contentType
+    : null;
+}
+
 function getReply(value: unknown): string | null {
   const find = (item: unknown, depth: number): string | null => {
     if (typeof item === 'string') return item.trim().slice(0, MAX_REPLY_LENGTH) || null;
@@ -190,7 +220,7 @@ Deno.serve(async (request) => {
     ...(type === 'text' ? { text: content, chatInput: content } : {}),
     ...(durationSeconds ? { duration_seconds: durationSeconds } : {}),
   };
-  const outboundHeaders = new Headers({ 'Content-Type': 'application/json', 'Accept': 'application/json, text/plain' });
+  const outboundHeaders = new Headers({ 'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, audio/*, image/*, video/*' });
   if (headerName && headerValue) outboundHeaders.set(headerName, headerValue);
 
   try {
@@ -202,6 +232,22 @@ Deno.serve(async (request) => {
       signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
     });
     if (!response.ok) return jsonResponse({ ok: false, error: 'chat_provider_unavailable' }, 502, headers);
+
+    const providerMediaType = mediaContentType(response);
+    if (providerMediaType) {
+      const mediaBytes = await readLimitedBytes(response, MAX_PROVIDER_MEDIA_BYTES);
+      if (mediaBytes.byteLength === 0) return jsonResponse({ ok: false, error: 'empty_provider_response' }, 502, headers);
+
+      // Preserve the provider's validated media MIME so the browser can select
+      // the correct renderer directly from Content-Type.
+      headers.set('Content-Type', providerMediaType);
+      headers.set('Cache-Control', 'no-store');
+      headers.set('X-Chat-Session-Id', sessionId);
+      headers.set('X-Chat-Message-Id', messageId);
+      headers.set('X-Chat-Reply-Message-Id', replyMessageId);
+      return new Response(mediaBytes, { status: 200, headers });
+    }
+
     const responseText = await readLimitedBody(response, 64_000);
     let responseBody: unknown = responseText;
     if (response.headers.get('content-type')?.includes('application/json')) {

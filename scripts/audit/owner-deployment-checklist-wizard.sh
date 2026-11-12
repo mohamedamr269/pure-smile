@@ -220,7 +220,7 @@ FRAG_DIR="$ANSWERS_DIR/fragments"
 POSTED_STATE="$ANSWERS_DIR/.posted-issues"
 
 # Candidate lead issues whose Stage 2 is a hosted, owner-observed fact.
-CANDIDATE_LEADS=(98 99 100 101 102 103 104 105)
+CANDIDATE_LEADS=(98 101 102 103 104 105)
 
 # Report/fragment writer: appends to the given file.
 _report_row() { printf '%s\n' "$1" >> "$2"; }
@@ -385,7 +385,7 @@ pause "Enter to capture the shared identity."
 # ── fixed stage B: shared identity ──────────────────────────────────
 stage "Shared identity (who, which hosted project)"
 step "This wizard walks: the hosted Supabase dashboard/SQL editor, function"
-say "settings, the Bland.ai provider console, and the Vercel project. Every"
+say "settings, and the Vercel project. Every"
 say "stage is read-only, or a single manual capture. Answers land in $ANSWERS_DIR."
 _open_url "https://supabase.com/dashboard/projects"
 ask CAPTURED_BY "Your name (who is capturing):"
@@ -445,66 +445,6 @@ for LEAD in ${WALK[@]+"${WALK[@]}"}; do
     write_env SQL98_LOOP "$SQL98_LOOP"
     write_env SQL98_WINDOW "$SQL98_WINDOW"
     write_env WHO98 "$WHO98"
-  fi
-
-  # ---- #99: deployed speech-function JWT + no-JWT/anon pair (2 stages) ----
-  if [[ "$LEAD" == "99" ]]; then
-    _start_fragment 99
-    _report_row "lead: deployed speech-function JWT-verification + unauthorized-pair capture (#99)" "$FRAG"
-    stage "#99 deployed JWT-verification setting (read-only record)"
-    note "ticket #99 names the deployed function 'clinic-speech'; the repo does not"
-    note "know functions by that name - record what is actually deployed."
-    _open_url "$_dashboard/functions"
-    step "Open the deployed speech function's settings; find its JWT verification state"
-    say "(e.g. 'Verify JWT with legacy secret'). Also note if the function is NOT deployed."
-    ask L99_JWT_STATE "Deployed function + its JWT verification state (or 'not deployed'):"
-    ask L99_JWT_PAGE "Exact dashboard page/section where you found it:"
-    _report_row "deployed jwt verification: $L99_JWT_STATE" "$FRAG"
-    _report_row "where: $L99_JWT_PAGE" "$FRAG"
-
-    stage "#99 unauthorized-pair capture (two manual requests, watch provider spend)"
-    step "POST with a valid body, NO Authorization header -> record the raw response"
-    say "(401 vs 200 audio/error)."
-    ask L99_NOJWT "No-JWT request raw result:"
-    step "Same POST with the public anon key (Authorization: Bearer <anon key> + apikey)"
-    say "-> record the raw response (watch the Bland.ai spend counter around it)."
-    ask L99_ANONKEY "Anon-key-only request raw result:"
-    ask WHO99 "Who ran these (and when):"
-    _report_row "no-jwt request: $L99_NOJWT" "$FRAG"
-    _report_row "anon-key request: $L99_ANONKEY" "$FRAG"
-    _report_row "run by: $WHO99" "$FRAG"
-    write_env L99_JWT_STATE "$L99_JWT_STATE"
-    write_env L99_JWT_PAGE "$L99_JWT_PAGE"
-    write_env L99_NOJWT "$L99_NOJWT"
-    write_env L99_ANONKEY "$L99_ANONKEY"
-    write_env WHO99 "$WHO99"
-  fi
-
-  # ---- #100: hosted limits + provider quota (2 stages) ----
-  if [[ "$LEAD" == "100" ]]; then
-    _start_fragment 100
-    _report_row "lead: hosted invoke limits + provider quota/pricing/ceiling (#100)" "$FRAG"
-    stage "#100 hosted edge-function invoke limits (read-only)"
-    _open_url "$_dashboard/functions"
-    step "Record the gateway/runtime invoke limits that apply to the deployed tier"
-    say "(dashboard/CLI/docs for the deployed tier), incl. per-IP/per-key limits if configurable."
-    ask L100_LIMITS "Hosted invoke limits (values + which tier):"
-    ask L100_PAGE "Exact dashboard page/section where you found them:"
-    _report_row "hosted invoke limits: $L100_LIMITS" "$FRAG"
-    _report_row "where: $L100_PAGE" "$FRAG"
-
-    stage "#100 provider quota / pricing / spend ceiling (read-only)"
-    _open_url "https://dashboard.bland.ai"
-    step "For the held Bland.ai key: remaining quota headroom,"
-    say "per-character/invoke TTS pricing, and whether a HARD SPEND CEILING is configurable."
-    ask L100_PROVIDER "Provider quota/pricing/ceiling record:"
-    ask WHO100 "Who read the provider console (and when):"
-    _report_row "provider quota/pricing/ceiling: $L100_PROVIDER" "$FRAG"
-    _report_row "read by: $WHO100" "$FRAG"
-    write_env L100_LIMITS "$L100_LIMITS"
-    write_env L100_PAGE "$L100_PAGE"
-    write_env L100_PROVIDER "$L100_PROVIDER"
-    write_env WHO100 "$WHO100"
   fi
 
   # ---- #101: deployed gateway request-body cap (2 stages) ----

@@ -354,9 +354,8 @@ _report_row "| rate: email sent (hour) | $RATE_EMAIL_SENT | $RATE_PAGE |"
 
 # ── stage 10: edge functions + JWT verification ──────────────────────
 stage "Edge functions: JWT verification (row per deployed function)"
-note "Ticket #104 names 'appointment-confirmation' and 'clinic-speech'; this"
-note "repo does not know functions by those names — enumerate EVERY deployed"
-note "function here so the parity table is row-complete regardless."
+note "Enumerate every function actually deployed in the hosted project; the"
+note "dashboard inventory is authoritative for this parity capture."
 open_url "$_dashboard/functions"
 step "List every deployed function's name from the table on that page."
 ask FUNCTION_NAMES "Deployed function names, comma-separated:"
