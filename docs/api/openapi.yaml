@@ -444,9 +444,13 @@ paths:
       tags: [patient-appointments]
       summary: Exchange a verification code for a bounded session token
       description: |
-        A correct, unconsumed, unexpired code returns a session token valid
-        for 15 minutes scoped to exactly that one appointment. Any wrong,
-        expired, consumed, or locked-out exchange — and any unknown
+        A correct, unconsumed, unexpired code returns a session token whose
+        inactivity window is 15 minutes, scoped to exactly that one
+        appointment: every session-authenticated self-service operation
+        that succeeds (lookup, reschedule) renews the window to a full 15
+        minutes from that use, while any idle stretch of 15 minutes ends
+        the session (a fresh code is then required). Any wrong, expired,
+        consumed, or locked-out exchange — and any unknown
         reference — answers the same `{error, attempts_left}` envelope;
         the failure shapes are indistinguishable from each other. The third
         wrong attempt locks the booking's verification for 15 minutes (a
@@ -2585,7 +2589,7 @@ components:
       oneOf:
         - required: [token]
         - required: [session_token]
-      description: Exactly one credential per request — the long-lived link token (unchanged) or the 15-minute session token from the confirm endpoint; sending both or neither is a client error.
+      description: Exactly one credential per request — the long-lived link token (unchanged) or the session token from the confirm endpoint (15-minute inactivity window, renewed by every successful use); sending both or neither is a client error.
       properties:
         token:
           type: string
@@ -2596,7 +2600,7 @@ components:
           type: string
           minLength: 16
           maxLength: 200
-          description: The 15-minute session credential minted by the verification confirm endpoint; expiry is checked at use time and its power is scoped to its one appointment.
+          description: The session credential minted by the verification confirm endpoint; it stays valid for 15 minutes from the most recent successful use (a successful lookup or reschedule renews it) and its power is scoped to its one appointment. A cancelled appointment ends the session immediately.
     VerificationCodeRequest:
       type: object
       additionalProperties: false
@@ -2635,8 +2639,11 @@ components:
         session_token:
           type: string
           pattern: '^[A-Za-z0-9_-]{43}$'
-          description: A 15-minute credential for exactly this appointment; accepted by lookup, reschedule, and cancel.
-        expires_in_seconds: { type: integer, const: 900 }
+          description: A credential for exactly this appointment, accepted by lookup, reschedule, and cancel; it stays valid for 15 minutes from the most recent successful use (renewed by each successful lookup or reschedule) and ends immediately on a successful cancel.
+        expires_in_seconds:
+          type: integer
+          const: 900
+          description: The inactivity window in seconds — the session stays valid 15 minutes from the most recent successful use, not 15 minutes from this exchange.
     VerificationConfirmError:
       type: object
       required: [error, attempts_left]
@@ -2657,7 +2664,7 @@ components:
       oneOf:
         - required: [token]
         - required: [session_token]
-      description: Exactly one credential per request alongside the new start — the link token or the session token; sending both or neither is a client error.
+      description: Exactly one credential per request alongside the new start — the link token or the session token (15-minute inactivity window, renewed by every successful use); sending both or neither is a client error.
       properties:
         token:
           type: string
@@ -2668,7 +2675,7 @@ components:
           type: string
           minLength: 16
           maxLength: 200
-          description: The 15-minute session credential minted by the verification confirm endpoint.
+          description: The session credential minted by the verification confirm endpoint; a successful reschedule renews its 15-minute inactivity window, a failed attempt never does.
         start: { type: string, format: date-time }
     SelfServiceLookupResponse:
       type: object

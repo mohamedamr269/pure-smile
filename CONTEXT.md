@@ -36,8 +36,10 @@ and settled decisions below; the glossary holds the complete term list.
   the booking's registered phone with a **verification code** (6 digits,
   hash-only storage, 10-minute single use, delivered as a direct-POST
   `verification.requested` event) and exchanges it for a **session token**
-  (15 minutes, one appointment) that lookup/reschedule/cancel accept as an
-  alternative credential, exactly one per request (issues #122â#126,
+  (15-minute inactivity window renewed by every successful use, one
+  appointment) that lookup/reschedule/cancel accept as an
+  alternative credential, exactly one per request (issues #122â#126 and
+  #132,
   [ADR-0009](docs/adr/0009-phone-verification-self-service-recovery.md));
   recovery only â booking creation stays verification-free.
 - **Patient record** â€” a staff-only record containing a patient's booking
@@ -234,13 +236,23 @@ and settled decisions below; the glossary holds the complete term list.
   caps, 20 req/min IP limit) delivered as a direct-POST
   `verification.requested` event â the queued-events path is rejected
   because its payloads persist in tables and the raw code must never sit
-  in any table. The confirm exchange returns a 15-minute **session token**
+  in any table. The confirm exchange returns a **session token**
   scoped to exactly one appointment, and lookup/reschedule/cancel accept
   either credential, exactly one per request, with verdicts, envelopes,
   and cutoffs byte-identical under both (computed in one place in the
   self-service RPCs); a session-driven cancellation still deletes the
   long-token rows, and the change-event trigger records the hash of
   whichever credential the patient actually used.
+- **Issue #132 (sliding self-service session)** — the #122–#126 addendum
+  to [ADR-0009](docs/adr/0009-phone-verification-self-service-recovery.md):
+  the session token's 15-minute window is anchored to the **most recent
+  successful use**, not to the confirm instant — a successful lookup or
+  reschedule renews it to a full 15 minutes, a failed attempt never does,
+  the link-token branch never touches it, and a successful cancel is
+  terminal for the session too (its rows die with the link-token rows, so
+  nothing survives to poll a dead booking). `expires_in_seconds: 900`
+  keeps its value, documented as the inactivity window; the verification
+  code, lockout, and request caps are untouched.
 - **Issue #49 (clinic finance ledger)** â€” [ADR-0005](docs/adr/0005-auditable-finance-ledger.md): administrators maintain an RLS-protected EGP ledger of collected revenue and paid expenses, dated in the Africa/Cairo business calendar. Revenue may reference an appointment; corrections preserve creator/creation time and stamp updater/time without changing appointment history. Receptionists and anonymous callers cannot access the ledger.
 - **Issue #64 (public clinic discovery & availability API)** â€” [ADR-0006](docs/adr/0006-public-clinic-discovery-api.md): one read-only Edge Function (`public-clinic-api`) serves versioned `/v1` routes for doctors, services, clinic info, FAQs, and availability. Catalog and availability reads use the anon key so RLS stays the access authority, and each response is narrowed further to handler-side field allowlists, so ids, timestamps, patient or appointment data can never cross the boundary. Availability reuses `available_slots` unchanged (Cairo clock, published schedule, duration + buffer, 2-hour lead, 30-day horizon); method and route shape are rejected before the rate limiter so malformed paths never consume budget, while every accepted route request â€” including invalid query inputs â€” spends one rate-limit unit before query validation or data processing, and limiting is a Postgres fixed-window limiter (per-client via salted gateway `x-forwarded-for`, plus a global key) invoked with the function's own service-role credential â€” its EXECUTE privilege is granted to `service_role` only, so anonymous callers can never drive the counters directly â€” that fails closed with 503 if unreachable.
 - **Issue #68 (administrator clinic settings API)** â€” [ADR-0007](docs/adr/0007-administrator-api-audience.md): the administrator-only `admin-clinic-api` Edge Function gates `GET/PATCH /v1/admin/clinic-settings` behind TWO independent credentials â€” the caller's Supabase access token re-verified server-side by SECURITY DEFINER RPCs, and the dedicated `ADMIN_API_AUDIENCE` Edge Function secret presented in the `x-admin-audience` header and compared in constant time â€” so a leaked access token alone can never change the clinic's public configuration. Updates are strictly field-allowlisted (unknown fields and out-of-bounds values refused, nothing partially applied), recorded in an append-only `clinic_settings_audit` table with the acting administrator and before/after values, and surfaced through the public discovery seam only when the row is published.

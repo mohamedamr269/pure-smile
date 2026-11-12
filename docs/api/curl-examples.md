@@ -447,13 +447,17 @@ carry the immutable per-service EGP snapshots (`price_egp`) as confirmed and
 `total_price_egp` the confirmed total; later catalog edits never rewrite
 them. A bad/expired token returns `404 not_found`.
 
-Every self-service action also accepts the 15-minute `session_token` minted
-by `POST /v1/appointments/verification/confirm` instead of the link token —
+Every self-service action also accepts the `session_token` minted by
+`POST /v1/appointments/verification/confirm` instead of the link token —
 exactly one of the two per request; sending both or neither is a `400`.
-Verdicts and cutoffs are identical under either credential: an expired or
-unknown session token answers the same `404 not_found` class as an unknown
-link token, and the same server-side timing rules apply no matter which
-credential was used.
+The session is activity-based: it stays valid 15 minutes from the most
+recent **successful** use — every successful lookup or reschedule renews
+the window to a full 15 minutes, a failed attempt never does, and 15
+minutes of idle time ends it. A successful cancel ends the session
+immediately. Verdicts and cutoffs are identical under either credential:
+an expired or unknown session token answers the same `404 not_found`
+class as an unknown link token, and the same server-side timing rules
+apply no matter which credential was used.
 
 ```sh
 curl -sS "$BASE/v1/appointments/lookup" \
@@ -512,8 +516,12 @@ code travels only through the clinic's own messaging channel.
 
 ## POST /v1/appointments/verification/confirm — exchange the code for a session
 
-A correct code returns a session token valid for 15 minutes, scoped to that
-one appointment. Wrong, expired, consumed, and locked-out exchanges all
+A correct code returns a session token scoped to that one appointment,
+valid 15 minutes from the most recent successful use: every successful
+lookup or reschedule renews the window to a full 15 minutes (`900`
+in `expires_in_seconds` is that inactivity window, not a lifetime from
+this exchange), and a successful cancel ends the session immediately.
+Wrong, expired, consumed, and locked-out exchanges all
 answer the same envelope with the remaining-attempts count; the third wrong
 attempt locks the booking's verification for 15 minutes (during a lockout
 even the correct code is refused, identically). A confirmed code is spent —

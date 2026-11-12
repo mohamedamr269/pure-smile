@@ -149,8 +149,7 @@ const availabilityWithPatience = async (path) => {
 describeHelper('patient booking & self-service API (issue #65, isolated Supabase)', () => {
   before(async () => {
     service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
-    const rateLimitReset = await service.from('public_api_rate_limits').delete().not('client_key', 'is', null);
-    assert.ifError(rateLimitReset.error);
+    await resetRateLimits();
     snapshot = await snapshotState();
     if (!snapshot.doctorRow) {
       // The fixture doctor is not part of this suite's contract to create
@@ -304,6 +303,16 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     return row.data;
   };
 
+  /** Fixture boundary for the call-heavy self-service tests: the shared
+   *  degraded per-client bucket holds 60 hits per window, and several
+   *  suites' worth of calls would tip it mid-test through no fault of the
+   *  behaviour under test (the real exhaustion is exercised genuinely by
+   *  the two rate-limit tests at the very end). Same reset as before(). */
+  const resetRateLimits = async () => {
+    const del = await service.from('public_api_rate_limits').delete().not('client_key', 'is', null);
+    assert.ifError(del.error);
+  };
+
   test('the edge function is served by the isolated stack', async () => {
     const res = await apiCall('/services', { method: 'GET' });
     if (res.status === 404 && res.body?.message) {
@@ -454,11 +463,7 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.equal(booked.ok, true, JSON.stringify(booked));
     const appointmentRow = await trackCreatedRows(booked.data.booking_reference);
 
-    const rawToken = crypto.randomBytes(32).toString('base64url');
-    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-    const tokenIns = await service.from('appointment_access_tokens')
-      .insert({ token_hash: tokenHash, appointment_id: appointmentRow.id });
-    assert.ifError(tokenIns.error);
+    const rawToken = await mintLinkToken(appointmentRow.id);
 
     // Lookup with the token: the website's minimal self-service view.
     const lookup = await apiCall('/appointments/lookup', { body: { token: rawToken } });
@@ -585,11 +590,7 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.equal(booked.ok, true, `the anchored window slot must be bookable: ${JSON.stringify(booked)}`);
     const appointmentRow = await trackCreatedRows(booked.data.booking_reference);
     try {
-      const rawToken = crypto.randomBytes(32).toString('base64url');
-      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-      const tokenIns = await service.from('appointment_access_tokens')
-        .insert({ token_hash: tokenHash, appointment_id: appointmentRow.id });
-      assert.ifError(tokenIns.error);
+      const rawToken = await mintLinkToken(appointmentRow.id);
 
       const lookup = await apiCall('/appointments/lookup', { body: { token: rawToken } });
       assert.equal(lookup.status, 200);
@@ -745,15 +746,26 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
   };
 
   /** Link tokens are minted exactly like the delivery flow: the raw
-   *  material exists only here, the row keeps the hash. */
+   *  material exists only here, the row keeps the hash. The delivery flow
+   *  itself (appointment.created → appointment-webhook) may have already
+   *  minted the one live token asynchronously, so the fixture replaces it:
+   *  delete, then insert, retrying once if the async mint raced in
+   *  between (the unique appointment_id constraint is the arbiter). */
   const mintLinkToken = async (appointmentId) => {
     const raw = crypto.randomBytes(32).toString('base64url');
-    const ins = await service.from('appointment_access_tokens').insert({
-      appointment_id: appointmentId,
-      token_hash: crypto.createHash('sha256').update(raw).digest('hex'),
-    });
-    assert.ifError(ins.error);
-    return raw;
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const del = await service.from('appointment_access_tokens').delete().eq('appointment_id', appointmentId);
+      assert.ifError(del.error);
+      const ins = await service.from('appointment_access_tokens').insert({
+        appointment_id: appointmentId,
+        token_hash: crypto.createHash('sha256').update(raw).digest('hex'),
+      });
+      if (!ins.error) return raw;
+      lastError = ins.error;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    assert.fail(`the async delivery mint never settled; the fixture could not own the link token: ${JSON.stringify(lastError)}`);
   };
 
   test('verification confirm (issue #124): a correct code exchanges for a hash-only session, replay never works', async () => {
@@ -929,6 +941,7 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
   });
 
   test('dual credentials (issue #125): lookup, reschedule and cancel behave identically under the link token and a session token', async () => {
+    await resetRateLimits();
     // Two fixture bookings: A is driven through the session path, B through
     // the link path, and their verdicts are compared action by action.
     const from = addDays(cairoToday(), 5);
@@ -1041,20 +1054,19 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.equal(tokensA.count, 0, 'a session-driven cancel deletes the long-token rows');
     assert.equal(tokensB.count, 0, 'the link-driven cancel keeps its single-use behavior');
 
-    // The link can no longer even read the cancelled visit; the session's
-    // residual power is bounded by its own expiry — it still resolves, and
-    // now reports the cancelled state with both action flags false.
+    // The link can no longer even read the cancelled visit. Issue #132:
+    // cancellation is terminal for the session as well — no residual
+    // readable power survives a cancel (a dead booking is nobody's to
+    // poll), so the session resolves exactly like the dead link.
     const afterA = await apiCall('/appointments/lookup', { body: { token: linkA } });
     assert.equal(afterA.status, 404);
     assert.equal(afterA.body.code, 'not_found');
     const residual = await apiCall('/appointments/lookup', { body: { session_token: session } });
-    assert.equal(residual.status, 200, JSON.stringify(residual.body));
-    assert.equal(residual.body.data.appointment.status, 'cancelled');
-    assert.equal(residual.body.data.appointment.editable, false);
-    assert.equal(residual.body.data.appointment.cancellable, false);
+    assert.equal(residual.status, 404);
+    assert.equal(residual.body.code, 'not_found');
     const recancel = await apiCall('/appointments/cancel', { body: { session_token: session } });
-    assert.equal(recancel.status, 422, JSON.stringify(recancel.body));
-    assert.equal(recancel.body.code, 'unavailable');
+    assert.equal(recancel.status, 404, JSON.stringify(recancel.body));
+    assert.equal(recancel.body.code, 'not_found');
 
     // An unknown session token answers the SAME not-found class as an
     // unknown link token — no oracle between the credential classes.
@@ -1069,7 +1081,8 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.deepEqual(unknownSession.body, unknownLink.body);
 
     // An expired session is the same verdict — and its stale row expired
-    // on the call (no cron).
+    // on the call (no cron). After the #132 terminal cancellation the
+    // confirm session no longer exists either: nothing survives a cancel.
     const rawExpired = crypto.randomBytes(32).toString('base64url');
     const expIns = await service.from('appointment_sessions').insert({
       appointment_id: bookingA.id,
@@ -1083,14 +1096,12 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     const sessionRows = await service.from('appointment_sessions')
       .select('token_hash, expires_at').eq('appointment_id', bookingA.id);
     assert.ifError(sessionRows.error);
-    assert.equal(sessionRows.data.length, 1,
-      'the expired fixture row expired on the call; the confirm session remains');
-    assert.equal(sessionRows.data[0].token_hash,
-      crypto.createHash('sha256').update(session).digest('hex'),
-      'the surviving row is the live confirm session');
+    assert.equal(sessionRows.data.length, 0,
+      'cancellation deleted the session rows; the expired fixture row expired on the call');
   });
 
   test('dual credentials: cutoffs are credential-independent — the session is never a loophole', async () => {
+    await resetRateLimits();
     const from = addDays(cairoToday(), 5);
     const to = addDays(cairoToday(), 7);
     const availability = await availabilityWithPatience(
@@ -1216,6 +1227,214 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.ifError(row.error);
     assert.equal(new Date(row.data.starts_at).toISOString(), started);
     assert.equal(row.data.status, 'confirmed');
+  });
+
+  /** A session row minted directly by the fixture (the confirm flow's
+   *  storage discipline: the raw material exists only here, the row keeps
+   *  the hash). Used to re-arm a session without spending another code,
+   *  and to simulate the passage of time through the expiry column. */
+  const mintSession = async (appointmentId, expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString()) => {
+    const raw = crypto.randomBytes(32).toString('base64url');
+    const ins = await service.from('appointment_sessions').insert({
+      appointment_id: appointmentId,
+      token_hash: crypto.createHash('sha256').update(raw).digest('hex'),
+      expires_at: expiresAt,
+    });
+    assert.ifError(ins.error);
+    return raw;
+  };
+
+  /** The stored expiry of one session row (null once the row is gone). */
+  const sessionExpiry = async (appointmentId, rawToken) => {
+    const row = await service.from('appointment_sessions').select('expires_at')
+      .eq('appointment_id', appointmentId)
+      .eq('token_hash', crypto.createHash('sha256').update(rawToken).digest('hex'))
+      .maybeSingle();
+    assert.ifError(row.error);
+    return row.data === null ? null : Date.parse(row.data.expires_at);
+  };
+
+  /** Time travel at the HTTP seam: pull the session's stored expiry down to
+   *  just above the window's edge, so the NEXT call decides whether the
+   *  session lives (a successful use refreshes) or dies (an idle one). */
+  const armNearExpiry = async (appointmentId, rawToken) => {
+    const near = new Date(Date.now() + 2 * 60 * 1000).toISOString();
+    const upd = await service.from('appointment_sessions')
+      .update({ expires_at: near })
+      .eq('appointment_id', appointmentId)
+      .eq('token_hash', crypto.createHash('sha256').update(rawToken).digest('hex'));
+    assert.ifError(upd.error);
+  };
+
+  test('sliding session (issue #132): every successful session-authenticated operation refreshes the 15-minute window; failures never do', async () => {
+    await resetRateLimits();
+    const from = addDays(cairoToday(), 5);
+    const to = addDays(cairoToday(), 7);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    assert.equal(availability.status, 200, JSON.stringify(availability.body));
+    const minInstant = Date.now() + 3 * 60 * 60 * 1000;
+    const lateSlots = [];
+    for (const day of availability.body.data.days) {
+      for (const slot of day.slots ?? []) {
+        if (day.code === null && Date.parse(slot.start) > minInstant) lateSlots.push(slot.start);
+      }
+    }
+    assert.ok(lateSlots.length >= 3, 'the fixture schedule must offer late bookable slots');
+    const takenRows = await service.from('appointments').select('starts_at')
+      .eq('doctor', DOCTOR).in('status', ['confirmed', 'pending']);
+    assert.ifError(takenRows.error);
+    const takenInstants = takenRows.data.map((r) => Date.parse(r.starts_at));
+    const spacedPick = (exclude) => {
+      for (let i = lateSlots.length - 1; i >= 0; i--) {
+        const t = Date.parse(lateSlots[i]);
+        if (takenInstants.every((u) => Math.abs(u - t) >= 60 * 60 * 1000)
+          && exclude.every((u) => Math.abs(u - t) >= 60 * 60 * 1000)) {
+          return lateSlots[i];
+        }
+      }
+      return null;
+    };
+    const slotA0 = spacedPick([]);
+    const occupiedSlot = spacedPick([Date.parse(slotA0)]);
+    assert.ok(slotA0 && occupiedSlot, 'the fixture schedule must offer two spaced free slots');
+    const bookedA = await bookViaApi({
+      doctor: DOCTOR, services: [SERVICE], start: slotA0,
+      full_name: `مريض متجدد ${RUN_TAG}`, phone: phoneFor('i'),
+    }, `it-${RUN_TAG}-slide-a`);
+    assert.equal(bookedA.status, 200, JSON.stringify(bookedA.body));
+    const bookingA = await trackCreatedRows(bookedA.body.data.booking_reference);
+    // A second booking owns the instant the failed attempt will target.
+    const bookedB = await bookViaApi({
+      doctor: DOCTOR, services: [SERVICE], start: occupiedSlot,
+      full_name: `مريض مشغول ${RUN_TAG}`, phone: phoneFor('j'),
+    }, `it-${RUN_TAG}-slide-b`);
+    assert.equal(bookedB.status, 200, JSON.stringify(bookedB.body));
+    await trackCreatedRows(bookedB.body.data.booking_reference);
+
+    await mintCode(bookingA.id, '159357');
+    const confirm = await apiCall('/appointments/verification/confirm', {
+      body: { booking_reference: bookingA.booking_reference, code: '159357' },
+    });
+    assert.equal(confirm.status, 200, JSON.stringify(confirm.body));
+    const session = confirm.body.session_token;
+
+    // LOOKUP refreshes: with the stored expiry one step from dying, a
+    // successful lookup pays the window back in full (now + 15 minutes).
+    await armNearExpiry(bookingA.id, session);
+    const liveLookup = await apiCall('/appointments/lookup', { body: { session_token: session } });
+    assert.equal(liveLookup.status, 200, JSON.stringify(liveLookup.body));
+    const afterLookup = await sessionExpiry(bookingA.id, session);
+    assert.ok(afterLookup > Date.now() + 14 * 60 * 1000,
+      'a successful lookup refreshed the window to a full 15 minutes');
+
+    // RESCHEDULE refreshes the same way.
+    const slotA1 = spacedPick([Date.parse(slotA0), Date.parse(occupiedSlot)]);
+    assert.ok(slotA1, 'the fixture schedule must offer one more spaced free slot');
+    await armNearExpiry(bookingA.id, session);
+    const moved = await apiCall('/appointments/reschedule', {
+      body: { session_token: session, start: slotA1 },
+    });
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    assert.deepEqual(moved.body, { ok: true, code: null, data: { rescheduled: true } });
+    const afterReschedule = await sessionExpiry(bookingA.id, session);
+    assert.ok(afterReschedule > Date.now() + 14 * 60 * 1000,
+      'a successful reschedule refreshed the window to a full 15 minutes');
+
+    // FAILED attempts never refresh: a conflict verdict is not a use.
+    await armNearExpiry(bookingA.id, session);
+    const failed = await apiCall('/appointments/reschedule', {
+      body: { session_token: session, start: occupiedSlot },
+    });
+    assert.equal(failed.status, 409, JSON.stringify(failed.body));
+    assert.equal(failed.body.code, 'conflict');
+    const afterFailure = await sessionExpiry(bookingA.id, session);
+    assert.ok(afterFailure > Date.now() + 60 * 1000 && afterFailure < Date.now() + 5 * 60 * 1000,
+      'the failed attempt left the near-expiry window untouched');
+
+    // The session still works inside its (short) remaining window — the
+    // failure neither killed it nor paid it back.
+    const stillAlive = await apiCall('/appointments/lookup', { body: { session_token: session } });
+    assert.equal(stillAlive.status, 200, JSON.stringify(stillAlive.body));
+
+    // IDLE beyond the window dies: with the expiry in the past, the same
+    // session answers the identical not_found verdict — and its stale row
+    // expired on the call (no cron).
+    const stale = new Date(Date.now() - 60 * 1000).toISOString();
+    const staleUpd = await service.from('appointment_sessions')
+      .update({ expires_at: stale })
+      .eq('appointment_id', bookingA.id)
+      .eq('token_hash', crypto.createHash('sha256').update(session).digest('hex'));
+    assert.ifError(staleUpd.error);
+    const idled = await apiCall('/appointments/lookup', { body: { session_token: session } });
+    assert.equal(idled.status, 404);
+    assert.equal(idled.body.code, 'not_found');
+    assert.equal(await sessionExpiry(bookingA.id, session), null, 'the idled row expired on the call');
+
+    // CANCEL terminates: a fresh live session cancels the booking, and the
+    // cancellation ends the session outright (nothing survives to poll a
+    // dead booking).
+    const freshSession = await mintSession(bookingA.id);
+    const cancel = await apiCall('/appointments/cancel', { body: { session_token: freshSession } });
+    assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
+    assert.deepEqual(cancel.body, { ok: true, code: null, data: { cancelled: true } });
+    assert.equal(await sessionExpiry(bookingA.id, freshSession), null,
+      'a successful cancel deleted the session rows');
+    const afterCancel = await apiCall('/appointments/lookup', { body: { session_token: freshSession } });
+    assert.equal(afterCancel.status, 404);
+    assert.equal(afterCancel.body.code, 'not_found');
+  });
+
+  test('sliding session: the link-token branch never refreshes — only session uses extend the window', async () => {
+    await resetRateLimits();
+    const from = addDays(cairoToday(), 5);
+    const to = addDays(cairoToday(), 7);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    const minInstant = Date.now() + 3 * 60 * 60 * 1000;
+    const lateSlots = [];
+    for (const day of availability.body.data.days) {
+      for (const slot of day.slots ?? []) {
+        if (day.code === null && Date.parse(slot.start) > minInstant) lateSlots.push(slot.start);
+      }
+    }
+    const takenRows = await service.from('appointments').select('starts_at')
+      .eq('doctor', DOCTOR).in('status', ['confirmed', 'pending']);
+    assert.ifError(takenRows.error);
+    const takenInstants = takenRows.data.map((r) => Date.parse(r.starts_at));
+    let linkSlot = null;
+    for (let i = lateSlots.length - 1; i >= 0; i--) {
+      const t = Date.parse(lateSlots[i]);
+      if (takenInstants.every((u) => Math.abs(u - t) >= 60 * 60 * 1000)) { linkSlot = lateSlots[i]; break; }
+    }
+    assert.ok(linkSlot, 'the fixture schedule must offer a free late slot');
+    const booked = await bookViaApi({
+      doctor: DOCTOR, services: [SERVICE], start: linkSlot,
+      full_name: `مريض رابط ${RUN_TAG}`, phone: phoneFor('k'),
+    }, `it-${RUN_TAG}-slide-c`);
+    assert.equal(booked.status, 200, JSON.stringify(booked.body));
+    const booking = await trackCreatedRows(booked.body.data.booking_reference);
+    const link = await mintLinkToken(booking.id);
+
+    // The booking holds BOTH credentials; the session is armed near its
+    // edge so any forbidden refresh would be visible.
+    const session = await mintSession(booking.id);
+    await armNearExpiry(booking.id, session);
+    const armedExpiry = await sessionExpiry(booking.id, session);
+    assert.ok(armedExpiry !== null);
+
+    // A link-token lookup succeeds but must not touch the session row:
+    // the long-lived link is not an activity signal for the session.
+    const viaLink = await apiCall('/appointments/lookup', { body: { token: link } });
+    assert.equal(viaLink.status, 200, JSON.stringify(viaLink.body));
+    assert.equal(await sessionExpiry(booking.id, session), armedExpiry,
+      'the link-token branch left the session expiry untouched');
+
+    // The session itself still works inside its remaining window.
+    const viaSession = await apiCall('/appointments/lookup', { body: { session_token: session } });
+    assert.equal(viaSession.status, 200, JSON.stringify(viaSession.body));
   });
 
   test('verification IP budget: the scoped 20/minute bucket answers 429 with Retry-After', async () => {

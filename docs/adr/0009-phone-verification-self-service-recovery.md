@@ -111,3 +111,43 @@ hash through a transaction-local setting, so the clinic's n8n workflow
 learns about session-driven changes even when the patient no longer
 holds the link at all; link-driven and staff-driven changes keep the
 legacy attribution ([ADR-0008](0008-booking-webhook-delivery.md)).
+
+## Addendum (issue #132): the session window slides with use
+
+The 15-minute session lifetime as accepted above ran from the **confirm
+instant**. In a real agent conversation that broke: a chat that lasts
+longer than 15 minutes, or a patient who returns later the same day,
+died mid-conversation and forced a full re-verification — throttled to
+1 request per 60 seconds and 3 per hour per booking, so the recovery
+path felt broken precisely when it was needed most.
+
+The window's length is unchanged; its **anchor moves**. The session
+stays valid for 15 minutes from the **most recent successful use**:
+
+- Every session-authenticated self-service operation that succeeds —
+  lookup and reschedule — renews the stored expiry to `now + 15
+  minutes`. A conversation that keeps working never expires.
+- Failed attempts never refresh: a `conflict`, `cutoff`, or any other
+  verdict is not a use. Idle time is the only thing that spends the
+  window.
+- A session idle for the full 15 minutes still dies and answers the
+  same `not_found` class — the leaked-token bound is preserved, now
+  measured from inactivity instead of from minting.
+- Cancellation terminates the session outright: the session rows die
+  with the link-token rows, so nothing survives to poll a dead booking.
+  (Previously a cancelled visit's session kept read-only power bounded
+  by its own expiry; with sliding refresh that residual would renew
+  itself indefinitely while polled — termination is the honest
+  boundary.)
+- The link-token branch never refreshes anything: the long-lived
+  WhatsApp link is not an activity signal for the session.
+- The verification code itself, the lockout, and the request caps are
+  untouched; the confirm response keeps returning
+  `expires_in_seconds: 900`, now documented as the inactivity window.
+
+This supersedes the "15 minutes from confirm" wording of the accepted
+decision above; everything else in that decision stands. The agent
+contract that follows: hold one session token per conversation, reuse
+it across operations, and treat `404 not_found` on a session call as
+"start the verification loop again" — never ask for a new code while
+the session is still working.
