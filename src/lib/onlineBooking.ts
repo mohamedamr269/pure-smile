@@ -555,28 +555,36 @@ export function addCairoDays(days: number): string {
   return dt.toISOString().split('T')[0];
 }
 
-// Slot labels come from the server already as Cairo 'HH24:MI'; render them
-// for the active language (12h in English, 24h in Arabic).
-export function formatSlotLabel(label: string, language: 'ar' | 'en'): string {
-  const [h, m] = label.split(':').map(Number);
-  if (language === 'ar') return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-  const period = h >= 12 ? 'PM' : 'AM';
-  const hour12 = h % 12 === 0 ? 12 : h % 12;
-  return `${hour12}:${String(m).padStart(2, '0')} ${period}`;
+// All appointment times are displayed as Cairo-local 24-hour HH:MM, matching
+// the availability API and avoiding AM/PM ambiguity in either language.
+export function formatSlotLabel(label: string, _language?: 'ar' | 'en'): string {
+  const match = label.trim().match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
+  if (!match) return label;
+  let hour = Number(match[1]);
+  const minute = Number(match[2]);
+  const period = match[3]?.toUpperCase();
+  if (minute > 59 || hour > (period ? 12 : 23) || (period && hour === 0)) return label;
+  if (period === 'AM' && hour === 12) hour = 0;
+  if (period === 'PM' && hour !== 12) hour += 12;
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
 }
 
 export function formatInstantLabel(iso: string, language: 'ar' | 'en'): string {
   const d = new Date(iso);
-  return new Intl.DateTimeFormat(language === 'ar' ? 'ar-EG' : 'en-GB', {
+  const date = new Intl.DateTimeFormat(language === 'ar' ? 'ar-EG' : 'en-GB', {
     timeZone: 'Africa/Cairo',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: language === 'en',
     weekday: 'long',
     day: 'numeric',
     month: 'long',
     year: 'numeric',
   }).format(d);
+  const time = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(d);
+  return `${date}, ${time}`;
 }
 
 // --- Saved appointment prices (issue #86) ------------------------------------

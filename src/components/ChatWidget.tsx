@@ -56,16 +56,16 @@ const quickReplies = [
 
 const botResponses: Record<string, string> = {
   booking: "I'd be happy to help you book an appointment! You can reserve a slot right here on our booking page. Just tap the button below to get started.",
-  services: "We offer a full range of dental treatments: Teeth Cleaning, Teeth Whitening, Dental Implants, Orthodontics, Root Canal Treatment, and Cosmetic Dentistry (Hollywood Smile). Would you like to book one of these?",
-  hours: "We're open Monday to Friday from 8:00 AM to 7:00 PM, and Saturdays from 9:00 AM to 5:00 PM. We're closed on Sundays. Would you like to book an appointment?",
+  services: 'Please see the Services page for the current clinic service list, or use the booking page to choose an available service.',
+  hours: 'Clinic hours are Saturday through Thursday, 10:00–22:00 Cairo time. Fridays are by appointment.',
   hello: "Hello! How can I help you with your dental care today?",
   hi: "Hi there! What can I do for you today? You can ask me about our services, book an appointment, or check our opening hours.",
   price: "Our pricing varies by treatment. For specific pricing, I'd recommend booking a consultation where our doctors can assess your needs and give you a personalized quote. Would you like to book?",
-  pain: "We understand dental anxiety! All our procedures use gentle, modern techniques designed to be as comfortable as possible. Most patients are surprised at how pain-free their visits are.",
-  whitening: "Our professional teeth whitening is completely safe and takes 60–90 minutes. You can see results up to 5 shades brighter in a single visit! Would you like to book?",
-  implants: "Dental implants are a permanent solution for missing teeth. The process typically takes 2–3 visits, and they're built to last a lifetime. Would you like to consult with Dr. Chen about implants?",
-  braces: "We offer both traditional braces and clear aligners (Invisalign). Treatment usually takes 6–18 months depending on your case. Dr. Rodriguez specializes in this — would you like to book a consult?",
-  default: "That's a great question! For detailed information, I'd recommend booking a consultation with one of our specialists. They'll be able to give you personalized advice. Would you like to book an appointment?",
+  pain: 'For advice about symptoms or treatment, please contact the clinic or book an appointment so a clinician can assess your needs.',
+  whitening: 'Please see the Services page or ask the clinic for current teeth-whitening details and availability.',
+  implants: 'Please see the Services and Doctors pages for current implant information, or use the booking page to check availability.',
+  braces: 'Please see the Services and Doctors pages for current orthodontic information, or use the booking page to check availability.',
+  default: 'I can help you find the booking page, clinic hours, and service information on this website. For anything else, please contact the clinic.',
 };
 
 function getBotResponse(text: string): string {
