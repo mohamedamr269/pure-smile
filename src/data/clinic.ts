@@ -9,7 +9,7 @@ export const clinicInfo = {
   address: 'شارع التسعين، التجمع الخامس، القاهرة الجديدة، مصر',
   addressEn: '90th Street, Fifth Settlement, New Cairo, Egypt',
   hours: [
-    { day: 'السبت – الخميس', dayEn: 'Saturday – Thursday', time: '10:00 ص – 10:00 م', timeEn: '10:00 AM – 10:00 PM' },
+    { day: 'السبت – الخميس', dayEn: 'Saturday – Thursday', time: '10:00 – 22:00', timeEn: '10:00–22:00' },
     { day: 'الجمعة', dayEn: 'Friday', time: 'مواعيد بالحجز', timeEn: 'By appointment' },
   ],
   social: {

@@ -27,6 +27,7 @@ import {
 import { supabase, isDemoMode } from '../lib/supabase';
 import { useLanguage, bilingual } from '../lib/language-context';
 import PageHero from '../components/PageHero';
+import { formatSlotLabel } from '../lib/onlineBooking';
 import StaffAppointmentWorkflow, { type StaffAppointment } from '../components/StaffAppointmentWorkflow';
 import StaffAppointmentDetail from '../components/StaffAppointmentDetail';
 import AdminFinancePanel from '../components/AdminFinancePanel';
@@ -1510,7 +1511,7 @@ export default function Staff() {
                                 </td>
                                 <td className="p-3 text-neutral-700">
                                   <div className="font-semibold">{a.appointment_date}</div>
-                                  <div>{a.appointment_time}</div>
+                                  <div>{formatSlotLabel(a.appointment_time, language)}</div>
                                 </td>
                                 <td className="p-3 text-neutral-700 hidden md:table-cell">
                                   <div className="font-medium text-neutral-900">
