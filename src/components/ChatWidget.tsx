@@ -9,9 +9,11 @@ import {
   Clock,
   Sparkles,
   MessageCircle,
+  Phone,
 } from 'lucide-react';
 import { useLanguage } from '../lib/language';
 import { supabase } from '../lib/supabase';
+import { openVoiceCall, voiceCallCopy } from '../lib/voiceCall';
 
 type SpeechRecognitionResult = { transcript: string };
 type SpeechRecognitionEvent = { results: ArrayLike<ArrayLike<SpeechRecognitionResult>> };
@@ -103,6 +105,10 @@ export default function ChatWidget() {
   const [speechError, setSpeechError] = useState('');
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotification, setShowNotification] = useState(true);
+  // Issue #135: the chat entry offers an explicit choice — continue the
+  // written conversation on-site, or start a voice call with Milo, which
+  // opens the ElevenLabs Talk To agent in a separate tab.
+  const [entryChoice, setEntryChoice] = useState<'choice' | 'written'>('choice');
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -388,8 +394,35 @@ export default function ChatWidget() {
               </div>
             )}
 
-            {/* Quick replies (only show after welcome) */}
-            {messages.length === 1 && !typing && (
+            {/* Entry choice (issue #135): written chat vs. voice call with Milo */}
+            {messages.length === 1 && !typing && entryChoice === 'choice' && (
+              <div className="flex flex-col gap-2 pt-2">
+                <button
+                  onClick={() => setEntryChoice('written')}
+                  className="flex items-center gap-2 px-4 py-2.5 bg-white border border-primary-100 rounded-xl text-sm font-medium text-primary-700 hover:bg-primary-50 hover:border-primary-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 transition-all duration-200 text-left shadow-sm w-full"
+                  aria-label={isArabic ? 'متابعة المحادثة بالكتابة داخل الموقع' : 'Continue the written chat inside the website'}
+                >
+                  <MessageCircle className="w-4 h-4 text-primary-500 flex-shrink-0" />
+                  {voiceCallCopy[isArabic ? 'ar' : 'en'].writtenChat}
+                </button>
+                <button
+                  onClick={() => { void openVoiceCall(window); }}
+                  className="flex items-center gap-2 px-4 py-2.5 bg-primary-600 border border-primary-600 rounded-xl text-sm font-medium text-white hover:bg-primary-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 focus-visible:ring-offset-2 transition-all duration-200 text-left shadow-sm w-full"
+                  aria-label={isArabic
+                    ? 'ابدأ مكالمة صوتية مع ميلو — تُفتح في نافذة منفصلة على منصة إيليفن لابس'
+                    : 'Start a voice call with Milo — opens in a separate tab on ElevenLabs'}
+                >
+                  <Phone className="w-4 h-4 flex-shrink-0" />
+                  {voiceCallCopy[isArabic ? 'ar' : 'en'].voiceCall}
+                </button>
+                <p className="text-xs text-neutral-500 leading-relaxed px-1" role="note">
+                  {voiceCallCopy[isArabic ? 'ar' : 'en'].notice}
+                </p>
+              </div>
+            )}
+
+            {/* Quick replies (after the patient chose the written chat) */}
+            {messages.length === 1 && !typing && entryChoice === 'written' && (
               <div className="flex flex-col gap-2 pt-2">
                 {quickReplies.map((qr) => (
                   <button
