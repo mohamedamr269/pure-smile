@@ -2,9 +2,9 @@
 
 The application context: patients at the clinic choose a doctor, then a
 service that doctor offers, then a real available time, and receive an
-immediate, server-authoritative confirmation (ADR-0001). Staff manage
-schedules and appointments through a restricted panel. Purpose, vocabulary,
-and settled decisions below; the glossary holds the complete term list.
+immediate, server-authoritative confirmation (ADR-0001). This project is a
+showcase, not a live clinic deployment. Its restricted panel has two demo
+roles: receptionist and clinic administrator.
 
 ## Vocabulary (core terms; full list in [GLOSSARY.md](GLOSSARY.md))
 
@@ -26,6 +26,27 @@ and settled decisions below; the glossary holds the complete term list.
   invalidates the token.
 
 ## Decisions that shape this context
+
+- **Patient records (first release)** — each patient has a reusable record
+  with name and contact details plus linked appointment history; clinical
+  history and staff notes are excluded. Phone number is the first matching
+  clue. Staff review ambiguous matches. Existing appointments are not merged
+  automatically; clear matches may be linked after staff review.
+- **Staff access direction** — receptionists create, edit, and cancel
+  appointments and search patient records. They may change patient contact
+  details, doctor, service, and appointment time, subject to the
+  server-authoritative availability check. The clinic administrator manages
+  doctor records, schedules, clinic documents, and management dashboards.
+- **Showcase account scope** — one receptionist account and one clinic
+  administrator account are provisioned directly in Supabase Auth for the
+  presentation. There is no public sign-up or in-product staff account
+  administration. Multi-staff administration is outside this showcase scope.
+- **Showcase staff and patient records spec** — [GitHub issue #8](https://github.com/mohamedamr269/clinic-connect-website/issues/8)
+  describes the first implementation phase; analytics, document ingestion,
+  and chatbot booking are separate later phases.
+- **Delivery sequence** — first deliver booking operations and patient
+  records; management analytics follow, then document ingestion and the
+  booking-capable chatbot.
 
 - [ADR-0001 — Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,

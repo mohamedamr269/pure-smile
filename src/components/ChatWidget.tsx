@@ -11,6 +11,29 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { useLanguage } from '../lib/language';
+import { supabase } from '../lib/supabase';
+
+type SpeechRecognitionResult = { transcript: string };
+type SpeechRecognitionEvent = { results: ArrayLike<ArrayLike<SpeechRecognitionResult>> };
+type SpeechRecognitionLike = {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  onresult: ((event: SpeechRecognitionEvent) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+};
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+
+declare global {
+  interface Window {
+    SpeechRecognition?: SpeechRecognitionConstructor;
+    webkitSpeechRecognition?: SpeechRecognitionConstructor;
+  }
+}
 
 type Message = {
   id: string;
@@ -37,16 +60,16 @@ const quickReplies = [
 
 const botResponses: Record<string, string> = {
   booking: "I'd be happy to help you book an appointment! You can reserve a slot right here on our booking page. Just tap the button below to get started.",
-  services: "We offer a full range of dental treatments: Teeth Cleaning, Teeth Whitening, Dental Implants, Orthodontics, Root Canal Treatment, and Cosmetic Dentistry (Hollywood Smile). Would you like to book one of these?",
-  hours: "We're open Monday to Friday from 8:00 AM to 7:00 PM, and Saturdays from 9:00 AM to 5:00 PM. We're closed on Sundays. Would you like to book an appointment?",
+  services: 'Please see the Services page for the current clinic service list, or use the booking page to choose an available service.',
+  hours: 'Clinic hours are Saturday through Thursday, 10:00–22:00 Cairo time. Fridays are by appointment.',
   hello: "Hello! How can I help you with your dental care today?",
   hi: "Hi there! What can I do for you today? You can ask me about our services, book an appointment, or check our opening hours.",
   price: "Our pricing varies by treatment. For specific pricing, I'd recommend booking a consultation where our doctors can assess your needs and give you a personalized quote. Would you like to book?",
-  pain: "We understand dental anxiety! All our procedures use gentle, modern techniques designed to be as comfortable as possible. Most patients are surprised at how pain-free their visits are.",
-  whitening: "Our professional teeth whitening is completely safe and takes 60–90 minutes. You can see results up to 5 shades brighter in a single visit! Would you like to book?",
-  implants: "Dental implants are a permanent solution for missing teeth. The process typically takes 2–3 visits, and they're built to last a lifetime. Would you like to consult with Dr. Chen about implants?",
-  braces: "We offer both traditional braces and clear aligners (Invisalign). Treatment usually takes 6–18 months depending on your case. Dr. Rodriguez specializes in this — would you like to book a consult?",
-  default: "That's a great question! For detailed information, I'd recommend booking a consultation with one of our specialists. They'll be able to give you personalized advice. Would you like to book an appointment?",
+  pain: 'For advice about symptoms or treatment, please contact the clinic or book an appointment so a clinician can assess your needs.',
+  whitening: 'Please see the Services page or ask the clinic for current teeth-whitening details and availability.',
+  implants: 'Please see the Services and Doctors pages for current implant information, or use the booking page to check availability.',
+  braces: 'Please see the Services and Doctors pages for current orthodontic information, or use the booking page to check availability.',
+  default: 'I can help you find the booking page, clinic hours, and service information on this website. For anything else, please contact the clinic.',
 };
 
 function getBotResponse(text: string): string {
@@ -76,19 +99,19 @@ export default function ChatWidget() {
   }]);
   const [input, setInput] = useState('');
   const [isRecording, setIsRecording] = useState(false);
-  const [recordingTime, setRecordingTime] = useState(0);
   const [typing, setTyping] = useState(false);
+  const [speechError, setSpeechError] = useState('');
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotification, setShowNotification] = useState(true);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const replyAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const scrollToBottom = useCallback(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    messagesEndRef.current?.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth' });
   }, []);
 
   useEffect(() => {
@@ -108,8 +131,8 @@ export default function ChatWidget() {
     setMessages((prev) => [...prev, msg]);
   };
 
-  const sendTextMessage = () => {
-    const text = input.trim();
+  const sendTextMessage = (value = input) => {
+    const text = value.trim();
     if (!text) return;
     const userMsg: Message = {
       id: `u-${Date.now()}`,
@@ -119,7 +142,7 @@ export default function ChatWidget() {
       timestamp: Date.now(),
     };
     addMessage(userMsg);
-    setInput('');
+    if (value === input) setInput('');
     setTyping(true);
     setTimeout(() => {
       const response = getBotResponse(text);
@@ -132,8 +155,35 @@ export default function ChatWidget() {
       };
       addMessage(botMsg);
       setTyping(false);
+      void speakReply(response);
       if (!isOpen) setUnreadCount((c) => c + 1);
     }, 1200);
+  };
+
+  const speakReply = async (text: string) => {
+    if (!supabase) return;
+    try {
+      const { data, error } = await supabase.functions.invoke('clinic-speech', { body: { text } });
+      if (error) throw error;
+      if (!(data instanceof Blob) || data.size === 0 || !data.type.startsWith('audio/')) {
+        throw new Error('Speech response did not contain audio');
+      }
+      const audioUrl = URL.createObjectURL(data);
+      if (replyAudioRef.current) {
+        replyAudioRef.current.pause();
+        URL.revokeObjectURL(replyAudioRef.current.src);
+      }
+      const audio = new Audio(audioUrl);
+      replyAudioRef.current = audio;
+      audio.onended = () => URL.revokeObjectURL(audioUrl);
+      audio.onerror = () => {
+        URL.revokeObjectURL(audioUrl);
+        setSpeechError(isArabic ? 'تعذّر تشغيل الرد الصوتي. يمكنك متابعة المحادثة بالكتابة.' : 'Voice playback is unavailable. You can continue chatting by text.');
+      };
+      await audio.play();
+    } catch {
+      setSpeechError(isArabic ? 'تعذّر تشغيل الرد الصوتي. يمكنك متابعة المحادثة بالكتابة.' : 'Voice playback is unavailable. You can continue chatting by text.');
+    }
   };
 
   const handleQuickReply = (action: string) => {
@@ -156,6 +206,7 @@ export default function ChatWidget() {
       };
       addMessage(botMsg);
       setTyping(false);
+      void speakReply(botMsg.content);
     }, 1000);
   };
 
@@ -189,64 +240,45 @@ export default function ChatWidget() {
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  const startRecording = async () => {
+  const startRecording = () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      audioChunksRef.current = [];
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+      const SpeechRecognitionAPI = window.SpeechRecognition ?? window.webkitSpeechRecognition;
+      if (!SpeechRecognitionAPI) {
+        setSpeechError(isArabic ? 'الإملاء الصوتي غير مدعوم في هذا المتصفح. يمكنك الكتابة بدلًا من ذلك.' : 'Speech recognition is not supported by this browser. You can type instead.');
+        return;
+      }
+      setSpeechError('');
+      const recognition = new SpeechRecognitionAPI();
+      recognition.lang = isArabic ? 'ar-EG' : 'en-US';
+      recognition.interimResults = false;
+      recognition.continuous = false;
+      recognition.onresult = (event) => {
+        const transcript = event.results[0]?.[0]?.transcript?.trim();
+        if (transcript) sendTextMessage(transcript);
       };
-      recorder.onstop = () => {
-        const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-        const reader = new FileReader();
-        reader.onload = () => {
-          const userMsg: Message = {
-            id: `u-${Date.now()}`,
-            sender: 'user',
-            type: 'voice',
-            content: reader.result as string,
-            duration: recordingTime,
-            timestamp: Date.now(),
-          };
-          addMessage(userMsg);
-          setTyping(true);
-          setTimeout(() => {
-            const botMsg: Message = {
-              id: `b-${Date.now()}`,
-              sender: 'bot',
-              type: 'text',
-              content: "Thanks for your voice message! I've received it. For now, I can best help you through text — but our team will review your message. Is there anything specific I can help you with?",
-              timestamp: Date.now(),
-            };
-            addMessage(botMsg);
-            setTyping(false);
-          }, 1500);
-        };
-        reader.readAsDataURL(blob);
-        stream.getTracks().forEach((t) => t.stop());
+      recognition.onerror = () => {
+        setSpeechError(isArabic ? 'لم نتمكن من فهم الصوت. حاول مرة أخرى أو اكتب رسالتك.' : 'We could not recognize that speech. Try again or type your message.');
       };
-      recorder.start();
-      mediaRecorderRef.current = recorder;
+      recognition.onend = () => setIsRecording(false);
+      recognitionRef.current = recognition;
+      recognition.start();
       setIsRecording(true);
-      setRecordingTime(0);
-      recordingTimerRef.current = setInterval(() => {
-        setRecordingTime((t) => t + 1);
-      }, 1000);
     } catch {
       setIsRecording(false);
+      setSpeechError(isArabic ? 'تعذّر بدء الإملاء الصوتي. تحقق من إذن الميكروفون.' : 'Could not start speech recognition. Check microphone permission.');
     }
   };
 
   const stopRecording = () => {
-    mediaRecorderRef.current?.stop();
+    recognitionRef.current?.stop();
     setIsRecording(false);
-    if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
   };
 
   useEffect(() => {
     return () => {
-      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+      recognitionRef.current?.abort();
+      replyAudioRef.current?.pause();
+      if (replyAudioRef.current) URL.revokeObjectURL(replyAudioRef.current.src);
     };
   }, []);
 
@@ -380,10 +412,10 @@ export default function ChatWidget() {
             <div className="px-4 py-3 bg-red-50 border-t border-red-100 flex items-center gap-3">
               <div className="flex items-center gap-2 flex-1">
                 <span className="w-3 h-3 bg-red-500 rounded-full animate-pulse" />
-                <span className="text-sm font-medium text-red-700">Recording... {formatTime(recordingTime)}</span>
+                <span className="text-sm font-medium text-red-700">{isArabic ? 'جارٍ الاستماع...' : 'Listening...'}</span>
               </div>
               <button onClick={stopRecording} className="px-4 py-1.5 bg-red-500 text-white text-sm font-semibold rounded-lg hover:bg-red-600 transition-colors">
-                Stop & Send
+                {isArabic ? 'إيقاف' : 'Stop'}
               </button>
             </div>
           )}
@@ -421,7 +453,7 @@ export default function ChatWidget() {
                 className="flex-1 px-3 py-2 text-sm rounded-full bg-neutral-100 border-0 focus:outline-none focus:ring-2 focus:ring-primary-300 transition-all"
               />
               <button
-                onClick={sendTextMessage}
+                onClick={() => sendTextMessage()}
                 disabled={!input.trim()}
                 className="w-9 h-9 rounded-full bg-primary-600 text-white flex items-center justify-center hover:bg-primary-700 transition-all flex-shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
                 aria-label="Send message"
@@ -430,16 +462,15 @@ export default function ChatWidget() {
               </button>
             </div>
           )}
+          {speechError && (
+            <p role="status" className="px-4 py-2 text-xs text-amber-800 bg-amber-50 border-t border-amber-100">
+              {speechError}
+            </p>
+          )}
         </div>
       )}
     </>
   );
-}
-
-function formatTime(seconds: number) {
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
 function MessageBubble({ message }: { message: Message }) {
@@ -512,7 +543,7 @@ function MessageBubble({ message }: { message: Message }) {
               ))}
             </div>
             <span className={`text-xs ${isUser ? 'text-primary-100' : 'text-neutral-400'}`}>
-              {message.duration ? formatTime(message.duration) : '0:00'}
+              {message.duration ? `${Math.floor(message.duration / 60)}:${(message.duration % 60).toString().padStart(2, '0')}` : '0:00'}
             </span>
             <audio
               ref={audioRef}
