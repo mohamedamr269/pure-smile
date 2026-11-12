@@ -250,7 +250,8 @@ Deno.serve(async (request) => {
 
     const responseText = await readLimitedBody(response, 64_000);
     let responseBody: unknown = responseText;
-    if (response.headers.get('content-type')?.includes('application/json')) {
+    const responseContentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() ?? '';
+    if (responseContentType === 'application/json' || responseContentType.endsWith('+json')) {
       try { responseBody = JSON.parse(responseText); } catch { return jsonResponse({ ok: false, error: 'invalid_provider_response' }, 502, headers); }
     }
     const reply = getReply(responseBody);
