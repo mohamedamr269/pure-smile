@@ -60,6 +60,11 @@ const quickReplies = [
   { label: 'Clinic hours', icon: Clock, action: 'hours' },
 ];
 
+// Shared shape for the chat entry options (issue #135): both actions keep
+// the same layout and keyboard-focus ring; color tokens differ per action.
+const ENTRY_OPTION_BASE_CLASS =
+  'flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition-all duration-200 text-left shadow-sm w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400';
+
 const botResponses: Record<string, string> = {
   booking: "I'd be happy to help you book an appointment! You can reserve a slot right here on our booking page. Just tap the button below to get started.",
   services: 'Please see the Services page for the current clinic service list, or use the booking page to choose an available service.',
@@ -107,8 +112,10 @@ export default function ChatWidget() {
   const [showNotification, setShowNotification] = useState(true);
   // Issue #135: the chat entry offers an explicit choice — continue the
   // written conversation on-site, or start a voice call with Milo, which
-  // opens the ElevenLabs Talk To agent in a separate tab.
-  const [entryChoice, setEntryChoice] = useState<'choice' | 'written'>('choice');
+  // opens the ElevenLabs Talk To agent in a separate tab. Sending any
+  // written message settles the choice as written chat.
+  const [entryChoice, setEntryChoice] = useState<'undecided' | 'written'>('undecided');
+  const entryCopy = voiceCallCopy[isArabic ? 'ar' : 'en'];
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -149,6 +156,7 @@ export default function ChatWidget() {
     };
     addMessage(userMsg);
     if (value === input) setInput('');
+    setEntryChoice('written');
     setTyping(true);
     setTimeout(() => {
       const response = getBotResponse(text);
@@ -193,6 +201,7 @@ export default function ChatWidget() {
   };
 
   const handleQuickReply = (action: string) => {
+    setEntryChoice('written');
     const userMsg: Message = {
       id: `u-${Date.now()}`,
       sender: 'user',
@@ -395,28 +404,24 @@ export default function ChatWidget() {
             )}
 
             {/* Entry choice (issue #135): written chat vs. voice call with Milo */}
-            {messages.length === 1 && !typing && entryChoice === 'choice' && (
+            {messages.length === 1 && !typing && entryChoice === 'undecided' && (
               <div className="flex flex-col gap-2 pt-2">
                 <button
                   onClick={() => setEntryChoice('written')}
-                  className="flex items-center gap-2 px-4 py-2.5 bg-white border border-primary-100 rounded-xl text-sm font-medium text-primary-700 hover:bg-primary-50 hover:border-primary-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 transition-all duration-200 text-left shadow-sm w-full"
-                  aria-label={isArabic ? 'متابعة المحادثة بالكتابة داخل الموقع' : 'Continue the written chat inside the website'}
+                  className={`${ENTRY_OPTION_BASE_CLASS} bg-white border border-primary-100 text-primary-700 hover:bg-primary-50 hover:border-primary-300`}
                 >
                   <MessageCircle className="w-4 h-4 text-primary-500 flex-shrink-0" />
-                  {voiceCallCopy[isArabic ? 'ar' : 'en'].writtenChat}
+                  {entryCopy.writtenChat}
                 </button>
                 <button
                   onClick={() => { void openVoiceCall(window); }}
-                  className="flex items-center gap-2 px-4 py-2.5 bg-primary-600 border border-primary-600 rounded-xl text-sm font-medium text-white hover:bg-primary-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 focus-visible:ring-offset-2 transition-all duration-200 text-left shadow-sm w-full"
-                  aria-label={isArabic
-                    ? 'ابدأ مكالمة صوتية مع ميلو — تُفتح في نافذة منفصلة على منصة إيليفن لابس'
-                    : 'Start a voice call with Milo — opens in a separate tab on ElevenLabs'}
+                  className={`${ENTRY_OPTION_BASE_CLASS} bg-primary-600 border border-primary-600 text-white hover:bg-primary-700 focus-visible:ring-offset-2`}
                 >
                   <Phone className="w-4 h-4 flex-shrink-0" />
-                  {voiceCallCopy[isArabic ? 'ar' : 'en'].voiceCall}
+                  {entryCopy.voiceCall}
                 </button>
                 <p className="text-xs text-neutral-500 leading-relaxed px-1" role="note">
-                  {voiceCallCopy[isArabic ? 'ar' : 'en'].notice}
+                  {entryCopy.notice}
                 </p>
               </div>
             )}

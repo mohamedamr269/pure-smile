@@ -71,6 +71,9 @@ roles: receptionist and clinic administrator.
   self-service, staff actions; bilingual code-to-message map.
 - `src/lib/bookingFlow.ts` — pure orchestration of the final booking step
   (confirmed outcome surfaces before the optional e-mail resolves).
+- `src/lib/voiceCall.ts` — the chat's link-based ElevenLabs voice-call
+  seam (issue #135): exact Milo Talk To URL, activation-only new-tab open,
+  bilingual entry copy.
 - `src/pages/Booking.tsx`, `src/pages/AppointmentSelfService.tsx` — patient
   flows; `src/pages/Staff.tsx` — staff scheduling panel.
 - `supabase/migrations/` — server-authoritative schema, RPCs, RLS, grants.
