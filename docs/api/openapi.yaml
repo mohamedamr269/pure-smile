@@ -1,0 +1,2702 @@
+# Public clinic discovery, availability, booking, self-service, staff & administrator API — OpenAPI 3.1 (issues #64-#70).
+#
+# Production base URL (canonical, every operation below): the Vercel API
+# gateway at https://pure-smile-clinic-egypt.vercel.app/api — e.g.
+# https://pure-smile-clinic-egypt.vercel.app/api/v1/services. The Vercel
+# rewrites in vercel.json proxy each route group to its Supabase Edge
+# Function (Pure Smile project ref ctjexgtwgmubkhxvjuow):
+#   /api/v1/staff/patients...         -> staff-patient-api
+#   /api/v1/staff/appointments...     -> staff-appointment-api
+#   unmatched /api/v1/staff/...       -> staff-appointment-api (staff boundary)
+#   /api/v1/admin/...                 -> admin-clinic-api
+#   remaining /api/v1/... routes      -> public-clinic-api
+# Query strings, request bodies, methods, and caller auth headers
+# (apikey, Authorization, x-admin-audience, Idempotency-Key) are forwarded
+# unchanged, so every request below works against the gateway exactly as
+# it does against a direct Edge Function URL.
+#
+# Direct/local Supabase function URLs are documented in curl-examples.md for
+# testing. They are intentionally not OpenAPI servers: each route group uses a
+# different Edge Function, so a single alternative server would misroute calls.
+#
+# Discovery routes are unauthenticated patient-facing reads; patient
+# appointment writes use the anon role and are bounded by server-side rate
+# limiting (fixed-window counters in Postgres). Callers must still present the project's anon key the way the
+# Supabase gateway expects (apikey / Authorization headers), exactly like a
+# browser calling a public edge function. The internal rate-limit RPC is
+# executable by service_role only — the function holds that credential
+# server-side; anon callers can never invoke the counters directly.
+openapi: 3.1.0
+info:
+  title: Pure Smile clinic API
+  version: 1.4.0
+  description: |
+    Versioned patient-facing endpoints (issues #64 and #65):
+
+    - active doctors and each doctor's eligible services,
+    - published services,
+    - published clinic information,
+    - published FAQs,
+    - bookable-slot listings for one doctor, one set of services, and a
+      bounded date range (Africa/Cairo clock, published weekly schedule and
+      exceptions, real service durations + buffers, 2-hour lead time,
+      30-day horizon, server-side overlap checks).
+
+    Booking uses Idempotency-Key to make retries safe. Lookup, cancellation,
+    and rescheduling require the unguessable token delivered inside the
+    clinic's booking webhook event; Booking ID alone is never authorization.
+    Staff appointment operations use a separate authenticated Edge Function
+    and require an active receptionist or administrator access token.
+    Administrator clinic settings use a dedicated authenticated Edge Function
+    gated by TWO independent credentials: the active administrator access
+    token AND the server-side administrator-audience credential (issue #63);
+    a compromised audience credential alone is still denied, and the audit
+    trail records the acting administrator with before/after values.
+    Administrator doctor, service, eligibility, and schedule administration
+    (issue #69) run on the same function and the same two credentials: doctors
+    and services are created/updated by slug, eligibility pairs govern which
+    services a doctor offers, and recurring weekly hours plus date-specific
+    leave/closure/adjusted-hour exceptions feed the SAME availability
+    computation the public booking API and patients use.
+    Responses are field-allowlisted: patient records, appointment history,
+    auth/role/finance data, appointment UUIDs, phone numbers, administrative
+    notes, publication/active flags, and other private columns are never emitted.
+servers:
+  - url: https://pure-smile-clinic-egypt.vercel.app/api
+    description: >-
+      Production API gateway — the canonical base for every /v1 route below
+      (one URL serves all route groups; Vercel external rewrites proxy each
+      group to its Supabase Edge Function).
+security:
+  - anonKey: []
+tags:
+  - name: discovery
+  - name: availability
+  - name: patient-appointments
+  - name: staff-appointments
+  - name: admin-clinic-settings
+  - name: admin-doctors
+  - name: admin-services
+  - name: admin-schedule
+paths:
+  /v1/services:
+    get:
+      operationId: listServices
+      tags: [discovery]
+      summary: Active (published) services
+      responses:
+        '200':
+          description: Active services ordered by slug.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceListResponse'
+              example:
+                ok: true
+                code: null
+                data:
+                  - slug: teeth-cleaning
+                    name_ar: تنظيف الأسنان
+                    name_en: Teeth Cleaning
+                    description_ar: تنظيف لطيف لإزالة الجير والبلاك.
+                    description_en: A gentle cleaning to remove plaque and tartar.
+                    duration_minutes: 45
+                    buffer_minutes: 10
+                    pain_level: painless
+                    icon: Sparkles
+                    image_url: https://images.example/teeth-cleaning.jpeg
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/doctors:
+    get:
+      operationId: listDoctors
+      tags: [discovery]
+      summary: Active doctors with eligible services
+      responses:
+        '200':
+          description: Active doctors ordered by slug; `services` holds the allowed
+            service summaries for that doctor.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorListResponse'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/doctors/{slug}:
+    get:
+      operationId: getDoctor
+      tags: [discovery]
+      summary: One active doctor (+ eligible services)
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/DoctorSlug' }
+      responses:
+        '200':
+          description: The doctor and the services this doctor offers.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorResponse'
+        '404':
+          description: Unknown or inactive doctor (never distinguished).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example: { ok: false, code: not_found }
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/clinic:
+    get:
+      operationId: getClinic
+      tags: [discovery]
+      summary: Published clinic information
+      responses:
+        '200':
+          description: The single published clinic information row (contacts,
+            display working hours, map and social links).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClinicResponse'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          description: Unpublished or temporarily unreadable; details are never exposed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example: { ok: false, code: unavailable }
+  /v1/faqs:
+    get:
+      operationId: listFaqs
+      tags: [discovery]
+      summary: Published FAQs
+      responses:
+        '200':
+          description: Published FAQs ordered by display order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FaqListResponse'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/availability:
+    get:
+      operationId: getAvailability
+      tags: [availability]
+      summary: Bookable slots for one doctor, services, and a bounded date range
+      description: |
+        Answers reuse the server-authoritative `public.available_slots`
+        rules: Africa/Cairo date anchoring, published weekly schedule with
+        schedule exceptions, each selected service's duration and buffer
+        (one contiguous interval per visit), 15-minute starts, 2-hour lead
+        time, and the 30-day horizon. The range may span at most 7 dates.
+      parameters:
+        - name: doctor
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/DoctorSlug' }
+        - name: services
+          in: query
+          required: true
+          description: Comma-separated service slugs offered by the doctor (1..6).
+          schema: { $ref: '#/components/schemas/ServicesCsv' }
+        - name: from
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/IsoDate' }
+        - name: to
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/IsoDate' }
+      responses:
+        '200':
+          description: One entry per requested date; day codes tell the clinic-
+            schedule verdict (closed day, no fitting slot, day beyond
+            horizon) and `null` means bookable slots exist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AvailabilityResponse'
+        '400':
+          description: Malformed request (bad format, unknown field, over bounds).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Unknown route (no doctor detail for this slug is implied
+            here — only invalid availability semantics answer 422).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example: { ok: false, code: not_found }
+        '422':
+          description: Semantically invalid selection or range (inactive/unknown
+            doctor, service not offered or without explicit duration, wrong
+            horizon).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                notOffered:
+                  value: { ok: false, code: not_offered }
+                outOfRange:
+                  value: { ok: false, code: out_of_range }
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/appointments/booking:
+    post:
+      operationId: createPatientAppointment
+      tags: [patient-appointments]
+      summary: Atomically book a patient appointment
+      description: Booking is immediately confirmed when the requested interval remains available. Identical retries replay; a changed payload with the same key is rejected. The booking webhook event and its secure self-service link are optional and never undo a booking.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 200 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PatientBookingRequest' }
+      responses:
+        '200':
+          description: Confirmed booking or identical retry.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PatientBookingResponse' }
+        '400':
+          description: Invalid request or missing idempotency key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '413':
+          description: Request body exceeds the 16 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: Slot conflict, key reused with another payload, or the accepted total disagrees with the current server quote — `price_changed` returns the fresh per-service `items` and `total_price_egp` at the top level for patient reconfirmation; the total is never silently booked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: Booking violates schedule or booking limits.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/appointments/lookup:
+    post:
+      operationId: lookupPatientAppointment
+      tags: [patient-appointments]
+      summary: Read appointment through its secure token
+      description: A Booking ID or appointment UUID alone never grants access.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SelfServiceTokenRequest' }
+      responses:
+        '200':
+          description: Minimal appointment view with no phone, notes, appointment UUID, or token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SelfServiceLookupResponse' }
+        '400':
+          description: Malformed request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Token does not resolve.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/appointments/cancel:
+    post:
+      operationId: cancelPatientAppointment
+      tags: [patient-appointments]
+      summary: Cancel appointment through its secure token
+      description: Cancellation is allowed only more than three hours before the appointment start.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SelfServiceTokenRequest' }
+      responses:
+        '200':
+          description: Appointment cancelled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionResponse' }
+        '400':
+          description: Malformed request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Token does not resolve.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: Cancellation cutoff has passed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/appointments/reschedule:
+    post:
+      operationId: reschedulePatientAppointment
+      tags: [patient-appointments]
+      summary: Reschedule appointment through its secure token
+      description: The new start is revalidated against schedule, lead time, horizon, and overlap.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RescheduleRequest' }
+      responses:
+        '200':
+          description: Appointment rescheduled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActionResponse' }
+        '400':
+          description: Malformed request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Token does not resolve.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: Requested interval conflicts with another booking.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: New start violates schedule or booking window.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/appointments/verification/request:
+    post:
+      operationId: requestVerificationCode
+      tags: [patient-appointments]
+      summary: Request a verification code for a booking reference
+      description: |
+        A patient holding only the readable Booking ID can request a 6-digit
+        verification code, delivered to the appointment's registered phone
+        through the clinic's messaging workflow. The answer is byte-identical
+        whether the reference exists, is not confirmable, or a per-booking
+        throttle (at most one per 60 seconds, three per rolling hour) silently
+        suppresses the send — existence is never distinguishable. The code
+        expires in 10 minutes and is stored hash-only server-side.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerificationCodeRequest' }
+      responses:
+        '200':
+          description: Always the same envelope; the code is delivered out of band or not at all.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationCodeResponse' }
+        '400':
+          description: Malformed request (unknown field or reference shape).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/appointments/verification/confirm:
+    post:
+      operationId: confirmVerificationCode
+      tags: [patient-appointments]
+      summary: Exchange a verification code for a bounded session token
+      description: |
+        A correct, unconsumed, unexpired code returns a session token whose
+        inactivity window is 15 minutes, scoped to exactly that one
+        appointment: every session-authenticated self-service operation
+        that succeeds (lookup, reschedule) renews the window to a full 15
+        minutes from that use, while any idle stretch of 15 minutes ends
+        the session (a fresh code is then required). Any wrong, expired,
+        consumed, or locked-out exchange — and any unknown
+        reference — answers the same `{error, attempts_left}` envelope;
+        the failure shapes are indistinguishable from each other. The third
+        wrong attempt locks the booking's verification for 15 minutes (a
+        correct code is refused during lockout with the identical envelope);
+        a successful confirm consumes the code, so replay never works.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerificationConfirmRequest' }
+      responses:
+        '200':
+          description: The code was exchanged for a session token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationConfirmResponse' }
+        '400':
+          description: Malformed request (unknown field or shape).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: The exchange failed; see attempts_left.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationConfirmError' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/staff/patients:
+    get:
+      tags: [staff-patients]
+      operationId: searchStaffPatients
+      summary: Search patient records (staff only)
+      description: Requires an authenticated receptionist or administrator access token. Search matches patient name, phone digits, e-mail, and partial Patient ID. Results are paginated and contain booking-profile fields only.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      parameters:
+        - { name: query, in: query, required: true, schema: { type: string, minLength: 2, maxLength: 100 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, maximum: 10000, default: 0 } }
+      responses:
+        '200':
+          description: A bounded page and filtered total.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffPatientSearchResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '405': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [staff-patients]
+      operationId: createStaffPatient
+      summary: Create a patient record (staff only)
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffPatientCreateRequest' }
+      responses:
+        '201':
+          description: Created patient record.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffPatientResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '405': { $ref: '#/components/responses/RequestError' }
+        '413': { $ref: '#/components/responses/RequestError' }
+        '415': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: Existing phone or e-mail match; select or review the returned safe profile matches instead of creating a duplicate.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: Invalid patient fields.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+  /v1/staff/patients/{patientId}:
+    parameters:
+      - { name: patientId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      tags: [staff-patients]
+      operationId: getStaffPatient
+      summary: Read a patient booking profile (staff only)
+      security: [{ StaffBearer: [], anonKey: [] }]
+      responses:
+        '200':
+          description: Booking contact and demographic fields only.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffPatientResponse' }
+        '405': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: Patient record not found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+    patch:
+      tags: [staff-patients]
+      operationId: updateStaffPatient
+      summary: Update allowed patient profile fields (staff only)
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffPatientUpdateRequest' }
+      responses:
+        '200':
+          description: Updated patient booking profile.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffPatientResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '405': { $ref: '#/components/responses/RequestError' }
+        '413': { $ref: '#/components/responses/RequestError' }
+        '415': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: Patient record not found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: Invalid patient fields.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+
+  /v1/staff/appointments:
+    get:
+      tags: [staff-appointments]
+      operationId: listStaffAppointments
+      summary: Search the staff appointment roster
+      description: Requires an active receptionist or administrator. Defaults to today in Africa/Cairo. Results are bounded and support partial Booking ID, Patient ID, name, phone, and e-mail search.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      parameters:
+        - { name: date_from, in: query, schema: { type: string, format: date } }
+        - { name: date_to, in: query, schema: { type: string, format: date } }
+        - { name: all_dates, in: query, schema: { type: boolean, default: false }, description: Set true only when searching across the complete appointment history. }
+        - { name: doctor, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: status, in: query, schema: { type: string, enum: [all, pending, confirmed, cancelled, completed] } }
+        - { name: query, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: sort, in: query, schema: { type: string, enum: [newest, oldest], default: newest } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, maximum: 10000, default: 0 } }
+      responses:
+        '200':
+          description: A bounded page of matching appointment rows.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentRosterResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '405': { $ref: '#/components/responses/RequestError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [staff-appointments]
+      operationId: createStaffAppointment
+      summary: Create an appointment for a selected patient
+      description: The database verifies staff access, service eligibility, schedule and exceptions, the booking horizon, doctor conflicts, and patient overlap atomically. A patient record must be selected explicitly.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffAppointmentCreateRequest' }
+      responses:
+        '201':
+          description: Appointment created with its readable Booking ID.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentCreatedResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: Appointment or patient overlap conflict.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413': { $ref: '#/components/responses/RequestError' }
+        '415': { $ref: '#/components/responses/RequestError' }
+        '422':
+          description: Invalid patient or schedule selection.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/staff/appointments/{appointmentId}/reschedule:
+    parameters:
+      - { name: appointmentId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [staff-appointments]
+      operationId: rescheduleStaffAppointment
+      summary: Reschedule an appointment
+      description: Revalidates availability, service duration and buffer, doctor schedule, and active appointment overlaps atomically. Pending and confirmed appointments remain active; rescheduling a cancelled appointment confirms it again at the new time.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffAppointmentRescheduleRequest' }
+      responses:
+        '200':
+          description: Appointment rescheduled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentRescheduleResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: Doctor slot or patient overlap conflict.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: New start violates the current schedule or booking window.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+
+  /v1/staff/appointments/{appointmentId}/cancel:
+    parameters:
+      - { name: appointmentId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [staff-appointments]
+      operationId: cancelStaffAppointment
+      summary: Cancel an active appointment
+      description: Cancels pending or confirmed appointments. Patient cancellation cutoffs do not restrict staff.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 500, description: Accepted for compatibility; currently not persisted. }
+      responses:
+        '200':
+          description: Appointment cancelled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentCancelResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '422':
+          description: Appointment is not pending or confirmed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+
+  /v1/staff/appointments/{appointmentId}/status:
+    parameters:
+      - { name: appointmentId, in: path, required: true, schema: { type: string, format: uuid } }
+    patch:
+      tags: [staff-appointments]
+      operationId: updateStaffAppointmentStatus
+      summary: Update an allowed appointment status
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffAppointmentStatusRequest' }
+      responses:
+        '200':
+          description: Status updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentStatusResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: Confirming the appointment conflicts with an existing reservation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: Invalid status transition or schedule.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+    post:
+      tags: [staff-appointments]
+      operationId: updateStaffAppointmentStatusViaPost
+      summary: Update an appointment status (POST compatibility alias)
+      description: Uses the same validation, authorization, and response as PATCH; PATCH is preferred for new clients.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StaffAppointmentStatusRequest' }
+      responses:
+        '200':
+          description: Status updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffAppointmentStatusResponse' }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: Confirming the appointment conflicts with an existing reservation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: Invalid status transition or schedule.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+
+  /v1/admin/clinic-settings:
+    get:
+      tags: [admin-clinic-settings]
+      operationId: getAdminClinicSettings
+      summary: Read the clinic settings (administrator only)
+      description: >-
+        Returns the allowlisted singleton clinic settings (the same display
+        values the public discovery API publishes for a published row, plus
+        `updated_at`). Requires BOTH an active administrator access token and
+        the dedicated administrator-audience credential
+        (`x-admin-audience` header, an Edge Function secret never known to
+        patients or staff). Receptionists, patients, inactive staff, and
+        callers missing either credential are refused.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      responses:
+        '200':
+          description: The allowlisted settings snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminSettingsResponse' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: The settings row does not exist.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    patch:
+      tags: [admin-clinic-settings]
+      operationId: updateAdminClinicSettings
+      summary: Update allowed clinic settings (administrator only)
+      description: >-
+        Field-allowlisted partial update: unknown fields, empty patches, and
+        out-of-bounds values are refused without any partial application; only
+        provided fields move. The update, its ordered
+        `{field, before, after}` change list, and the acting administrator are
+        recorded together in the append-only clinic settings audit trail —
+        no tokens or credentials are ever stored or returned.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminSettingsUpdateRequest' }
+      responses:
+        '200':
+          description: The updated settings snapshot and the changes actually applied
+            (empty when nothing moved).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminSettingsUpdateResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: The settings row does not exist.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  # -------------------------------------------------------------------------
+  # Doctor, service, eligibility & schedule administration (issue #69).
+  # Every route sits on the same admin-clinic-api function as the settings
+  # route and requires the same TWO credentials (administrator JWT +
+  # x-admin-audience). All mutations are validated server-side, applied
+  # atomically, and recorded — with the acting administrator — in the
+  # append-only clinic_admin_audit trail.
+  # -------------------------------------------------------------------------
+
+  /v1/admin/doctors:
+    get:
+      tags: [admin-doctors]
+      operationId: listAdminDoctors
+      summary: List every doctor's allowlisted profile (administrator only)
+      description: >-
+        Returns ALL doctors (active and inactive) in the administrator
+        projection — slug, both names, both specialties, bios, experience,
+        image, and the `is_active` flag the public catalog filters on.
+        Nothing else (created_at, internal columns) is ever emitted.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      responses:
+        '200':
+          description: The full administrator doctor list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorListResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [admin-doctors]
+      operationId: createAdminDoctor
+      summary: Create a doctor (administrator only)
+      description: >-
+        Creates one doctor from the allowlisted fields (slug + Arabic/English
+        name + specialty are required). Unknown fields, missing required
+        fields, and out-of-bounds values are refused without any partial
+        application; the creation and the acting administrator are recorded in
+        the audit trail with the full value set. Duplicate slugs answer 409.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminDoctorCreateRequest' }
+      responses:
+        '201':
+          description: The created doctor (allowlisted projection) and the change list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorMutationResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: A doctor with the same slug already exists.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/doctors/{slug}:
+    patch:
+      tags: [admin-doctors]
+      operationId: updateAdminDoctor
+      summary: Update one doctor's allowlisted fields (administrator only)
+      description: >-
+        Field-allowlisted partial update for an existing doctor. The slug in
+        the path IS the identity: it can never be patched here, and
+        deactivated doctors (`is_active: false`) drop out of the public
+        doctor catalog immediately. Unknown fields and empty updates are 400;
+        failing values are 422; unknown doctors are 404.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminDoctorUpdateRequest' }
+      responses:
+        '200':
+          description: The updated doctor snapshot and the changes actually applied.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorMutationResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/services:
+    get:
+      tags: [admin-services]
+      operationId: listAdminServices
+      summary: List every service's allowlisted configuration (administrator only)
+      description: >-
+        Returns ALL services (active and inactive) including scheduling
+        configuration: `duration_minutes`, `buffer_minutes`, and `pain_level`.
+        A `null` duration means the service is explicitly unbookable until
+        staff configure it; validation on every write keeps the values in
+        their contract ranges.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      responses:
+        '200':
+          description: The full administrator service list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminServiceListResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [admin-services]
+      operationId: createAdminService
+      summary: Create a service (administrator only)
+      description: >-
+        Creates one service (slug + Arabic/English name required).
+        `duration_minutes` (1..1440) and `buffer_minutes` (0..1440) are
+        re-validated on every write and may be explicitly `null` to keep the
+        service unbookable until configured. Use the eligibility routes to
+        make it bookable with one or more doctors. Duplicate slugs answer 409.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminServiceCreateRequest' }
+      responses:
+        '201':
+          description: The created service (allowlisted projection) and the change list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminServiceMutationResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: A service with the same slug already exists.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/services/{slug}:
+    patch:
+      tags: [admin-services]
+      operationId: updateAdminService
+      summary: Update one service's allowlisted fields (administrator only)
+      description: >-
+        Field-allowlisted partial update for an existing service. The slug in
+        the path can never be patched. Duration/buffer edits re-validate the
+        full contract (duration 1..1440; buffer 0..1440; each may be `null`
+        to keep the service unbookable). Deactivated services stop being
+        offered and bookable immediately. Unknown services are 404.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminServiceUpdateRequest' }
+      responses:
+        '200':
+          description: The updated service snapshot and the changes actually applied.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminServiceMutationResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/doctor-services:
+    get:
+      tags: [admin-doctors]
+      operationId: listAdminDoctorServices
+      summary: List one doctor's service-eligibility pairs (administrator only)
+      description: >-
+        Returns the services this doctor is eligible to perform (all
+        eligibility rows, including inactive services, with the service's
+        `is_active` flag). The `doctor` query parameter is required; unknown
+        query parameters and unknown doctors are refused.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      responses:
+        '200':
+          description: The doctor and its eligibility rows.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorServiceResponse' }
+        '400':
+          description: Missing required query parameter or unknown query parameter.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [admin-doctors]
+      operationId: addAdminDoctorService
+      summary: Grant one doctor eligibility for one service (administrator only)
+      description: >-
+        Creates exactly one eligibility pair so the service surfaces on the
+        doctor in the public catalog and in availability. Both doctor and
+        service must exist; duplicates answer 409. The change is recorded in
+        the audit trail.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminDoctorServicePair' }
+      responses:
+        '201':
+          description: The eligibility pair exists.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorServiceCreatedResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: The doctor is already eligible for the service.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/doctor-services/{doctor}/{service}:
+    patch:
+      tags: [admin-doctors]
+      operationId: updateAdminDoctorServicePrice
+      summary: Set or clear one doctor's service price override (administrator only)
+      description: >-
+        Updates the per-doctor EGP price override WITHOUT touching eligibility.
+        `null` clears the override so the pair inherits the service base price
+        again. A no-op (current value already equals the requested one) answers
+        200 with empty `changes` and writes no audit row.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: service
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminDoctorServicePricePatchRequest' }
+      responses:
+        '200':
+          description: The updated eligibility/pricing row with before/after changes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorServiceUpdateResponse' }
+        '404':
+          description: The eligibility pair does not exist.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: The doctor or service slug fails validation, or the price shape is invalid (non-negative, at most two decimals).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [admin-doctors]
+      operationId: deleteAdminDoctorService
+      summary: Revoke one doctor's eligibility for one service (administrator only)
+      description: >-
+        Removes the eligibility pair so the service stops surfacing on the
+        doctor in the public catalog and availability. The operation is
+        idempotent: an absent pair answers 200 with `deleted: false` and is
+        NOT audited again; an actual removal IS audited with the acting
+        administrator.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: service
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      responses:
+        '200':
+          description: Whether the pair existed before this call.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDoctorServiceDeletedResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: The doctor or service slug fails validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/schedule/{doctor}/weekly-hours:
+    get:
+      tags: [admin-schedule]
+      operationId: listAdminWeeklyHours
+      summary: List one doctor's recurring weekly hours (administrator only)
+      description: >-
+        Returns the recurring weekly availability windows (weekday 0 = Sunday
+        .. 6 = Saturday, Africa/Cairo local HH:MM times, `ends_at_local`
+        strictly after `starts_at_local`) that drive the published
+        bookable-slot grid. Unknown doctors are 404.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      responses:
+        '200':
+          description: The doctor and its weekly-hour windows.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminWeeklyHoursResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [admin-schedule]
+      operationId: addAdminWeeklyHours
+      summary: Add one recurring weekly availability window (administrator only)
+      description: >-
+        Adds one recurring window that must NOT overlap another window already
+        stored for the same doctor and weekday (checked transactionally after
+        the doctor row lock, with half-open intervals in Africa/Cairo local
+        HH:MM time — windows that merely touch, e.g. 09:00–10:00 and
+        10:00–12:00, are still allowed, and an exact duplicate answers `409
+        duplicate` while a crossing window answers `409 overlapping_window`).
+        The check keeps the published bookable-slot grid free of duplicated
+        slot starts. The published schedule and the bookable slots update
+        immediately.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminWeeklyHourRequest' }
+      responses:
+        '201':
+          description: The window was added; the full weekly snapshot is returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminWeeklyHoursCreatedResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: >-
+            The window overlaps an existing same-doctor/same-weekday window
+            (`overlapping_window`; half-open intervals, so adjacent windows
+            that merely touch are allowed) or exactly duplicates one
+            (`duplicate`). Nothing is inserted and nothing is audited.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/schedule/{doctor}/weekly-hours/{id}:
+    delete:
+      tags: [admin-schedule]
+      operationId: deleteAdminWeeklyHours
+      summary: Remove one recurring weekly availability window (administrator only)
+      description: >-
+        Deletes one window by UUID (the doctor in the path must own it).
+        Unknown windows answer 404; published availability reflects the change
+        immediately.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: id
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminUuid' }
+      responses:
+        '200':
+          description: The window was removed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDeletedResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '422':
+          description: The id is not a UUID or the doctor slug fails validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/schedule/{doctor}/exceptions:
+    get:
+      tags: [admin-schedule]
+      operationId: listAdminScheduleExceptions
+      summary: List one doctor's date-specific schedule exceptions (administrator only)
+      description: >-
+        Returns every date-specific override for the doctor: full-day
+        closures and leave (`kind: closed`), and adjusted-hour days
+        (`kind: hours` with an explicit local window that replaces the
+        recurring one), each with optional Arabic/English reasons.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+      responses:
+        '200':
+          description: The doctor and its schedule exceptions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminScheduleExceptionsResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/schedule/{doctor}/exceptions/{date}:
+    put:
+      tags: [admin-schedule]
+      operationId: setAdminScheduleException
+      summary: Set (create or replace) one date's schedule exception (administrator only)
+      description: >-
+        Replacement semantics for one doctor-day: `kind: closed` closes the
+        whole day (leave/public holiday — NO window may be provided) and
+        removes that day's bookable slots entirely; `kind: hours` requires a
+        complete `starts_at_local`/`ends_at_local` window (HH:MM, end strictly
+        after start) that replaces the recurring window for that date. An
+        existing row on that date is fully replaced; the row and the acting
+        administrator are recorded in the audit trail. Dates are calendar
+        dates (YYYY-MM-DD), so e.g. 2026-02-30 is 422.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: date
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminDate' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminScheduleExceptionRequest' }
+      responses:
+        '200':
+          description: The stored exception row and the changes actually applied.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminScheduleExceptionMutationResponse' }
+        '400':
+          description: Unknown field, empty update, or malformed body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '413':
+          description: Body larger than the 8 KiB limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '422':
+          description: A provided value or date fails its field validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [admin-schedule]
+      operationId: deleteAdminScheduleException
+      summary: Delete one date's schedule exception (administrator only)
+      description: >-
+        Removes the exception so the recurring weekly availability applies to
+        that date again. An absent exception answers 404 (unlike the
+        idempotent eligibility delete).
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: date
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminDate' }
+      responses:
+        '200':
+          description: The exception was removed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminScheduleExceptionDeletedResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '422':
+          description: The date or doctor slug fails validation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+components:
+  securitySchemes:
+    StaffBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Supabase access token for an active receptionist or clinic administrator.
+    AdminBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Supabase access token for an active clinic administrator (receptionists
+        and patients are always refused).
+    adminAudience:
+      type: apiKey
+      in: header
+      name: x-admin-audience
+      description: >-
+        The dedicated administrator-audience credential from issue #63,
+        configured only as an Edge Function secret
+        (`supabase secrets set ADMIN_API_AUDIENCE=...`, e.g. `openssl rand
+        -hex 32`). It is never returned by any endpoint and is checked with a
+        constant-time comparison; a wrong or missing value is a generic 401.
+    anonKey:
+      type: apiKey
+      in: header
+      name: apikey
+      description: >-
+        The project's public anon key (hosted: `Authorization: Bearer <anon key>`
+        too, as the gateway expects). It grants no unpublished data — RLS stays
+        authoritative.
+  responses:
+    RequestError:
+      description: Invalid request or unsupported field.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/StaffApiError' }
+    Unauthorized:
+      description: Missing or invalid staff access token.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/StaffApiError' }
+    Forbidden:
+      description: Authenticated account is not an active staff member.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/StaffApiError' }
+    TooManyRequests:
+      description: Server-side rate limit exhausted for this client or globally.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: Seconds until the current window ends.
+        RateLimit-Limit:
+          schema: { type: integer }
+        RateLimit-Remaining:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example: { ok: false, code: too_many_requests }
+    Unavailable:
+      description: Temporary data-layer failure; safe opaque code only.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example: { ok: false, code: unavailable }
+  schemas:
+    StaffApiError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code]
+          properties:
+            code: { type: string, example: forbidden }
+            matches:
+              type: array
+              description: Safe patient profile matches returned with duplicate_contact only.
+              items: { $ref: '#/components/schemas/StaffPatient' }
+    WorkingHoursEntry:
+      type: object
+      additionalProperties: false
+      required: [day, dayEn, time, timeEn]
+      description: One display row of the clinic's working hours (presentation data).
+      properties:
+        day: { type: string, minLength: 1, maxLength: 200, description: Arabic day label. }
+        dayEn: { type: string, minLength: 1, maxLength: 200, description: English day label. }
+        time: { type: string, minLength: 1, maxLength: 200, description: Arabic hours label. }
+        timeEn: { type: string, minLength: 1, maxLength: 200, description: English hours label. }
+    AdminSettings:
+      type: object
+      required: [name, is_published, updated_at]
+      description: Allowlisted clinic settings; nothing else is ever emitted.
+      properties:
+        name: { type: string, maxLength: 200 }
+        name_en: { type: [string, 'null'], maxLength: 200 }
+        tagline: { type: [string, 'null'], maxLength: 500 }
+        tagline_en: { type: [string, 'null'], maxLength: 500 }
+        phone: { type: [string, 'null'], minLength: 5, maxLength: 32 }
+        whatsapp: { type: [string, 'null'], minLength: 5, maxLength: 32 }
+        email: { type: [string, 'null'], maxLength: 200, format: email }
+        address: { type: [string, 'null'], maxLength: 500 }
+        address_en: { type: [string, 'null'], maxLength: 500 }
+        working_hours:
+          type: array
+          maxItems: 10
+          items: { $ref: '#/components/schemas/WorkingHoursEntry' }
+        map_embed_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        facebook_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        instagram_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        twitter_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        youtube_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_published: { type: boolean, description: 'When true, the public discovery API publishes these settings.' }
+        updated_at: { type: string, format: date-time }
+    AdminSettingsResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [settings]
+          properties:
+            settings: { $ref: '#/components/schemas/AdminSettings' }
+    AdminSettingsUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      maxProperties: 16
+      description: >-
+        Field-allowlisted partial update; every provided field is validated
+        server-side (unknown fields and empty patches are 400, failing values
+        are 422) and NOTHING is applied when any field fails. URL fields may
+        be `null` to clear them; they must otherwise be absolute http(s)
+        URLs.
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        tagline: { type: string, maxLength: 500 }
+        tagline_en: { type: string, maxLength: 500 }
+        phone: { type: string, minLength: 5, maxLength: 32 }
+        whatsapp: { type: string, minLength: 5, maxLength: 32 }
+        email: { type: string, maxLength: 200, format: email }
+        address: { type: string, maxLength: 500 }
+        address_en: { type: string, maxLength: 500 }
+        working_hours:
+          type: array
+          maxItems: 10
+          items: { $ref: '#/components/schemas/WorkingHoursEntry' }
+        map_embed_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        facebook_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        instagram_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        twitter_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        youtube_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_published: { type: boolean }
+    AdminSettingsChange:
+      type: object
+      required: [field, before, after]
+      description: One moved settings field with its before/after values (public display values only).
+      properties:
+        field: { type: string }
+        before: {}
+        after: {}
+    AdminSettingsUpdateResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [settings, changes]
+          properties:
+            settings: { $ref: '#/components/schemas/AdminSettings' }
+            changes: { type: array, items: { $ref: '#/components/schemas/AdminSettingsChange' } }
+    AdminSlug:
+      type: string
+      pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$'
+      maxLength: 120
+      description: URL identity of a doctor or service (user-safe slug of Arabic text).
+    AdminUuid:
+      type: string
+      format: uuid
+      description: Identity of one recurring weekly-hour window.
+    AdminDate:
+      type: string
+      format: date
+      description: A real calendar date (YYYY-MM-DD), Africa/Cairo.
+    AdminLocaltime:
+      type: string
+      pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+      example: '09:00'
+      description: Doctor-local (Africa/Cairo) wall-clock time.
+    AdminChange:
+      type: object
+      required: [field, before, after]
+      description: One moved field with its before/after values (allowlisted fields only).
+      properties:
+        field: { type: string }
+        before: {}
+        after: {}
+    AdminDoctor:
+      type: object
+      additionalProperties: false
+      required: [slug, name_ar, name_en, specialty_ar, specialty_en, is_active]
+      description: >-
+        Allowlisted doctor projection — the identity, display texts, and
+        publication flag. created_at and every other column never cross the
+        API.
+      properties:
+        slug: { $ref: '#/components/schemas/AdminSlug' }
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        specialty_ar: { type: string, minLength: 1, maxLength: 500 }
+        specialty_en: { type: string, minLength: 1, maxLength: 500 }
+        bio_ar: { type: [string, 'null'], maxLength: 1000 }
+        bio_en: { type: [string, 'null'], maxLength: 1000 }
+        years_experience: { type: [integer, 'null'], minimum: 0, maximum: 80 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean, description: When false the doctor is hidden from the public catalog and availability. }
+    AdminDoctorListResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/AdminDoctor' }
+    AdminDoctorCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, name_ar, name_en, specialty_ar, specialty_en]
+      properties:
+        slug: { $ref: '#/components/schemas/AdminSlug' }
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        specialty_ar: { type: string, minLength: 1, maxLength: 500 }
+        specialty_en: { type: string, minLength: 1, maxLength: 500 }
+        bio_ar: { type: string, maxLength: 1000 }
+        bio_en: { type: string, maxLength: 1000 }
+        years_experience: { type: [integer, 'null'], minimum: 0, maximum: 80 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean }
+    AdminDoctorUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: The slug is the identity and can never be patched.
+      properties:
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        specialty_ar: { type: string, minLength: 1, maxLength: 500 }
+        specialty_en: { type: string, minLength: 1, maxLength: 500 }
+        bio_ar: { type: string, maxLength: 1000 }
+        bio_en: { type: string, maxLength: 1000 }
+        years_experience: { type: [integer, 'null'], minimum: 0, maximum: 80 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean }
+    AdminDoctorMutationResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, changes]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminDoctor' }
+            changes: { type: array, items: { $ref: '#/components/schemas/AdminChange' } }
+    AdminService:
+      type: object
+      additionalProperties: false
+      required: [slug, name_ar, name_en, is_active]
+      description: >-
+        Allowlisted service projection. A `null` duration_minutes/buffer_minutes
+        means the service is explicitly unbookable until staff configure it;
+        set values must satisfy duration 1..1440 and buffer 0..1440 minutes.
+      properties:
+        slug: { $ref: '#/components/schemas/AdminSlug' }
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        description_ar: { type: [string, 'null'], maxLength: 2000 }
+        description_en: { type: [string, 'null'], maxLength: 2000 }
+        duration_minutes: { type: [integer, 'null'], minimum: 1, maximum: 1440 }
+        buffer_minutes: { type: [integer, 'null'], minimum: 0, maximum: 1440 }
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Base EGP price. `null` = unset (not bookable self-service until configured); `0` = free.
+        pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+        icon: { type: [string, 'null'], maxLength: 200 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean, description: When false the service is hidden and unbookable. }
+    AdminServiceListResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/AdminService' }
+    AdminServiceCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, name_ar, name_en]
+      properties:
+        slug: { $ref: '#/components/schemas/AdminSlug' }
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        description_ar: { type: string, maxLength: 2000 }
+        description_en: { type: string, maxLength: 2000 }
+        duration_minutes: { type: [integer, 'null'], minimum: 1, maximum: 1440 }
+        buffer_minutes: { type: [integer, 'null'], minimum: 0, maximum: 1440 }
+        price_egp: { type: [number, 'null'], minimum: 0, description: Base EGP price; explicit null leaves it unset. }
+        pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+        icon: { type: [string, 'null'], minLength: 1, maxLength: 200 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean }
+    AdminServiceUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: The slug is the identity and can never be patched.
+      properties:
+        name_ar: { type: string, minLength: 1, maxLength: 200 }
+        name_en: { type: string, minLength: 1, maxLength: 200 }
+        description_ar: { type: string, maxLength: 2000 }
+        description_en: { type: string, maxLength: 2000 }
+        duration_minutes: { type: [integer, 'null'], minimum: 1, maximum: 1440 }
+        buffer_minutes: { type: [integer, 'null'], minimum: 0, maximum: 1440 }
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Base EGP price. `null` = unset (explicitly not bookable self-service); `0` = free.
+        pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+        icon: { type: [string, 'null'], minLength: 1, maxLength: 200 }
+        image_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        is_active: { type: boolean }
+    AdminServiceMutationResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [service, changes]
+          properties:
+            service: { $ref: '#/components/schemas/AdminService' }
+            changes: { type: array, items: { $ref: '#/components/schemas/AdminChange' } }
+    AdminDoctorServiceRow:
+      type: object
+      additionalProperties: false
+      required: [service_slug, service_name_ar, service_name_en, service_is_active]
+      description: One eligibility row projected with the service's display texts and pricing.
+      properties:
+        service_slug: { $ref: '#/components/schemas/AdminSlug' }
+        service_name_ar: { type: string }
+        service_name_en: { type: string }
+        service_is_active: { type: boolean }
+        service_price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: The service's base EGP price.
+        override_price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: The doctor-specific override; `null` inherits the base.
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Effective EGP price = override, else the base.
+        price_source:
+          type: string
+          enum: [override, inherited, unset]
+          description: Where the effective price comes from; `unset` is not bookable self-service.
+    AdminDoctorServiceResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, eligibility]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            eligibility:
+              type: array
+              items: { $ref: '#/components/schemas/AdminDoctorServiceRow' }
+    AdminDoctorServicePair:
+      type: object
+      additionalProperties: false
+      required: [doctor, service]
+      properties:
+        doctor: { $ref: '#/components/schemas/AdminSlug' }
+        service: { $ref: '#/components/schemas/AdminSlug' }
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Optional per-doctor EGP price override at creation; omitted or null inherits the service base.
+    AdminDoctorServiceCreatedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, service]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            service: { $ref: '#/components/schemas/AdminSlug' }
+    AdminDoctorServiceDeletedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, service, deleted]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            service: { $ref: '#/components/schemas/AdminSlug' }
+            deleted:
+              type: boolean
+              description: >-
+                True when the pair existed and was removed (audited); false
+                when nothing was there (idempotent, not audited again).
+    AdminDoctorServicePricePatchRequest:
+      type: object
+      additionalProperties: false
+      required: [price_egp]
+      properties:
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: The override value a non-negative EGP amount (at most two decimals, ≤ 10,000,000); explicit `null` clears the override so the pair inherits the base price.
+    AdminDoctorServiceUpdateResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, service, row, changes]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            service: { $ref: '#/components/schemas/AdminSlug' }
+            row: { $ref: '#/components/schemas/AdminDoctorServiceRow' }
+            changes: { type: array, items: { $ref: '#/components/schemas/AdminChange' } }
+    AdminWeeklyHour:
+      type: object
+      additionalProperties: false
+      required: [id, weekday, starts_at_local, ends_at_local]
+      description: One recurring weekly availability window (doctor-local Africa/Cairo time).
+      properties:
+        id: { $ref: '#/components/schemas/AdminUuid' }
+        weekday: { type: integer, minimum: 0, maximum: 6, description: 0 = Sunday .. 6 = Saturday. }
+        starts_at_local: { $ref: '#/components/schemas/AdminLocaltime' }
+        ends_at_local: { $ref: '#/components/schemas/AdminLocaltime' }
+    AdminDeletedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+    AdminWeeklyHoursResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, weekly_hours]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            weekly_hours:
+              type: array
+              items: { $ref: '#/components/schemas/AdminWeeklyHour' }
+    AdminWeeklyHourRequest:
+      type: object
+      additionalProperties: false
+      required: [weekday, starts_at_local, ends_at_local]
+      properties:
+        weekday: { type: integer, minimum: 0, maximum: 6 }
+        starts_at_local: { $ref: '#/components/schemas/AdminLocaltime' }
+        ends_at_local:
+          allOf: [{ $ref: '#/components/schemas/AdminLocaltime' }]
+          description: Must be strictly after starts_at_local (else 422 invalid_window).
+    AdminWeeklyHoursCreatedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, weekly_hours]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            weekly_hours:
+              type: array
+              description: The full weekly snapshot AFTER the addition.
+              items: { $ref: '#/components/schemas/AdminWeeklyHour' }
+    AdminScheduleException:
+      type: object
+      additionalProperties: false
+      required: [id, exception_date, kind]
+      description: >-
+        One date-specific override for one doctor. `kind: closed` closes the
+        whole day (starts/ends are null); `kind: hours` replaces the
+        recurring window with the explicit one.
+      properties:
+        id: { $ref: '#/components/schemas/AdminUuid' }
+        exception_date: { $ref: '#/components/schemas/AdminDate' }
+        kind: { type: string, enum: [closed, hours] }
+        starts_at_local:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/AdminLocaltime' }
+        ends_at_local:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/AdminLocaltime' }
+        reason_ar: { type: [string, 'null'], maxLength: 500 }
+        reason_en: { type: [string, 'null'], maxLength: 500 }
+    AdminScheduleExceptionsResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, exceptions]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            exceptions:
+              type: array
+              items: { $ref: '#/components/schemas/AdminScheduleException' }
+    AdminScheduleExceptionRequest:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: >-
+        Replacement body for one doctor-day. `kind: closed` must NOT carry a
+        window; `kind: hours` MUST carry a complete HH:MM window with
+        ends_at_local strictly after starts_at_local.
+      properties:
+        kind: { type: string, enum: [closed, hours] }
+        starts_at_local:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/AdminLocaltime' }
+        ends_at_local:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/AdminLocaltime' }
+        reason_ar: { type: [string, 'null'], maxLength: 500 }
+        reason_en: { type: [string, 'null'], maxLength: 500 }
+    AdminScheduleExceptionMutationResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [exception, changes]
+          properties:
+            exception: { $ref: '#/components/schemas/AdminScheduleException' }
+            changes: { type: array, items: { $ref: '#/components/schemas/AdminChange' } }
+    AdminScheduleExceptionDeletedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [doctor, exception_date]
+          properties:
+            doctor: { $ref: '#/components/schemas/AdminSlug' }
+            exception_date: { $ref: '#/components/schemas/AdminDate' }
+    StaffPatientResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [patient]
+          properties:
+            patient: { $ref: '#/components/schemas/StaffPatient' }
+    StaffPatient:
+      type: object
+      required: [id, patient_code, full_name, phone, email]
+      properties:
+        id: { type: string, format: uuid }
+        patient_code: { type: string, pattern: '^P[A-Z0-9]{6}$' }
+        full_name: { type: string }
+        phone: { type: string }
+        email: { type: [string, 'null'] }
+        date_of_birth: { type: [string, 'null'], format: date }
+        gender: { type: [string, 'null'], enum: [male, female, other, null] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    StaffPatientSearchResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [items, total, limit, offset]
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/StaffPatient' } }
+            total: { type: integer, minimum: 0 }
+            limit: { type: integer, minimum: 1, maximum: 50 }
+            offset: { type: integer, minimum: 0 }
+    StaffPatientCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [full_name, phone]
+      properties:
+        full_name: { type: string, minLength: 2, maxLength: 200 }
+        phone: { type: string, minLength: 10, maxLength: 32, pattern: '^\+?[0-9][0-9\s().-]*$' }
+        email: { type: [string, 'null'], maxLength: 200, format: email }
+        date_of_birth: { type: [string, 'null'], format: date }
+        gender: { type: [string, 'null'], enum: [male, female, other, null] }
+    StaffPatientUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        full_name: { type: string, minLength: 2, maxLength: 200 }
+        phone: { type: string, minLength: 10, maxLength: 32, pattern: '^\+?[0-9][0-9\s().-]*$' }
+        email: { type: [string, 'null'], maxLength: 200, format: email }
+        date_of_birth: { type: [string, 'null'], format: date }
+        gender: { type: [string, 'null'], enum: [male, female, other, null] }
+    StaffAppointment:
+      type: object
+      required: [id, booking_reference, doctor, status, full_name, phone, appointment_date, appointment_time]
+      properties:
+        id: { type: string, format: uuid }
+        booking_reference: { type: string, description: Human-readable Booking ID. }
+        patient_code: { type: [string, 'null'] }
+        patient_record_id: { type: [string, 'null'], format: uuid }
+        doctor: { type: string }
+        doctor_l10n: { type: object, additionalProperties: { type: [string, 'null'] } }
+        services: { type: array, items: { type: object, additionalProperties: true, description: 'Itemized selection; each row may carry the saved booking-time `price_egp` snapshot (null for legacy rows).' } }
+        service: { type: [string, 'null'] }
+        service_l10n: { type: object, additionalProperties: { type: [string, 'null'] } }
+        status: { type: string, enum: [pending, confirmed, cancelled, completed] }
+        full_name: { type: string }
+        phone: { type: string }
+        email: { type: [string, 'null'] }
+        notes: { type: [string, 'null'] }
+        appointment_date: { type: string, format: date }
+        appointment_time: { type: string }
+        starts_at: { type: [string, 'null'], format: date-time }
+        ends_at: { type: [string, 'null'], format: date-time }
+        duration_minutes: { type: [integer, 'null'] }
+        buffer_minutes: { type: [integer, 'null'] }
+        # Issue #86: immutable booking-time price snapshots. The total is the
+        # confirmed visit amount; per-service snapshots ride inside each
+        # `services` row as `price_egp` (legacy unpriced visits stay null in
+        # both — the gateway never re-quotes current catalog prices).
+        total_price_egp: { type: [number, 'null'], minimum: 0, description: Saved booking-time visit total in EGP; null only for legacy unpriced visits. }
+        needs_reconciliation: { type: boolean }
+        created_at: { type: string, format: date-time }
+    StaffAppointmentRosterResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [items, total, limit, offset]
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/StaffAppointment' } }
+            total: { type: integer, minimum: 0 }
+            limit: { type: integer, minimum: 1, maximum: 100 }
+            offset: { type: integer, minimum: 0 }
+    StaffAppointmentCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [patient_id, doctor, services, start]
+      properties:
+        patient_id: { type: string, format: uuid }
+        doctor: { type: string, maxLength: 100 }
+        services: { type: array, minItems: 1, maxItems: 10, items: { type: string, maxLength: 100 } }
+        start: { type: string, format: date-time }
+        full_name: { type: [string, 'null'], minLength: 2, maxLength: 200 }
+        phone: { type: [string, 'null'], minLength: 10, maxLength: 32, pattern: '^\+?[0-9][0-9\s().-]*$' }
+        email: { type: [string, 'null'], maxLength: 200, format: email }
+    StaffAppointmentCreatedResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [appointment]
+          properties:
+            appointment:
+              type: object
+              required: [id, booking_reference]
+              properties:
+                id: { type: string, format: uuid }
+                booking_reference: { type: string }
+    StaffAppointmentRescheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [start]
+      properties:
+        start: { type: string, format: date-time }
+    StaffAppointmentRescheduleResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [appointment, rescheduled]
+          properties:
+            appointment:
+              type: object
+              required: [id, starts_at]
+              properties:
+                id: { type: string, format: uuid }
+                starts_at: { type: string, format: date-time }
+            rescheduled: { type: boolean, const: true }
+    StaffAppointmentCancelResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [cancelled]
+          properties:
+            cancelled: { type: boolean, const: true }
+    StaffAppointmentStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [confirmed, cancelled, completed] }
+    StaffAppointmentStatusResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [appointment]
+          properties:
+            appointment:
+              type: object
+              required: [id, status]
+              properties:
+                id: { type: string, format: uuid }
+                status: { type: string, enum: [confirmed, cancelled, completed] }
+    ErrorResponse:
+      type: object
+      required: [ok, code]
+      properties:
+        ok: { const: false }
+        code:
+          type: string
+          enum:
+            - method_not_allowed
+            - request_uri_too_large
+            - not_found
+            - invalid_input
+            - unknown_query_parameter
+            - invalid_date_format
+            - invalid_date_range
+            - too_many_services
+            - out_of_range
+            - unavailable
+            - not_offered
+            - no_duration
+            - duplicate_service
+            - not_published
+            - too_many_requests
+            - backend_not_configured
+            - error
+            - invalid_content_type
+            - payload_too_large
+            - unknown_field
+            - missing_idempotency_key
+            - invalid_idempotency_key
+            - idempotency_key_reuse
+            - invalid_name
+            - invalid_phone
+            - invalid_email
+            - misaligned
+            - too_soon
+            - conflict
+            - closed
+            - outside_hours
+            - cutoff
+            - not_configured
+    Service:
+      type: object
+      required: [slug, name_ar, name_en]
+      properties:
+        slug: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,63}$' }
+        name_ar: { type: string }
+        name_en: { type: string }
+        description_ar: { type: string }
+        description_en: { type: string }
+        duration_minutes: { type: [integer, 'null'], description: Explicit when bookable online }
+        buffer_minutes: { type: [integer, 'null'] }
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Base EGP price. `null` = unset (the service is not bookable self-service until the clinic configures it); `0` = free — unset and free are never conflated.
+        pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+        icon: { type: [string, 'null'] }
+        image_url: { type: [string, 'null'] }
+    ServiceListResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Service' }
+    DoctorServiceSummary:
+      type: object
+      required: [slug]
+      properties:
+        slug: { type: string }
+        name_ar: { type: string }
+        name_en: { type: string }
+        icon: { type: [string, 'null'] }
+        duration_minutes: { type: [integer, 'null'] }
+        pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
+        price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: Effective EGP price for THIS doctor (`price_egp` doctor override, else the service base). `null` = unset — never bookable self-service; `0` = free.
+    Doctor:
+      type: object
+      required: [slug, name_ar, name_en, services]
+      properties:
+        slug: { $ref: '#/components/schemas/DoctorSlug' }
+        name_ar: { type: string }
+        name_en: { type: string }
+        specialty_ar: { type: string }
+        specialty_en: { type: string }
+        bio_ar: { type: string }
+        bio_en: { type: string }
+        years_experience: { type: [integer, 'null'], minimum: 0 }
+        image_url: { type: [string, 'null'] }
+        services:
+          type: array
+          items: { $ref: '#/components/schemas/DoctorServiceSummary' }
+    DoctorSlug:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9-]{0,127}$'
+      example: dr-mariam-ahmed
+    ServicesCsv:
+      type: string
+      example: teeth-cleaning
+    IsoDate:
+      type: string
+      format: date
+      pattern: '^\d{4}-\d{2}-\d{2}$'
+      example: '2026-11-05'
+    DoctorListResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Doctor' }
+    DoctorResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data: { $ref: '#/components/schemas/Doctor' }
+    Clinic:
+      type: object
+      required: [name, name_en, phone]
+      properties:
+        name: { type: string }
+        name_en: { type: string }
+        tagline: { type: string }
+        tagline_en: { type: string }
+        phone: { type: string }
+        whatsapp: { type: string }
+        email: { type: string }
+        address: { type: string }
+        address_en: { type: string }
+        map_embed_url: { type: [string, 'null'] }
+        working_hours:
+          type: array
+          items:
+            type: object
+            properties:
+              day: { type: string }
+              dayEn: { type: string }
+              time: { type: string }
+              timeEn: { type: string }
+        socials:
+          type: object
+          properties:
+            facebook_url: { type: string }
+            instagram_url: { type: string }
+            twitter_url: { type: string }
+            youtube_url: { type: string }
+    ClinicResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data: { $ref: '#/components/schemas/Clinic' }
+    Faq:
+      type: object
+      required: [question_en, answer_en]
+      properties:
+        question_ar: { type: string }
+        question_en: { type: string }
+        answer_ar: { type: string }
+        answer_en: { type: string }
+        display_order: { type: integer, minimum: 0 }
+    FaqListResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Faq' }
+    AvailabilityDay:
+      type: object
+      required: [date, code, slots]
+      properties:
+        date: { $ref: '#/components/schemas/IsoDate' }
+        code:
+          type: [string, 'null']
+          enum: [closed, no_slots, out_of_range, null]
+          description: Why this date offers no bookable start; null = slots exist.
+        slots:
+          type: array
+          items:
+            type: object
+            required: [start, label]
+            properties:
+              start:
+                type: string
+                description: Slot start instant in UTC ISO 8601 (Z suffix).
+                example: '2026-11-05T08:15:00Z'
+              label:
+                type: string
+                description: Africa/Cairo wall-clock label (HH24:MI).
+                example: '10:15'
+    AvailabilityResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: object
+          required: [doctor, services, from, to, days]
+          properties:
+            doctor: { $ref: '#/components/schemas/DoctorSlug' }
+            services:
+              type: array
+              items: { type: string }
+            from: { $ref: '#/components/schemas/IsoDate' }
+            to: { $ref: '#/components/schemas/IsoDate' }
+            days:
+              type: array
+              items: { $ref: '#/components/schemas/AvailabilityDay' }
+    PatientBookingRequest:
+      type: object
+      additionalProperties: false
+      required: [doctor, services, start, full_name, phone]
+      properties:
+        doctor: { $ref: '#/components/schemas/DoctorSlug' }
+        services:
+          type: array
+          minItems: 1
+          maxItems: 6
+          items: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,63}$' }
+        start: { type: string, format: date-time }
+        full_name: { type: string, minLength: 2, maxLength: 200 }
+        phone: { type: string, minLength: 10, maxLength: 32, pattern: '^\+?[0-9][0-9\s().-]*$' }
+        email: { type: [string, 'null'], maxLength: 200, format: email }
+        notes: { type: [string, 'null'], maxLength: 1000 }
+        total_price_egp:
+          type: [number, 'null']
+          minimum: 0
+          description: The accepted quote total the patient confirmed. The server atomically revalidates it under the same doctor lock; a changed amount answers `409 price_changed` with the fresh quote and never books.
+    PatientBookingResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: object
+          required: [booking_reference, replayed]
+          properties:
+            booking_reference:
+              type: string
+              pattern: '^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$'
+            replayed: { type: boolean }
+            total_price_egp:
+              type: number
+              minimum: 0
+              description: Confirmed visit total in EGP (immutable price snapshots).
+    SelfServiceTokenRequest:
+      type: object
+      additionalProperties: false
+      oneOf:
+        - required: [token]
+        - required: [session_token]
+      description: Exactly one credential per request — the long-lived link token (unchanged) or the session token from the confirm endpoint (15-minute inactivity window, renewed by every successful use); sending both or neither is a client error.
+      properties:
+        token:
+          type: string
+          minLength: 16
+          maxLength: 200
+          description: The long-lived self-service token delivered in the WhatsApp confirmation link.
+        session_token:
+          type: string
+          minLength: 16
+          maxLength: 200
+          description: The session credential minted by the verification confirm endpoint; it stays valid for 15 minutes from the most recent successful use (a successful lookup or reschedule renews it) and its power is scoped to its one appointment. A cancelled appointment ends the session immediately.
+    VerificationCodeRequest:
+      type: object
+      additionalProperties: false
+      required: [booking_reference]
+      properties:
+        booking_reference:
+          type: string
+          pattern: '^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$'
+          description: The readable Booking ID printed in the booking confirmation.
+    VerificationCodeResponse:
+      type: object
+      required: [status, expires_in_seconds]
+      properties:
+        status:
+          type: string
+          const: sent_if_found
+          description: Identical for confirmed, non-confirmed, unknown, and throttled requests.
+        expires_in_seconds: { type: integer, const: 600 }
+    VerificationConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [booking_reference, code]
+      properties:
+        booking_reference:
+          type: string
+          pattern: '^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$'
+          description: The readable Booking ID printed in the booking confirmation.
+        code:
+          type: string
+          pattern: '^\d{6}$'
+          description: The 6-digit code delivered to the booking's registered phone.
+    VerificationConfirmResponse:
+      type: object
+      required: [session_token, expires_in_seconds]
+      properties:
+        session_token:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: A credential for exactly this appointment, accepted by lookup, reschedule, and cancel; it stays valid for 15 minutes from the most recent successful use (renewed by each successful lookup or reschedule) and ends immediately on a successful cancel.
+        expires_in_seconds:
+          type: integer
+          const: 900
+          description: The inactivity window in seconds — the session stays valid 15 minutes from the most recent successful use, not 15 minutes from this exchange.
+    VerificationConfirmError:
+      type: object
+      required: [error, attempts_left]
+      properties:
+        error:
+          type: string
+          const: invalid_or_expired_code
+          description: Identical for wrong, expired, consumed, and locked-out codes, and for unknown references.
+        attempts_left:
+          type: integer
+          minimum: 0
+          maximum: 3
+          description: Remaining wrong attempts before the 15-minute lockout; 0 during a lockout. For a live booking this counts down across attempts; an unknown reference always answers the full fresh budget (3), so the count itself must not be read as an existence oracle.
+    RescheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [start]
+      oneOf:
+        - required: [token]
+        - required: [session_token]
+      description: Exactly one credential per request alongside the new start — the link token or the session token (15-minute inactivity window, renewed by every successful use); sending both or neither is a client error.
+      properties:
+        token:
+          type: string
+          minLength: 16
+          maxLength: 200
+          description: The long-lived self-service token delivered in the WhatsApp confirmation link.
+        session_token:
+          type: string
+          minLength: 16
+          maxLength: 200
+          description: The session credential minted by the verification confirm endpoint; a successful reschedule renews its 15-minute inactivity window, a failed attempt never does.
+        start: { type: string, format: date-time }
+    SelfServiceLookupResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: object
+          required: [appointment]
+          properties:
+            appointment:
+              type: object
+              additionalProperties: true
+              description: Allowlisted appointment fields; excludes appointment UUID, contact details, notes, and token.
+    ActionResponse:
+      type: object
+      required: [ok, code, data]
+      properties:
+        ok: { const: true }
+        code: { const: null }
+        data:
+          type: object
+          additionalProperties: { const: true }

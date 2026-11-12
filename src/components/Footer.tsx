@@ -12,7 +12,7 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { clinicInfo, navLinks, whatsappLink, phoneLink } from '../data/clinic';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 export default function Footer() {
   const { language } = useLanguage();
@@ -24,9 +24,9 @@ export default function Footer() {
           <div className="lg:col-span-1">
             <div className="flex items-center gap-2 mb-4">
               <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-primary-500 to-primary-700 flex items-center justify-center text-white font-display font-bold text-lg">
-                {bilingual(language, 'ق', 'C')}
+                {bilingual(language, 'ب', 'P')}
               </div>
-              <span className="font-display font-bold text-xl text-white">{bilingual(language, 'ابتسامة القاهرة', 'Cairo Smile')}</span>
+              <span className="font-display font-bold text-xl text-white">{bilingual(language, 'بيور سمايل', 'Pure Smile')}</span>
             </div>
             <p className="text-sm leading-relaxed text-neutral-400 mb-6">
               {english ? `${clinicInfo.taglineEn}. We provide compassionate dental care for the whole family in a welcoming environment.` : `${clinicInfo.tagline}. نقدم رعاية متكاملة لأسنان الأسرة بأحدث الأساليب وفي أجواء مريحة.`}

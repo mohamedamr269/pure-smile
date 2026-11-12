@@ -11,37 +11,33 @@ import {
   MessageCircle,
   Phone,
 } from 'lucide-react';
-import { useLanguage } from '../lib/language';
-import { supabase } from '../lib/supabase';
+import { useLanguage } from '../lib/language-context';
+import { supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
 import { openVoiceCall, voiceCallCopy } from '../lib/voiceCall';
 
-type SpeechRecognitionResult = { transcript: string };
-type SpeechRecognitionEvent = { results: ArrayLike<ArrayLike<SpeechRecognitionResult>> };
-type SpeechRecognitionLike = {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  onresult: ((event: SpeechRecognitionEvent) => void) | null;
-  onerror: (() => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-};
-type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+const MAX_TEXT_LENGTH = 2_000;
+const MAX_MEDIA_BYTES = 2 * 1024 * 1024;
+const MAX_PROVIDER_MEDIA_BYTES = 10_000_000;
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_AUDIO_TYPES = new Set(['audio/webm', 'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg']);
 
-declare global {
-  interface Window {
-    SpeechRecognition?: SpeechRecognitionConstructor;
-    webkitSpeechRecognition?: SpeechRecognitionConstructor;
+function loadChatSessionId(): string | null {
+  try {
+    const value = sessionStorage.getItem('pure-smile-chat-session');
+    return value && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+      ? value
+      : null;
+  } catch {
+    return null;
   }
 }
 
 type Message = {
   id: string;
   sender: 'user' | 'bot';
-  type: 'text' | 'image' | 'voice';
+  type: 'text' | 'image' | 'voice' | 'media';
   content: string;
+  mediaType?: string;
   duration?: number;
   timestamp: number;
 };
@@ -106,25 +102,28 @@ export default function ChatWidget() {
   }]);
   const [input, setInput] = useState('');
   const [isRecording, setIsRecording] = useState(false);
+  const [recordingTime, setRecordingTime] = useState(0);
   const [typing, setTyping] = useState(false);
-  const [speechError, setSpeechError] = useState('');
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotification, setShowNotification] = useState(true);
+  const [sessionId, setSessionId] = useState<string | null>(loadChatSessionId);
   // Issue #135: the chat entry offers an explicit choice — continue the
   // written conversation on-site, or start a voice call with Milo, which
   // opens the ElevenLabs Talk To agent in a separate tab. Sending any
   // written message settles the choice as written chat.
   const [entryChoice, setEntryChoice] = useState<'undecided' | 'written'>('undecided');
   const entryCopy = voiceCallCopy[isArabic ? 'ar' : 'en'];
+  const sendingRef = useRef(false);
+  const mediaObjectUrlsRef = useRef(new Set<string>());
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const replyAudioRef = useRef<HTMLAudioElement | null>(null);
+  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
 
   const scrollToBottom = useCallback(() => {
-    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    messagesEndRef.current?.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth' });
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, []);
 
   useEffect(() => {
@@ -144,156 +143,226 @@ export default function ChatWidget() {
     setMessages((prev) => [...prev, msg]);
   };
 
-  const sendTextMessage = (value = input) => {
-    const text = value.trim();
-    if (!text) return;
+  const sendChatMessage = async (type: Message['type'], content: string, durationSeconds?: number) => {
+    if (sendingRef.current) return;
+    const cleanContent = type === 'text' ? content.trim() : content;
+    if (!cleanContent || (type === 'text' && cleanContent.length > MAX_TEXT_LENGTH)) {
+      addMessage({
+        id: crypto.randomUUID(), sender: 'bot', type: 'text',
+        content: isArabic ? 'الرسالة النصية طويلة جدًا. الحد الأقصى 2000 حرف.' : 'That message is too long. Please keep it under 2,000 characters.',
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    sendingRef.current = true;
+    const messageId = crypto.randomUUID();
     const userMsg: Message = {
-      id: `u-${Date.now()}`,
+      id: messageId,
       sender: 'user',
-      type: 'text',
-      content: text,
+      type,
+      content: cleanContent,
+      duration: durationSeconds,
       timestamp: Date.now(),
     };
     addMessage(userMsg);
-    if (value === input) setInput('');
     setEntryChoice('written');
     setTyping(true);
-    setTimeout(() => {
-      const response = getBotResponse(text);
-      const botMsg: Message = {
-        id: `b-${Date.now()}`,
+    try {
+      let replyType: Message['type'] = 'text';
+      let replyContent = '';
+      let replyMediaType: string | undefined;
+      let replyMessageId: string = crypto.randomUUID();
+      if (supabase && supabaseUrl && supabaseAnonKey) {
+        const response = await fetch(`${supabaseUrl.replace(/\/+$/, '')}/functions/v1/chat-webhook`, {
+          method: 'POST',
+          headers: {
+            apikey: supabaseAnonKey,
+            Authorization: `Bearer ${supabaseAnonKey}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/plain, audio/*, image/*, video/*',
+          },
+          body: JSON.stringify({
+            session_id: sessionId,
+            message_id: messageId,
+            type,
+            content: cleanContent,
+            ...(type === 'voice' && durationSeconds ? { duration_seconds: durationSeconds } : {}),
+          }),
+        });
+        if (!response.ok) throw new Error('Chat request failed');
+
+        const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() ?? '';
+        const mediaType = /^(audio|image|video)\/[a-z0-9][a-z0-9.+-]{0,63}$/.test(contentType)
+          && contentType !== 'image/svg+xml'
+          ? contentType
+          : null;
+        replyMessageId = response.headers.get('x-chat-reply-message-id') || replyMessageId;
+        const responseSessionId = response.headers.get('x-chat-session-id');
+        if (responseSessionId && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(responseSessionId)) {
+          setSessionId(responseSessionId);
+          try { sessionStorage.setItem('pure-smile-chat-session', responseSessionId); } catch { /* session remains in memory */ }
+        }
+
+        if (mediaType) {
+          const blob = await response.blob();
+          if (blob.size === 0 || blob.size > MAX_PROVIDER_MEDIA_BYTES) {
+            throw new Error('Invalid media reply');
+          }
+          replyType = 'media';
+          replyMediaType = mediaType;
+          replyContent = URL.createObjectURL(new Blob([blob], { type: mediaType }));
+          mediaObjectUrlsRef.current.add(replyContent);
+        } else if (contentType === 'application/json' || contentType.endsWith('+json')) {
+          const fallbackResponse = response.clone();
+          let data: unknown;
+          let parsedJson = true;
+          try {
+            data = await response.json();
+          } catch {
+            const fallbackText = await fallbackResponse.text();
+            if (!fallbackText.trim() || fallbackText.length > 4_000) throw new Error('Chat request failed');
+            replyContent = fallbackText;
+            parsedJson = false;
+          }
+          if (parsedJson) {
+            if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Chat request failed');
+            const result = data as { ok?: unknown; reply?: unknown; reply_message_id?: unknown; session_id?: unknown };
+            if (result.ok !== true || typeof result.reply !== 'string') throw new Error('Chat request failed');
+            replyContent = result.reply;
+            replyMessageId = typeof result.reply_message_id === 'string' ? result.reply_message_id : replyMessageId;
+            if (typeof result.session_id === 'string') {
+              setSessionId(result.session_id);
+              try { sessionStorage.setItem('pure-smile-chat-session', result.session_id); } catch { /* session remains in memory */ }
+            }
+          }
+        } else {
+          replyContent = await response.text();
+          if (!replyContent.trim() || replyContent.length > 4_000) throw new Error('Invalid text reply');
+        }
+      } else {
+        replyContent = type === 'text'
+          ? getBotResponse(cleanContent)
+          : isArabic
+            ? 'استقبلنا رسالتك. يمكنك التواصل مع العيادة إذا احتجت مساعدة إضافية.'
+            : 'We received your message. Please contact the clinic if you need more help.';
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      addMessage({
+        id: replyMessageId,
+        sender: 'bot',
+        type: replyType,
+        content: replyContent,
+        ...(replyMediaType ? { mediaType: replyMediaType } : {}),
+        timestamp: Date.now(),
+      });
+      if (!isOpen) setUnreadCount((count) => count + 1);
+    } catch {
+      addMessage({
+        id: crypto.randomUUID(),
         sender: 'bot',
         type: 'text',
-        content: response,
+        content: isArabic
+          ? 'تعذر إرسال الرسالة الآن. حاول مرة أخرى بعد قليل.'
+          : 'Your message could not be sent. Please try again in a moment.',
         timestamp: Date.now(),
-      };
-      addMessage(botMsg);
+      });
+    } finally {
+      sendingRef.current = false;
       setTyping(false);
-      void speakReply(response);
-      if (!isOpen) setUnreadCount((c) => c + 1);
-    }, 1200);
-  };
-
-  const speakReply = async (text: string) => {
-    if (!supabase) return;
-    try {
-      const { data, error } = await supabase.functions.invoke('clinic-speech', { body: { text } });
-      if (error) throw error;
-      if (!(data instanceof Blob) || data.size === 0 || !data.type.startsWith('audio/')) {
-        throw new Error('Speech response did not contain audio');
-      }
-      const audioUrl = URL.createObjectURL(data);
-      if (replyAudioRef.current) {
-        replyAudioRef.current.pause();
-        URL.revokeObjectURL(replyAudioRef.current.src);
-      }
-      const audio = new Audio(audioUrl);
-      replyAudioRef.current = audio;
-      audio.onended = () => URL.revokeObjectURL(audioUrl);
-      audio.onerror = () => {
-        URL.revokeObjectURL(audioUrl);
-        setSpeechError(isArabic ? 'تعذّر تشغيل الرد الصوتي. يمكنك متابعة المحادثة بالكتابة.' : 'Voice playback is unavailable. You can continue chatting by text.');
-      };
-      await audio.play();
-    } catch {
-      setSpeechError(isArabic ? 'تعذّر تشغيل الرد الصوتي. يمكنك متابعة المحادثة بالكتابة.' : 'Voice playback is unavailable. You can continue chatting by text.');
     }
   };
 
+  const sendTextMessage = () => {
+    const text = input.trim();
+    if (!text) return;
+    setInput('');
+    void sendChatMessage('text', text);
+  };
+
   const handleQuickReply = (action: string) => {
-    setEntryChoice('written');
-    const userMsg: Message = {
-      id: `u-${Date.now()}`,
-      sender: 'user',
-      type: 'text',
-      content: quickReplies.find((q) => q.action === action)?.label ?? action,
-      timestamp: Date.now(),
-    };
-    addMessage(userMsg);
-    setTyping(true);
-    setTimeout(() => {
-      const botMsg: Message = {
-        id: `b-${Date.now()}`,
-        sender: 'bot',
-        type: 'text',
-        content: botResponses[action] ?? botResponses.default,
-        timestamp: Date.now(),
-      };
-      addMessage(botMsg);
-      setTyping(false);
-      void speakReply(botMsg.content);
-    }, 1000);
+    void sendChatMessage('text', quickReplies.find((reply) => reply.action === action)?.label ?? action);
   };
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!ALLOWED_IMAGE_TYPES.has(file.type) || file.size > MAX_MEDIA_BYTES) {
+      addMessage({
+        id: crypto.randomUUID(), sender: 'bot', type: 'text',
+        content: isArabic ? 'ارفع صورة JPG أو PNG أو WebP لا يتجاوز حجمها 2 ميجابايت.' : 'Upload a JPG, PNG, or WebP image smaller than 2 MB.',
+        timestamp: Date.now(),
+      });
+      e.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
-      const userMsg: Message = {
-        id: `u-${Date.now()}`,
-        sender: 'user',
-        type: 'image',
-        content: reader.result as string,
-        timestamp: Date.now(),
-      };
-      addMessage(userMsg);
-      setTyping(true);
-      setTimeout(() => {
-        const botMsg: Message = {
-          id: `b-${Date.now()}`,
-          sender: 'bot',
-          type: 'text',
-          content: "Thanks for sharing that image! I can see you've uploaded a photo. For a proper assessment, our doctors would need to examine you in person. Would you like to book a consultation so they can take a closer look?",
-          timestamp: Date.now(),
-        };
-        addMessage(botMsg);
-        setTyping(false);
-      }, 1500);
+      if (typeof reader.result === 'string') void sendChatMessage('image', reader.result);
     };
+    reader.onerror = () => addMessage({
+      id: crypto.randomUUID(), sender: 'bot', type: 'text',
+      content: isArabic ? 'تعذر قراءة الصورة. حاول رفعها مرة أخرى.' : 'The image could not be read. Please upload it again.',
+      timestamp: Date.now(),
+    });
     reader.readAsDataURL(file);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  const startRecording = () => {
+  const startRecording = async () => {
     try {
-      const SpeechRecognitionAPI = window.SpeechRecognition ?? window.webkitSpeechRecognition;
-      if (!SpeechRecognitionAPI) {
-        setSpeechError(isArabic ? 'الإملاء الصوتي غير مدعوم في هذا المتصفح. يمكنك الكتابة بدلًا من ذلك.' : 'Speech recognition is not supported by this browser. You can type instead.');
-        return;
-      }
-      setSpeechError('');
-      const recognition = new SpeechRecognitionAPI();
-      recognition.lang = isArabic ? 'ar-EG' : 'en-US';
-      recognition.interimResults = false;
-      recognition.continuous = false;
-      recognition.onresult = (event) => {
-        const transcript = event.results[0]?.[0]?.transcript?.trim();
-        if (transcript) sendTextMessage(transcript);
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioChunksRef.current.push(e.data);
       };
-      recognition.onerror = () => {
-        setSpeechError(isArabic ? 'لم نتمكن من فهم الصوت. حاول مرة أخرى أو اكتب رسالتك.' : 'We could not recognize that speech. Try again or type your message.');
+      recorder.onstop = () => {
+        const audioType = (recorder.mimeType || 'audio/webm').split(';', 1)[0];
+        const blob = new Blob(audioChunksRef.current, { type: audioType });
+        stream.getTracks().forEach((track) => track.stop());
+        if (!ALLOWED_AUDIO_TYPES.has(blob.type) || blob.size > MAX_MEDIA_BYTES) {
+          addMessage({
+            id: crypto.randomUUID(), sender: 'bot', type: 'text',
+            content: isArabic ? 'التسجيل الصوتي غير مدعوم أو أكبر من 2 ميجابايت.' : 'That audio format is not supported or the recording is larger than 2 MB.',
+            timestamp: Date.now(),
+          });
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') void sendChatMessage('voice', reader.result, recordingTime);
+        };
+        reader.onerror = () => addMessage({
+          id: crypto.randomUUID(), sender: 'bot', type: 'text',
+          content: isArabic ? 'تعذر قراءة التسجيل. حاول مرة أخرى.' : 'The recording could not be read. Please try again.',
+          timestamp: Date.now(),
+        });
+        reader.readAsDataURL(blob);
       };
-      recognition.onend = () => setIsRecording(false);
-      recognitionRef.current = recognition;
-      recognition.start();
+      recorder.start();
+      mediaRecorderRef.current = recorder;
       setIsRecording(true);
+      setRecordingTime(0);
+      recordingTimerRef.current = setInterval(() => {
+        setRecordingTime((t) => t + 1);
+      }, 1000);
     } catch {
       setIsRecording(false);
-      setSpeechError(isArabic ? 'تعذّر بدء الإملاء الصوتي. تحقق من إذن الميكروفون.' : 'Could not start speech recognition. Check microphone permission.');
     }
   };
 
   const stopRecording = () => {
-    recognitionRef.current?.stop();
+    mediaRecorderRef.current?.stop();
     setIsRecording(false);
+    if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
   };
 
   useEffect(() => {
+    const mediaObjectUrls = mediaObjectUrlsRef.current;
     return () => {
-      recognitionRef.current?.abort();
-      replyAudioRef.current?.pause();
-      if (replyAudioRef.current) URL.revokeObjectURL(replyAudioRef.current.src);
+      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+      for (const objectUrl of mediaObjectUrls) URL.revokeObjectURL(objectUrl);
+      mediaObjectUrls.clear();
     };
   }, []);
 
@@ -322,23 +391,18 @@ export default function ChatWidget() {
         <button
           onClick={() => setIsOpen(!isOpen)}
           className="relative w-16 h-16 rounded-full bg-gradient-to-br from-primary-500 to-primary-700 flex items-center justify-center shadow-2xl shadow-primary-600/30 hover:scale-105 transition-all duration-300 group"
-          aria-label={isArabic ? 'افتح المساعد' : 'Open chat assistant'}
+          aria-label={isArabic ? 'افتح مساعد بيور سمايل' : 'Open Pure Smile chat assistant'}
         >
-          {/* Simple clinic-branded chat icon */}
+          {/* Launcher artwork: the clinic's supplied Pure Smile icon asset.
+              Used only here — never as the site logo. */}
           {isOpen ? (
             <X className="w-7 h-7 text-white" />
           ) : (
-            <svg viewBox="0 0 48 48" aria-hidden="true" className="w-10 h-10 group-hover:scale-105 transition-transform">
-              <path d="M24 7v4" stroke="white" strokeWidth="2.5" strokeLinecap="round" />
-              <circle cx="24" cy="6" r="2.5" fill="#B8F2E6" />
-              <rect x="10" y="12" width="28" height="25" rx="10" fill="white" />
-              <circle cx="19" cy="23" r="2.1" fill="#087FB8" />
-              <circle cx="29" cy="23" r="2.1" fill="#087FB8" />
-              <path d="M19 29c1.3 1.7 3 2.5 5 2.5s3.7-.8 5-2.5" fill="none" stroke="#087FB8" strokeWidth="2" strokeLinecap="round" />
-              <path d="M9 21H6m36 0h-3" stroke="white" strokeWidth="2" strokeLinecap="round" />
-              <circle cx="6" cy="21" r="1.5" fill="#B8F2E6" />
-              <circle cx="42" cy="21" r="1.5" fill="#B8F2E6" />
-            </svg>
+            <img
+              src="/pure-smile-chatbot-icon.jpeg"
+              alt=""
+              className="w-14 h-14 rounded-full object-cover group-hover:scale-105 transition-transform"
+            />
           )}
 
           {/* Pulsing ring */}
@@ -433,6 +497,7 @@ export default function ChatWidget() {
                   <button
                     key={qr.action}
                     onClick={() => handleQuickReply(qr.action)}
+                    disabled={typing}
                     className="flex items-center gap-2 px-4 py-2.5 bg-white border border-primary-100 rounded-xl text-sm font-medium text-primary-700 hover:bg-primary-50 hover:border-primary-300 transition-all duration-200 text-left shadow-sm"
                   >
                     <qr.icon className="w-4 h-4 text-primary-500" />
@@ -450,10 +515,10 @@ export default function ChatWidget() {
             <div className="px-4 py-3 bg-red-50 border-t border-red-100 flex items-center gap-3">
               <div className="flex items-center gap-2 flex-1">
                 <span className="w-3 h-3 bg-red-500 rounded-full animate-pulse" />
-                <span className="text-sm font-medium text-red-700">{isArabic ? 'جارٍ الاستماع...' : 'Listening...'}</span>
+                <span className="text-sm font-medium text-red-700">Recording... {formatTime(recordingTime)}</span>
               </div>
               <button onClick={stopRecording} className="px-4 py-1.5 bg-red-500 text-white text-sm font-semibold rounded-lg hover:bg-red-600 transition-colors">
-                {isArabic ? 'إيقاف' : 'Stop'}
+                Stop & Send
               </button>
             </div>
           )}
@@ -464,12 +529,13 @@ export default function ChatWidget() {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/jpeg,image/png,image/webp"
                 onChange={handleImageUpload}
                 className="hidden"
               />
               <button
                 onClick={() => fileInputRef.current?.click()}
+                disabled={typing}
                 className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
                 aria-label="Upload image"
               >
@@ -477,6 +543,7 @@ export default function ChatWidget() {
               </button>
               <button
                 onClick={startRecording}
+                disabled={typing}
                 className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
                 aria-label="Record voice message"
               >
@@ -484,15 +551,17 @@ export default function ChatWidget() {
               </button>
               <input
                 type="text"
+                maxLength={MAX_TEXT_LENGTH}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && sendTextMessage()}
+                disabled={typing}
                 placeholder="Type a message..."
                 className="flex-1 px-3 py-2 text-sm rounded-full bg-neutral-100 border-0 focus:outline-none focus:ring-2 focus:ring-primary-300 transition-all"
               />
               <button
-                onClick={() => sendTextMessage()}
-                disabled={!input.trim()}
+                onClick={sendTextMessage}
+                disabled={!input.trim() || typing}
                 className="w-9 h-9 rounded-full bg-primary-600 text-white flex items-center justify-center hover:bg-primary-700 transition-all flex-shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
                 aria-label="Send message"
               >
@@ -500,20 +569,22 @@ export default function ChatWidget() {
               </button>
             </div>
           )}
-          {speechError && (
-            <p role="status" className="px-4 py-2 text-xs text-amber-800 bg-amber-50 border-t border-amber-100">
-              {speechError}
-            </p>
-          )}
         </div>
       )}
     </>
   );
 }
 
+function formatTime(seconds: number) {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
 function MessageBubble({ message }: { message: Message }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
+  const [audioDuration, setAudioDuration] = useState(message.duration ?? 0);
 
   const isUser = message.sender === 'user';
 
@@ -523,8 +594,7 @@ function MessageBubble({ message }: { message: Message }) {
       audioRef.current.pause();
       setPlaying(false);
     } else {
-      audioRef.current.play();
-      setPlaying(true);
+      void audioRef.current.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
     }
   };
 
@@ -556,7 +626,7 @@ function MessageBubble({ message }: { message: Message }) {
           </div>
         )}
 
-        {message.type === 'voice' && (
+        {(message.type === 'voice' || (message.type === 'media' && message.mediaType?.startsWith('audio/'))) && (
           <div
             className={`flex items-center gap-2 px-4 py-3 shadow-sm ${
               isUser
@@ -581,14 +651,32 @@ function MessageBubble({ message }: { message: Message }) {
               ))}
             </div>
             <span className={`text-xs ${isUser ? 'text-primary-100' : 'text-neutral-400'}`}>
-              {message.duration ? `${Math.floor(message.duration / 60)}:${(message.duration % 60).toString().padStart(2, '0')}` : '0:00'}
+              {audioDuration ? formatTime(audioDuration) : 'Audio'}
             </span>
             <audio
               ref={audioRef}
               src={message.content}
+              preload="metadata"
+              onLoadedMetadata={() => {
+                if (!message.duration && Number.isFinite(audioRef.current?.duration)) {
+                  setAudioDuration(Math.round(audioRef.current?.duration ?? 0));
+                }
+              }}
               onEnded={() => setPlaying(false)}
               className="hidden"
             />
+          </div>
+        )}
+
+        {message.type === 'media' && message.mediaType?.startsWith('image/') && (
+          <div className="rounded-2xl overflow-hidden shadow-sm border border-neutral-100">
+            <img src={message.content} alt="Assistant attachment" className="max-w-full max-h-64 object-contain" />
+          </div>
+        )}
+
+        {message.type === 'media' && message.mediaType?.startsWith('video/') && (
+          <div className="rounded-2xl overflow-hidden shadow-sm border border-neutral-100">
+            <video src={message.content} controls preload="metadata" className="max-w-full max-h-64" aria-label="Assistant video reply" />
           </div>
         )}
 

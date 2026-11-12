@@ -11,31 +11,36 @@ import {
   ChevronRight,
   Clock,
   Phone,
-  Mail,
 } from 'lucide-react';
 import { doctors as staticDoctors, whatsappLink, clinicInfo } from '../data/clinic';
 import { isDemoMode } from '../lib/supabase';
 import PageHero from '../components/PageHero';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 import {
   fetchBookingCatalog,
+  fetchBookingPriceQuote,
   fetchSlots,
   bookAppointment,
-  sendConfirmationEmail,
+  sendBookingWebhook,
   cairoToday,
   addCairoDays,
   formatSlotLabel,
   bookingCodeMessage,
+  validatePatientContact,
   type Catalog,
+  type CatalogEntry,
   type SlotDay,
+  type PriceQuote,
 } from '../lib/onlineBooking';
 import { attemptBooking } from '../lib/bookingFlow';
+import { submitPublicWaitlistRequest } from '../lib/clinicOperations';
 
 type FormData = {
   doctor_slug: string;
   doctor_name: string;
-  service_slug: string;
-  service_name: string;
+  /** All selected offered services (issue #47): one contiguous visit. */
+  service_slugs: string[];
+  /** Total contiguous slot length: configured durations plus buffers. */
   duration_minutes: number;
   appointment_date: string;
   appointment_time: string;
@@ -44,13 +49,14 @@ type FormData = {
   phone: string;
   email: string;
   notes: string;
+  /** Accepted server quote total in EGP (issue #85). */
+  accepted_total_price_egp: number | null;
 };
 
 const emptyForm: FormData = {
   doctor_slug: '',
   doctor_name: '',
-  service_slug: '',
-  service_name: '',
+  service_slugs: [],
   duration_minutes: 0,
   appointment_date: '',
   appointment_time: '',
@@ -59,6 +65,7 @@ const emptyForm: FormData = {
   phone: '',
   email: '',
   notes: '',
+  accepted_total_price_egp: null,
 };
 
 export default function Booking() {
@@ -72,8 +79,19 @@ export default function Booking() {
   const [step, setStep] = useState(1);
   const [submitting, setSubmitting] = useState(false);
   const [success, setSuccess] = useState(false);
-  const [emailDelivered, setEmailDelivered] = useState<boolean | null>(null);
+  const [appointmentReference, setAppointmentReference] = useState<string | null>(null);
+  const [referenceCopied, setReferenceCopied] = useState(false);
+  const [webhookDelivered, setWebhookDelivered] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [waitlistSubmitting, setWaitlistSubmitting] = useState(false);
+  const [waitlistNotice, setWaitlistNotice] = useState<string | null>(null);
+
+  // Price quotes and effective pricing (issue #85)
+  const [priceQuote, setPriceQuote] = useState<PriceQuote | null>(null);
+  const [doctorPrices, setDoctorPrices] = useState<Record<string, number | null>>({});
+  const [, setQuoteLoading] = useState(false);
+  const [priceChangedWarning, setPriceChangedWarning] = useState(false);
+  const [confirmedPriceEgp, setConfirmedPriceEgp] = useState<number | null>(null);
 
   // Available slots
   const [slotsLoading, setSlotsLoading] = useState(false);
@@ -134,22 +152,65 @@ export default function Booking() {
     return catalog.services.filter((s) => eligibleSlugs.includes(s.slug));
   }, [form.doctor_slug, catalog]);
 
-  const update = (field: keyof FormData, value: string | number) => {
+  // The multi-service selection (issue #47): every service must be offered
+  // by the chosen doctor. The reserved interval equals the SUM of the
+  // selected services' configured durations and buffers, enforced by the
+  // server; the client only derives a display total from the public catalog.
+  const selectedServiceEntries = useMemo(() => {
+    const bySlug = new Map(catalog?.services.map((s) => [s.slug, s]));
+    return form.service_slugs
+      .map((slug) => bySlug.get(slug))
+      .filter((s): s is CatalogEntry => Boolean(s));
+  }, [catalog, form.service_slugs]);
+
+  const serviceNamesLabel = selectedServiceEntries
+    .map((s) => (english ? s.name_en : s.name_ar))
+    .join(bilingual(language, ' + ', ' + '));
+
+  const update = (field: keyof FormData, value: string | string[] | number) => {
     setForm((prev) => ({ ...prev, [field]: value }));
     setError(null);
   };
 
+  const requestWaitlist = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!form.doctor_slug || !form.service_slugs.length || !form.appointment_date) return;
+    const waitlistForm = event.currentTarget;
+    const elements = waitlistForm.elements;
+    const nameInput = elements.namedItem('waitlistName');
+    const phoneInput = elements.namedItem('waitlistPhone');
+    const emailInput = elements.namedItem('waitlistEmail');
+    setWaitlistSubmitting(true);
+    setWaitlistNotice(null);
+    const result = await submitPublicWaitlistRequest({
+      doctor: form.doctor_slug,
+      services: form.service_slugs,
+      fullName: (nameInput && 'value' in nameInput) ? String(nameInput.value).trim() : '',
+      phone: (phoneInput && 'value' in phoneInput) ? String(phoneInput.value).trim() : '',
+      email: (emailInput && 'value' in emailInput && emailInput.value) ? String(emailInput.value).trim() : null,
+      dateStart: form.appointment_date,
+      dateEnd: form.appointment_date,
+    });
+    setWaitlistSubmitting(false);
+    if (!result.ok) {
+      setWaitlistNotice(bilingual(language, 'تعذر إضافة طلب الانتظار. راجع الاسم ورقم الهاتف وحاول مرة أخرى.', 'Could not submit the waitlist request. Check the name and phone, then try again.'));
+      return;
+    }
+    setWaitlistNotice(bilingual(language, 'تم تسجيل طلبك لهذا التاريخ. هذا ليس حجزًا مؤكدًا؛ ستتواصل العيادة يدويًا إذا توفر موعد.', 'Your request was recorded for this date. It is not a confirmed booking; the clinic will contact you manually if a time opens.'));
+    waitlistForm.reset();
+  };
+
   // Fetch slots whenever date or selection changes
   const loadSlotsForDate = useCallback(
-    async (doctorSlug: string, serviceSlug: string, date: string) => {
-      if (!doctorSlug || !serviceSlug || !date) {
+    async (doctorSlug: string, serviceSlugs: string[], date: string) => {
+      if (!doctorSlug || serviceSlugs.length === 0 || !date) {
         setSlotsResult(null);
         return;
       }
       setSlotsLoading(true);
       setError(null);
       try {
-        const res = await fetchSlots(doctorSlug, serviceSlug, date);
+        const res = await fetchSlots(doctorSlug, serviceSlugs, date);
         setSlotsResult(res);
       } catch (err) {
         console.error('Error fetching slots:', err);
@@ -162,47 +223,95 @@ export default function Booking() {
   );
 
   useEffect(() => {
-    if (form.doctor_slug && form.service_slug && form.appointment_date) {
-      loadSlotsForDate(form.doctor_slug, form.service_slug, form.appointment_date);
+    if (form.doctor_slug && form.service_slugs.length && form.appointment_date) {
+      loadSlotsForDate(form.doctor_slug, form.service_slugs, form.appointment_date);
     } else {
       setSlotsResult(null);
     }
-  }, [form.doctor_slug, form.service_slug, form.appointment_date, loadSlotsForDate]);
+  }, [form.doctor_slug, form.service_slugs, form.appointment_date, loadSlotsForDate]);
 
-  const handleSelectDoctor = (doc: (typeof doctorsList)[0]) => {
+  const handleSelectDoctor = async (doc: (typeof doctorsList)[0]) => {
     const docName = english ? doc.name_en : doc.name_ar;
     setForm((prev) => ({
       ...prev,
       doctor_slug: doc.slug,
       doctor_name: docName,
-      service_slug: '',
-      service_name: '',
+      service_slugs: [],
       duration_minutes: 0,
       appointment_date: '',
       appointment_time: '',
       start: '',
+      accepted_total_price_egp: null,
     }));
+    setPriceQuote(null);
+    setPriceChangedWarning(false);
     setError(null);
+
+    // Fetch quote for all doctor's offered services to discover effective prices
+    const offeredSlugs = (catalog?.eligibility?.services_by_doctor[doc.slug] ?? []);
+    if (offeredSlugs.length > 0) {
+      try {
+        const quote = await fetchBookingPriceQuote(doc.slug, offeredSlugs);
+        if (quote.items) {
+          const map: Record<string, number | null> = {};
+          for (const item of quote.items) {
+            map[item.service] = item.price_egp;
+          }
+          setDoctorPrices(map);
+        }
+      } catch (e) {
+        console.error('Failed to fetch doctor service prices:', e);
+      }
+    } else {
+      setDoctorPrices({});
+    }
   };
 
-  const handleSelectService = (srv: (typeof offeredServices)[0]) => {
+  const handleToggleService = async (srv: (typeof offeredServices)[0]) => {
     if (
       srv.duration_minutes === null ||
       srv.duration_minutes <= 0 ||
       srv.buffer_minutes === null ||
       srv.buffer_minutes < 0
     ) return;
-    const srvName = english ? srv.name_en : srv.name_ar;
+
+    const slugs = form.service_slugs.includes(srv.slug)
+      ? form.service_slugs.filter((slug) => slug !== srv.slug)
+      : [...form.service_slugs, srv.slug];
+    const bySlug = new Map((catalog?.services ?? []).map((s) => [s.slug, s]));
+    const totalMinutes = slugs.reduce((sum, slug) => {
+      const entry = bySlug.get(slug);
+      return sum + (entry?.duration_minutes ?? 0) + (entry?.buffer_minutes ?? 0);
+    }, 0);
+
     setForm((prev) => ({
       ...prev,
-      service_slug: srv.slug,
-      service_name: srvName,
-      duration_minutes: srv.duration_minutes || 0,
+      service_slugs: slugs,
+      duration_minutes: slugs.length ? totalMinutes : 0,
       appointment_date: '',
       appointment_time: '',
       start: '',
+      accepted_total_price_egp: null,
     }));
+    setPriceChangedWarning(false);
     setError(null);
+
+    if (slugs.length > 0 && form.doctor_slug) {
+      setQuoteLoading(true);
+      try {
+        const quote = await fetchBookingPriceQuote(form.doctor_slug, slugs);
+        setPriceQuote(quote);
+        if (quote.total_price_egp !== null && quote.total_price_egp !== undefined) {
+          setForm((prev) => ({ ...prev, accepted_total_price_egp: quote.total_price_egp ?? null }));
+        }
+      } catch (e) {
+        console.error('Failed to fetch quote:', e);
+      } finally {
+        setQuoteLoading(false);
+      }
+    } else {
+      setPriceQuote(null);
+    }
   };
 
   const handleSelectSlot = (slot: { start: string; label: string }) => {
@@ -214,13 +323,36 @@ export default function Booking() {
     setError(null);
   };
 
-  const canProceedStep1 = Boolean(form.doctor_slug && form.service_slug && form.duration_minutes > 0);
+  const hasUnsetPrice = form.service_slugs.some(
+    (slug) => doctorPrices[slug] === null || (doctorPrices[slug] === undefined && catalog?.services.find((s) => s.slug === slug)?.price_egp === null),
+  );
+  const canProceedStep1 = Boolean(
+    form.doctor_slug &&
+    form.service_slugs.length > 0 &&
+    form.duration_minutes > 0 &&
+    !hasUnsetPrice &&
+    priceQuote?.total_price_egp !== null &&
+    priceQuote?.total_price_egp !== undefined,
+  );
   const canProceedStep2 = Boolean(form.appointment_date && form.start);
-  const canSubmit = Boolean(form.full_name.trim().length >= 2 && form.phone.trim().length >= 6);
+  const canSubmit = validatePatientContact({
+    fullName: form.full_name,
+    phone: form.phone,
+    email: form.email || null,
+  }).valid;
 
   const handleSubmit = async () => {
-    if (!canSubmit) {
-      setError(bilingual(language, 'من فضلك أدخل الاسم ورقم الهاتف.', 'Please enter your name and phone number.'));
+    const contact = validatePatientContact({
+      fullName: form.full_name,
+      phone: form.phone,
+      email: form.email || null,
+    });
+    if (!contact.valid) {
+      setError(bilingual(
+        language,
+        contact.code === 'invalid_email' ? 'أدخل بريدًا إلكترونيًا صحيحًا أو اتركه فارغًا.' : 'أدخل اسمًا ورقم هاتف صحيحين.',
+        contact.code === 'invalid_email' ? 'Enter a valid email address or leave it blank.' : 'Enter a valid name and phone number.',
+      ));
       return;
     }
 
@@ -239,40 +371,70 @@ export default function Booking() {
     setError(null);
 
     try {
-      const { outcome, emailFollowup } = await attemptBooking({
+      const { outcome, webhookFollowup } = await attemptBooking({
         input: {
           doctor: form.doctor_slug,
-          service: form.service_slug,
+          services: form.service_slugs,
           start: form.start,
           fullName: form.full_name,
           phone: form.phone,
           email: form.email.trim() ? form.email.trim() : null,
           notes: form.notes.trim() ? form.notes.trim() : null,
+          acceptedTotalPriceEgp: form.accepted_total_price_egp,
         },
         book: bookAppointment,
-        send: sendConfirmationEmail,
+        send: sendBookingWebhook,
         onRetry: () => {
           // Conflict/outside hours: send the patient back to step 2 so they
           // can choose another time from fresh availability.
           setStep(2);
-          loadSlotsForDate(form.doctor_slug, form.service_slug, form.appointment_date);
+          loadSlotsForDate(form.doctor_slug, form.service_slugs, form.appointment_date);
         },
       });
 
       if (!outcome.confirmed) {
+        if (outcome.priceChanged) {
+          setPriceChangedWarning(true);
+          setForm((prev) => ({
+            ...prev,
+            accepted_total_price_egp: outcome.freshTotalPriceEgp ?? null,
+          }));
+          setPriceQuote({
+            ok: true,
+            code: null,
+            items: outcome.freshItems,
+            total_price_egp: outcome.freshTotalPriceEgp,
+          });
+          setError(bilingual(
+            language,
+            `تغيرت أسعار الخدمات المختارة. السعر الإجمالي الجديد: ${outcome.freshTotalPriceEgp ?? 0} ج.م. اضغط تأكيد للمتابعة بالتسعيرة الجديدة.`,
+            `The price of the selected services has changed. New total: ${outcome.freshTotalPriceEgp ?? 0} EGP. Click confirm again to book with the updated price.`,
+          ));
+          setSubmitting(false);
+          return;
+        }
         setError(bookingCodeMessage(outcome.code, language));
+        setSubmitting(false);
         return;
       }
 
+      setConfirmedPriceEgp(outcome.totalPriceEgp ?? form.accepted_total_price_egp);
+
       // Reservation confirmed immediately! Show success without waiting for
-      // email (the followup resolves independently whenever it settles).
+      // the webhook event (the followup resolves independently whenever it
+      // settles). Prefer the readable booking reference (#26); the UUID
+      // remains a display fallback wherever the server did not hand back a
+      // reference. The Booking ID is for staff-assisted tracking only
+      // (issue #32): public self-service works solely through the secure
+      // webhook-delivered token link.
+      setAppointmentReference(outcome.bookingReference ?? outcome.appointmentId);
       setSuccess(true);
       setSubmitting(false);
 
-      if (emailFollowup) {
-        emailFollowup.then((state) => setEmailDelivered(state === 'notified'));
+      if (webhookFollowup) {
+        webhookFollowup.then((state) => setWebhookDelivered(state === 'notified'));
       } else {
-        setEmailDelivered(false);
+        setWebhookDelivered(false);
       }
     } catch (err) {
       console.error('Booking submission error:', err);
@@ -290,13 +452,13 @@ export default function Booking() {
 
   const whatsappMessage = `${bilingual(
     language,
-    'مرحباً عيادات ابتسامة القاهرة، أود الاستفسار عن حجز موعد:',
-    'Hello Cairo Smile Dental Clinics, I would like to inquire about booking an appointment:',
+    'مرحباً عيادات بيور سمايل، أود الاستفسار عن حجز موعد:',
+    'Hello Pure Smile Dental Clinics, I would like to inquire about booking an appointment:',
   )}
 ${bilingual(language, 'الاسم', 'Name')}: ${form.full_name || '-'}
 ${bilingual(language, 'الهاتف', 'Phone')}: ${form.phone || '-'}
 ${bilingual(language, 'الطبيب', 'Doctor')}: ${form.doctor_name || '-'}
-${bilingual(language, 'الخدمة', 'Service')}: ${form.service_name || '-'}
+${bilingual(language, 'الخدمة', 'Services')}: ${serviceNamesLabel || '-'}
 ${bilingual(language, 'التاريخ', 'Date')}: ${form.appointment_date || '-'}
 ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
 
@@ -319,8 +481,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                 <span className="font-semibold text-neutral-900">{form.doctor_name}</span>
               </div>
               <div className="flex justify-between border-b border-neutral-200/60 pb-2">
-                <span className="text-neutral-500">{bilingual(language, 'الخدمة', 'Service')}:</span>
-                <span className="font-semibold text-neutral-900">{form.service_name}</span>
+                <span className="text-neutral-500">{bilingual(language, 'الخدمات', 'Services')}:</span>
+                <span className="font-semibold text-neutral-900">{serviceNamesLabel}</span>
               </div>
               <div className="flex justify-between border-b border-neutral-200/60 pb-2">
                 <span className="text-neutral-500">{bilingual(language, 'التاريخ', 'Date')}:</span>
@@ -330,24 +492,57 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                 <span className="text-neutral-500">{bilingual(language, 'الوقت (توقيت القاهرة)', 'Time (Cairo Time)')}:</span>
                 <span className="font-semibold text-neutral-900">{form.appointment_time}</span>
               </div>
+              {confirmedPriceEgp !== null && (
+                <div className="flex justify-between border-b border-neutral-200/60 pb-2">
+                  <span className="text-neutral-500">{bilingual(language, 'السعر الإجمالي', 'Total Price')}:</span>
+                  <span className="font-semibold text-neutral-900">
+                    {confirmedPriceEgp === 0
+                      ? bilingual(language, 'مجاناً', 'Free (0 EGP)')
+                      : `${confirmedPriceEgp} ${bilingual(language, 'ج.م', 'EGP')}`}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-neutral-500">{bilingual(language, 'اسم المريض', 'Patient Name')}:</span>
                 <span className="font-semibold text-neutral-900">{form.full_name}</span>
               </div>
             </div>
 
-            {emailDelivered ? (
+            {appointmentReference && (
+              <div className="rounded-xl border border-primary-200 bg-primary-50 p-4 mb-6 text-left rtl:text-right" data-testid="booking-reference">
+                <p className="text-sm font-semibold text-primary-900 mb-2">
+                  {bilingual(language, 'رقم الحجز — احتفظ به ليبينه موظفو العيادة عند تتبّع موعدك', 'Booking ID — keep it so clinic staff can look up your appointment')}
+                </p>
+                <code className="block rounded-lg bg-white px-3 py-2 text-sm text-neutral-900 break-all select-all">{appointmentReference}</code>
+                <div className="flex flex-col sm:flex-row gap-2 mt-3">
+                  <button type="button" className="btn-outline text-sm" onClick={() => {
+                    void navigator.clipboard?.writeText(appointmentReference).then(() => setReferenceCopied(true)).catch(() => setReferenceCopied(false));
+                  }}>
+                    {referenceCopied ? bilingual(language, 'تم النسخ', 'Copied') : bilingual(language, 'نسخ رقم الحجز', 'Copy booking ID')}
+                  </button>
+                </div>
+                <p className="text-xs text-neutral-500 mt-2">
+                  {bilingual(
+                    language,
+                    'إدارة الموعد ذاتياً (التعديل أو الإلغاء) تتم عبر الرابط الآمن في رسالة تأكيد الحجز فقط؛ رقم الحجز لا يفتح هذه الصفحة.',
+                    'Self-service changes (reschedule or cancel) happen only through the secure link in your booking confirmation message; a booking ID cannot open it.',
+                  )}
+                </p>
+              </div>
+            )}
+
+            {webhookDelivered ? (
               <div className="p-4 mb-6 rounded-xl bg-primary-50 border border-primary-200 text-sm text-primary-900 text-left rtl:text-right flex items-start gap-3">
-                <Mail className="w-5 h-5 text-primary-600 flex-shrink-0 mt-0.5" />
+                <MessageCircle className="w-5 h-5 text-primary-600 flex-shrink-0 mt-0.5" />
                 <div>
                   <p className="font-semibold mb-1">
-                    {bilingual(language, 'تم إرسال بريد التأكيد الإلكتروني', 'Confirmation Email Sent')}
+                    {bilingual(language, 'تم إرسال بيانات الحجز للعيادة', 'Booking Notification Accepted')}
                   </p>
                   <p className="text-neutral-600 leading-relaxed">
                     {bilingual(
                       language,
-                      `تم إرسال رابط الخدمة الذاتية الآمن إلى ${form.email}. يمكنك استخدامه لتعديل أو إلغاء موعدك حتى ٢٤ ساعة قبل موعد الزيارة.`,
-                      `A secure self-service link was sent to ${form.email}. You can reschedule or cancel your visit online up to 24 hours before your start time.`,
+                      `وصلت بيانات حجزك إلى نظام إشعارات العيادة. إذا كان إرسال واتساب مفعّلًا، ترقّب رسالة على ${form.phone} تتضمن رابطًا آمنًا لإدارة الموعد.`,
+                      `The clinic's notification service accepted your booking details. If WhatsApp delivery is active, watch for a message at ${form.phone} with your secure appointment link.`,
                     )}
                   </p>
                 </div>
@@ -362,8 +557,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   <p className="text-neutral-600 leading-relaxed">
                     {bilingual(
                       language,
-                      'موعدك مؤكد ومسجل بالعيادة. نظراً لعدم توفر رابط تأكيد عبر البريد، يُرجى الاتصال بالعيادة هاتفياً أو عبر واتساب إذا احتجت إلى أي تعديل أو إلغاء.',
-                      'Your booking remains fully confirmed. Because no email confirmation link was delivered, please contact the clinic directly by phone or WhatsApp if you need to make changes.',
+                      'موعدك مؤكد. احتفظ برقم الحجز أعلاه؛ يعتمد عليه موظفو العيادة لتتبّع موعدك. للتعديل أو الإلغاء ذاتياً استخدم رابط رسالة التأكيد، أو تواصل مع العيادة.',
+                      'Your appointment is confirmed. Keep the booking ID above; clinic staff rely on it to track your appointment. For self-service changes use the link in the confirmation message, or contact the clinic.',
                     )}
                   </p>
                 </div>
@@ -396,8 +591,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
         title={bilingual(language, 'احجز موعداً مؤكداً فوراً', 'Instant Appointment Booking')}
         subtitle={bilingual(
           language,
-          'اختر الطبيب أولاً، ثم الخدمة والوقت المتاح بتوقيت القاهرة لتأكيد حجزك بشكل فوري دون انتظار موافقة يدوية.',
-          'Choose your doctor first, then an offered service and available Cairo time slot for instant self-service confirmation.',
+          'اختر الطبيب أولاً، ثم خدمة أو أكثر من خدماته والوقت المتاح بتوقيت القاهرة لتأكيد حجزك بشكل فوري دون انتظار موافقة يدوية.',
+          'Choose your doctor first, then one or more offered services and an available Cairo time slot for instant self-service confirmation.',
         )}
         crumbs={[
           { label: bilingual(language, 'الرئيسية', 'Home'), path: '/' },
@@ -410,8 +605,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
           {/* Progress Steps */}
           <div className="flex items-center justify-between mb-10">
             {(english
-              ? ['Doctor & Service', 'Date & Time', 'Your Details']
-              : ['الطبيب والخدمة', 'التاريخ والوقت', 'بياناتك']
+              ? ['Doctor & Services', 'Date & Time', 'Your Details']
+            : ['الطبيب والخدمات', 'التاريخ والوقت', 'بياناتك']
             ).map((label, i) => {
               const num = i + 1;
               const active = step === num;
@@ -510,10 +705,19 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     <Stethoscope className="w-4 h-4 text-primary-600" />
                     {bilingual(
                       language,
-                      '٢. اختر الخدمة التي يقدمها هذا الطبيب *',
-                      '2. Select an Offered Service *',
+                      '٢. اختر خدمة أو أكثر يقدمها هذا الطبيب *',
+                      '2. Select One or More Offered Services *',
                     )}
                   </label>
+                  {form.doctor_slug && offeredServices.some((s) => s.duration_minutes !== null && s.duration_minutes > 0 && s.buffer_minutes !== null && s.buffer_minutes >= 0) && (
+                    <p className="text-xs text-neutral-500 mb-3">
+                      {bilingual(
+                        language,
+                        'يمكنك دمج أكثر من خدمة في موعد واحد؛ ستُحجز مدة الزيارة بمدة جميع الخدمات المختارة وفواصلها معاً.',
+                        'You can combine several services in one visit; the reserved time covers the durations and buffers of all selected services combined.',
+                      )}
+                    </p>
+                  )}
 
                   {!form.doctor_slug ? (
                     <div className="p-4 rounded-xl bg-neutral-50 border border-neutral-200 text-sm text-neutral-500 text-center">
@@ -539,16 +743,22 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                           s.duration_minutes > 0 &&
                           s.buffer_minutes !== null &&
                           s.buffer_minutes >= 0;
-                        const isSelected = form.service_slug === s.slug;
+                        const effectivePrice = doctorPrices[s.slug] !== undefined
+                          ? doctorPrices[s.slug]
+                          : (s.price_egp ?? null);
+                        const isPriced = effectivePrice !== null;
+                        const isBookable = hasDurationAndBuffer && isPriced;
+                        const isSelected = form.service_slugs.includes(s.slug);
 
                         return (
                           <button
                             key={s.slug}
                             type="button"
-                            disabled={!hasDurationAndBuffer}
-                            onClick={() => handleSelectService(s)}
+                            disabled={!isBookable}
+                            onClick={() => handleToggleService(s)}
+                            aria-pressed={isSelected}
                             className={`text-left rtl:text-right p-4 rounded-xl border-2 transition-all duration-200 flex flex-col justify-between ${
-                              !hasDurationAndBuffer
+                              !isBookable
                                 ? 'border-neutral-200 bg-neutral-100 opacity-60 cursor-not-allowed'
                                 : isSelected
                                   ? 'border-primary-500 bg-primary-50 ring-2 ring-primary-500/20'
@@ -556,9 +766,18 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                             }`}
                           >
                             <div>
-                              <p className="font-semibold text-sm text-neutral-900">
-                                {english ? s.name_en : s.name_ar}
-                              </p>
+                              <div className="flex justify-between items-start gap-2">
+                                <p className="font-semibold text-sm text-neutral-900">
+                                  {english ? s.name_en : s.name_ar}
+                                </p>
+                                {isPriced && (
+                                  <span className="text-xs font-bold text-primary-700 bg-primary-100/70 px-2 py-0.5 rounded-full shrink-0">
+                                    {effectivePrice === 0
+                                      ? bilingual(language, 'مجاناً', 'Free')
+                                      : `${effectivePrice} ${bilingual(language, 'ج.م', 'EGP')}`}
+                                  </span>
+                                )}
+                              </div>
                               {hasDurationAndBuffer ? (
                                 <p className="text-xs text-neutral-500 mt-1 flex items-center gap-1">
                                   <Clock className="w-3.5 h-3.5 text-primary-500" />
@@ -573,6 +792,15 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                                   )}
                                 </p>
                               )}
+                              {!isPriced && hasDurationAndBuffer && (
+                                <p className="text-xs text-amber-700 font-medium mt-1">
+                                  {bilingual(
+                                    language,
+                                    'غير متاح للحجز الإلكتروني (السعر غير محدد؛ تواصل مع العيادة)',
+                                    'Not bookable online (price unset; contact clinic)',
+                                  )}
+                                </p>
+                              )}
                             </div>
                           </button>
                         );
@@ -580,6 +808,21 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     </div>
                   )}
                 </div>
+
+                {priceQuote && form.service_slugs.length > 0 && (
+                  <div className="p-4 rounded-xl bg-primary-50 border border-primary-200 flex justify-between items-center text-sm animate-fade-in">
+                    <span className="font-semibold text-primary-900">
+                      {bilingual(language, 'إجمالي الأسعار للخدمات المختارة:', 'Total for the selected services:')}
+                    </span>
+                    <span className="font-bold text-primary-800 text-base">
+                      {priceQuote.total_price_egp === null
+                        ? bilingual(language, 'غير محدد (تواصل مع العيادة)', 'Unset (Contact clinic)')
+                        : priceQuote.total_price_egp === 0
+                          ? bilingual(language, 'مجاناً (٠ ج.م)', 'Free (0 EGP)')
+                          : `${priceQuote.total_price_egp} ${bilingual(language, 'ج.م', 'EGP')}`}
+                    </span>
+                  </div>
+                )}
 
                 <button
                   type="button"
@@ -667,6 +910,17 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                         <MessageCircle className="w-4 h-4" />
                         {bilingual(language, 'تواصل مع العيادة لتأكيد موعد بديل', 'Contact clinic for alternative times')}
                       </a>
+                      {slotsResult?.code && ['no_slots', 'closed', 'not_published'].includes(slotsResult.code) && <form onSubmit={(event) => void requestWaitlist(event)} className="mt-3 rounded-xl border border-amber-300 bg-white p-4 text-left rtl:text-right space-y-3" data-testid="public-waitlist-form">
+                        <p className="font-semibold">{bilingual(language, 'اطلب الانضمام لقائمة الانتظار', 'Join the waitlist')}</p>
+                        <p className="text-xs text-neutral-600">{bilingual(language, 'هذا طلب فقط ولا ينشئ حجزًا أو يضمن توفر موعد. ستتواصل العيادة يدويًا عند توفر وقت مناسب.', 'This request does not create a booking or guarantee a slot. The clinic will contact you manually if a suitable time opens.')}</p>
+                        {waitlistNotice && <p role="status" className="text-xs text-emerald-700">{waitlistNotice}</p>}
+                        <div className="grid sm:grid-cols-3 gap-2">
+                          <label className="text-xs">{bilingual(language, 'الاسم الكامل', 'Full name')}<input name="waitlistName" className="input-field mt-1" minLength={2} required /></label>
+                          <label className="text-xs">{bilingual(language, 'رقم الهاتف', 'Phone number')}<input name="waitlistPhone" className="input-field mt-1" type="tel" minLength={6} required /></label>
+                          <label className="text-xs">{bilingual(language, 'البريد الإلكتروني (اختياري)', 'Email (optional)')}<input name="waitlistEmail" className="input-field mt-1" type="email" /></label>
+                        </div>
+                        <button type="submit" className="btn-primary text-xs" disabled={waitlistSubmitting}>{waitlistSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : null}{bilingual(language, 'تسجيل طلب انتظار', 'Submit waitlist request')}</button>
+                      </form>}
                     </div>
                   ) : (
                     <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 max-h-64 overflow-y-auto p-1">
@@ -726,6 +980,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                       onChange={(e) => update('full_name', e.target.value)}
                       placeholder={bilingual(language, 'مثال: أحمد محمد', 'e.g. John Doe')}
                       className="input-field"
+                      maxLength={160}
                     />
                   </div>
                   <div>
@@ -746,8 +1001,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   <label className="text-sm font-semibold text-neutral-700 mb-2 block">
                     {bilingual(
                       language,
-                      'البريد الإلكتروني (اختياري - لاستلام رابط التعديل والإلغاء)',
-                      'Email (optional - to receive self-service management link)',
+                      'البريد الإلكتروني (اختياري)',
+                      'Email (optional)',
                     )}
                   </label>
                   <input
@@ -760,8 +1015,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   <p className="text-xs text-neutral-400 mt-1">
                     {bilingual(
                       language,
-                      'إذا أدخلت بريدك، ستصلك رسالة تحتوي على رابط خاص لتعديل أو إلغاء موعدك حتى ٢٤ ساعة قبل الزيارة.',
-                      'If provided, you will receive an email with a secure link to reschedule or cancel up to 24h before your visit.',
+                      'اختياري للتواصل معك، ولا يؤثر على تأكيد الحجز. يصلك رابط التعديل والإلغاء على واتساب حتى بدء الزيارة، والإلغاء حتى ٣ ساعات قبله.',
+                      'Optional contact detail only; booking confirmation is unaffected. You receive the reschedule link on WhatsApp until the visit starts, and cancellation is open until 3 hours before.',
                     )}
                   </p>
                 </div>
@@ -780,8 +1035,24 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     )}
                     rows={3}
                     className="input-field resize-none"
+                    maxLength={5000}
                   />
                 </div>
+
+                {priceChangedWarning && (
+                  <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-900 animate-fade-in">
+                    <p className="font-semibold mb-1">
+                      {bilingual(language, 'تنبيه: تغير سعر الحجز', 'Notice: Booking Price Updated')}
+                    </p>
+                    <p className="text-xs text-amber-800">
+                      {bilingual(
+                        language,
+                        'تم تحديث التسعيرة للخدمات المختارة. يرجى مراجعة المبلغ الإجمالي أدناه وإعادة تأكيد الحجز.',
+                        'The pricing for your selected services has been updated. Please review the total below and reconfirm your booking.',
+                      )}
+                    </p>
+                  </div>
+                )}
 
                 {/* Booking Summary Box */}
                 <div className="bg-neutral-50 rounded-2xl p-4 text-sm space-y-2 border border-neutral-200">
@@ -793,9 +1064,9 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     <span className="font-medium text-neutral-900">{form.doctor_name}</span>
                   </div>
                   <div className="flex justify-between text-neutral-600">
-                    <span>{bilingual(language, 'الخدمة', 'Service')}</span>
+                    <span>{bilingual(language, 'الخدمات', 'Services')}</span>
                     <span className="font-medium text-neutral-900">
-                      {form.service_name} ({form.duration_minutes} {bilingual(language, 'دقيقة', 'mins')})
+                      {serviceNamesLabel} ({form.duration_minutes} {bilingual(language, 'دقيقة مع الفواصل', 'mins including buffers')})
                     </span>
                   </div>
                   <div className="flex justify-between text-neutral-600">
@@ -806,6 +1077,16 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     <span>{bilingual(language, 'الوقت (توقيت القاهرة)', 'Time (Cairo Time)')}</span>
                     <span className="font-medium text-neutral-900">{form.appointment_time}</span>
                   </div>
+                  {priceQuote && priceQuote.total_price_egp !== null && (
+                    <div className="flex justify-between text-neutral-600 border-t border-neutral-200/60 pt-1.5 mt-2">
+                      <span className="font-semibold text-neutral-900">{bilingual(language, 'السعر الإجمالي', 'Total Price')}</span>
+                      <span className="font-bold text-primary-700">
+                        {priceQuote.total_price_egp === 0
+                          ? bilingual(language, 'مجاناً', 'Free (0 EGP)')
+                          : `${priceQuote.total_price_egp} ${bilingual(language, 'ج.م', 'EGP')}`}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-3 pt-2">
@@ -827,6 +1108,8 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                         <Loader2 className="w-5 h-5 animate-spin" />
                         {bilingual(language, 'جارٍ الحجز والتأكيد...', 'Reserving & Confirming...')}
                       </>
+                    ) : priceChangedWarning ? (
+                      bilingual(language, 'تأكيد الحجز بالسعر الجديد', 'Confirm at New Price')
                     ) : (
                       <>
                         <CheckCircle2 className="w-5 h-5" />

@@ -3,7 +3,7 @@ import { X, ZoomIn } from 'lucide-react';
 import { galleryItems, type GalleryItem } from '../data/clinic';
 import PageHero from '../components/PageHero';
 import CTASection from '../components/CTASection';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 const categories: (GalleryItem['category'] | 'All')[] = ['All', 'Clinic', 'Equipment', 'Treatment', 'Smiles'];
 
@@ -93,7 +93,7 @@ export default function Gallery() {
 
       <CTASection
         title="Come See Our Clinic in Person"
-        subtitle={bilingual(language, 'تعرف على أجواء عيادات ابتسامة القاهرة واحجز موعدك لزيارتنا.', 'Get to know Cairo Smile Dental Clinics and book your visit.')}
+        subtitle={bilingual(language, 'تعرف على أجواء عيادات بيور سمايل واحجز موعدك لزيارتنا.', 'Get to know Pure Smile Dental Clinics and book your visit.')}
       />
     </div>
   );

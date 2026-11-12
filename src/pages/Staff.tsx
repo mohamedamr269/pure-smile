@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
   Calendar,
   Clock,
@@ -14,23 +14,70 @@ import {
   Phone,
   ShieldCheck,
   KeyRound,
+  Search,
+  UserPlus,
+  ChevronDown,
+  Pencil,
+  Eye,
+  DollarSign,
+  ClipboardList,
+  Activity,
+  LayoutDashboard,
 } from 'lucide-react';
 import { supabase, isDemoMode } from '../lib/supabase';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 import PageHero from '../components/PageHero';
 import { formatSlotLabel } from '../lib/onlineBooking';
+import StaffAppointmentWorkflow, { type StaffAppointment } from '../components/StaffAppointmentWorkflow';
+import StaffAppointmentDetail from '../components/StaffAppointmentDetail';
+import AdminFinancePanel from '../components/AdminFinancePanel';
+import StaffPatientCrmPanel from '../components/StaffPatientCrmPanel';
+import StaffReceptionDashboard from '../components/StaffReceptionDashboard';
+import StaffWaitlistPanel from '../components/StaffWaitlistPanel';
+import AdminAnalyticsPanel from '../components/AdminAnalyticsPanel';
+import PatientRecordMatchCandidates from '../components/PatientRecordMatchCandidates';
+import { usePatientRecordMatches } from '../hooks/usePatientRecordMatches';
+import {
+  cairoToday,
+  categorizeAppointments,
+  clampRosterPage,
+  createPatientRecord,
+  emailsMatch,
+  fetchStaffRoster,
+  linkAppointmentToPatient,
+  mergePatientRecords,
+  phonesMatch,
+  resolveCandidateReview,
+  rosterTotalPages,
+  staffCancelAppointment,
+  STAFF_ROSTER_PAGE_SIZE,
+  type PatientRecord,
+  type PatientCandidateReview,
+  type StaffRosterFilters,
+  type StaffRosterRow,
+} from '../lib/onlineBooking';
+
+type StaffRole = 'receptionist' | 'administrator';
 
 type StaffMember = {
   user_id: string;
   display_name: string;
   is_active: boolean;
+  role: StaffRole;
 };
 
 type DoctorRow = {
   slug: string;
   name_ar: string;
   name_en: string;
+  specialty_ar: string;
+  specialty_en: string;
+  bio_ar?: string;
+  bio_en?: string;
+  years_experience?: number | null;
+  image_url?: string | null;
   is_active: boolean;
+  created_at?: string;
 };
 
 type ServiceRow = {
@@ -40,6 +87,7 @@ type ServiceRow = {
   duration_minutes: number | null;
   buffer_minutes: number | null;
   is_active: boolean;
+  price_egp?: number | null;
 };
 
 type WeeklyHourRow = {
@@ -77,7 +125,12 @@ type AppointmentRow = {
   status: 'pending' | 'confirmed' | 'cancelled' | 'completed';
   needs_reconciliation: boolean;
   created_at: string;
+  patient_record_id?: string | null;
+  /** Readable booking reference (issue #26). */
+  booking_reference?: string | null;
 };
+
+type PatientReviewRow = PatientCandidateReview & { candidate?: PatientRecord | null };
 
 const WEEKDAYS = [
   { val: 0, ar: 'الأحد', en: 'Sunday' },
@@ -97,6 +150,10 @@ export default function Staff() {
   const [sessionUser, setSessionUser] = useState<string | null>(null);
   const [isStaffAuthorized, setIsStaffAuthorized] = useState(false);
   const [staffInfo, setStaffInfo] = useState<StaffMember | null>(null);
+  // Role boundaries are server-authoritative: the role comes from the
+  // operator-provisioned staff_members row (RLS read-your-own-row), never
+  // from client state, and the row is not writable by the owner either.
+  const isAdmin = staffInfo?.role === 'administrator';
 
   // Sign-in form state
   const [loginEmail, setLoginEmail] = useState('');
@@ -105,17 +162,51 @@ export default function Staff() {
   const [loginError, setLoginError] = useState<string | null>(null);
 
   // Tab navigation
-  const [currentTab, setCurrentTab] = useState<'appointments' | 'weekly' | 'exceptions' | 'services'>('appointments');
+  const [currentTab, setCurrentTab] = useState<'dashboard' | 'appointments' | 'patients' | 'waitlist' | 'doctors' | 'weekly' | 'exceptions' | 'services' | 'finance' | 'analytics'>('appointments');
 
   // Shared clinic state
   const [doctors, setDoctors] = useState<DoctorRow[]>([]);
   const [services, setServices] = useState<ServiceRow[]>([]);
-  const [doctorServices, setDoctorServices] = useState<{ doctor_slug: string; service_slug: string }[]>([]);
+  const [doctorServices, setDoctorServices] = useState<{ doctor_slug: string; service_slug: string; price_egp?: number | null }[]>([]);
 
-  // Appointments tab state
-  const [appointments, setAppointments] = useState<AppointmentRow[]>([]);
-  const [statusFilter, setStatusFilter] = useState<'all' | 'confirmed' | 'cancelled' | 'completed'>('all');
+  // Appointment roster (issue #28): server-filtered, sorted, and paged; the
+  // date window defaults to today in Africa/Cairo. No full history is
+  // fetched to the browser.
+  const [roster, setRoster] = useState<{ rows: StaffRosterRow[]; total: number }>({ rows: [], total: 0 });
+  const [rosterFilters, setRosterFilters] = useState<StaffRosterFilters & { page: number }>(() => ({
+    dateFrom: cairoToday(),
+    dateTo: cairoToday(),
+    allDates: false,
+    doctor: '',
+    status: 'all',
+    query: '',
+    sort: 'newest',
+    page: 0,
+  }));
+  const [rosterLoading, setRosterLoading] = useState(false);
+  const [rosterError, setRosterError] = useState<string | null>(null);
+  const [rosterDetail, setRosterDetail] = useState<StaffRosterRow | null>(null);
+  const [rosterBusy, setRosterBusy] = useState(false);
+  const rosterRequest = useRef(0);
+  const [recordQuery, setRecordQuery] = useState('');
+  const [patientMatches, setPatientMatches] = useState<PatientRecord[]>([]);
+  const [selectedPatient, setSelectedPatient] = useState<PatientRecord | null>(null);
+  const [patientAppointments, setPatientAppointments] = useState<AppointmentRow[]>([]);
+  const [patientReviews, setPatientReviews] = useState<PatientReviewRow[]>([]);
+  const [patientSearchLoading, setPatientSearchLoading] = useState(false);
+  const patientSearchRequest = useRef(0);
+  const [newPatientName, setNewPatientName] = useState('');
+  const [newPatientPhone, setNewPatientPhone] = useState('');
+  const [newPatientEmail, setNewPatientEmail] = useState('');
+  const [newPatientFallbackMatches, setNewPatientFallbackMatches] = useState<PatientRecord[]>([]);
+  const fetchedNewPatientMatches = usePatientRecordMatches(newPatientName, newPatientPhone, true, newPatientEmail);
+  const newPatientMatches = [...new Map([...newPatientFallbackMatches, ...fetchedNewPatientMatches].map((record) => [record.id, record])).values()];
+  const newPatientContactMatches = newPatientMatches.filter((record) => phonesMatch(record.phone, newPatientPhone) || emailsMatch(record.email, newPatientEmail));
+  useEffect(() => {
+    setNewPatientFallbackMatches([]);
+  }, [newPatientName, newPatientPhone, newPatientEmail]);
   const [loadingData, setLoadingData] = useState(false);
+  const [appointmentWorkflow, setAppointmentWorkflow] = useState<StaffAppointment | null | false>(false);
 
   // Selected doctor for hours/exceptions
   const [selectedDoctorSlug, setSelectedDoctorSlug] = useState<string>('');
@@ -135,8 +226,34 @@ export default function Staff() {
   const [newExReasonAr, setNewExReasonAr] = useState('');
   const [newExReasonEn, setNewExReasonEn] = useState('');
 
+  // Add doctor form
+  const [newDocSlug, setNewDocSlug] = useState('');
+  const [newDocNameAr, setNewDocNameAr] = useState('');
+  const [newDocNameEn, setNewDocNameEn] = useState('');
+  const [newDocSpecialtyAr, setNewDocSpecialtyAr] = useState('');
+  const [newDocSpecialtyEn, setNewDocSpecialtyEn] = useState('');
+  const [newDocBioAr, setNewDocBioAr] = useState('');
+  const [newDocBioEn, setNewDocBioEn] = useState('');
+  const [newDocExp, setNewDocExp] = useState<string | number>('');
+  const [newDocImage, setNewDocImage] = useState('');
+
+  // Edit doctor form
+  const [editingDoctorSlug, setEditingDoctorSlug] = useState<string | null>(null);
+  const [editDocNameAr, setEditDocNameAr] = useState('');
+  const [editDocNameEn, setEditDocNameEn] = useState('');
+  const [editDocSpecialtyAr, setEditDocSpecialtyAr] = useState('');
+  const [editDocSpecialtyEn, setEditDocSpecialtyEn] = useState('');
+  const [editDocBioAr, setEditDocBioAr] = useState('');
+  const [editDocBioEn, setEditDocBioEn] = useState('');
+  const [editDocExp, setEditDocExp] = useState<string | number>('');
+  const [editDocImage, setEditDocImage] = useState('');
+
   // Status message
-  const [bannerMessage, setBannerMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [bannerMessage, setBannerMessage] = useState<{ type: 'success' | 'error'; text: string; appointmentId?: string | null; bookingReference?: string | null } | null>(null);
+
+  // Manual data refresh (the reload logic lives in the effect below).
+  const [refreshTick, setRefreshTick] = useState(0);
+  const refreshDashboard = useCallback(() => setRefreshTick((t) => t + 1), []);
 
   // Check auth & staff role
   const checkStaffStatus = useCallback(async () => {
@@ -185,47 +302,127 @@ export default function Staff() {
     checkStaffStatus();
   }, [checkStaffStatus]);
 
-  // Load clinic data once staff authorized
-  const loadDashboardData = useCallback(async () => {
-    if (!supabase || !isStaffAuthorized) return;
-    setLoadingData(true);
-    try {
-      const [docRes, srvRes, dsRes, apptRes, whRes, exRes] = await Promise.all([
-        supabase.from('doctors').select('*').order('name_en'),
-        supabase.from('services').select('*').order('name_en'),
-        supabase.from('doctor_services').select('*'),
-        supabase.from('appointments').select('*').order('starts_at', { ascending: false, nullsFirst: false }),
-        supabase.from('doctor_weekly_hours').select('*').order('weekday'),
-        supabase.from('schedule_exceptions').select('*').order('exception_date', { ascending: false }),
-      ]);
+  // Load clinic data once staff authorized. The ADMINISTRATOR administers
+  // doctors, services, and schedules; the RECEPTIONIST works the shared
+  // patient/appointment workflow only (admin-only tables are additionally
+  // invisible server-side via RLS — hiding them here is not the boundary).
+  // The roster itself never loads its full history here: it is fetched as
+  // bounded server pages by the dedicated roster effect below.
+  useEffect(() => {
+    if (!isStaffAuthorized) return;
 
-      if (docRes.data) {
-        setDoctors(docRes.data);
-        if (!selectedDoctorSlug && docRes.data.length > 0) {
-          setSelectedDoctorSlug(docRes.data[0].slug);
+    let cancelled = false;
+    const load = async () => {
+      if (!supabase) return;
+      setLoadingData(true);
+      try {
+        if (isAdmin) {
+          const [docRes, srvRes, dsRes, whRes, exRes] = await Promise.all([
+            supabase.from('doctors').select('*').order('name_en'),
+            supabase.from('services').select('*').order('name_en'),
+            supabase.from('doctor_services').select('*'),
+            supabase.from('doctor_weekly_hours').select('*').order('weekday'),
+            supabase.from('schedule_exceptions').select('*').order('exception_date', { ascending: false }),
+          ]);
+          if (cancelled) return;
+          if (docRes.data) {
+            setDoctors(docRes.data);
+            setSelectedDoctorSlug((prev) => prev || docRes.data[0]?.slug || '');
+          }
+          if (srvRes.data) setServices(srvRes.data);
+          if (dsRes.data) setDoctorServices(dsRes.data);
+          if (whRes.data) setWeeklyHours(whRes.data);
+          if (exRes.data) setExceptions(exRes.data);
+          return;
         }
+
+        // Receptionists only need the doctor list for the roster's doctor
+        // filter; active profiles are publicly readable via RLS, so the
+        // filter options stay within the same read boundary as the patient
+        // booking catalog.
+        const docRes = await supabase
+          .from('doctors')
+          .select('slug, name_ar, name_en, specialty_ar, specialty_en, is_active')
+          .eq('is_active', true)
+          .order('name_en');
+        if (cancelled) return;
+        if (docRes.data) setDoctors(docRes.data);
+      } catch (e) {
+        console.error('Error loading dashboard data:', e);
+        setBannerMessage({
+          type: 'error',
+          text: bilingual(language, 'حدث خطأ أثناء تحميل بيانات لوحة التحكم.', 'Failed to load dashboard data.'),
+        });
+      } finally {
+        if (!cancelled) setLoadingData(false);
       }
-      if (srvRes.data) setServices(srvRes.data);
-      if (dsRes.data) setDoctorServices(dsRes.data);
-      if (apptRes.data) setAppointments(apptRes.data);
-      if (whRes.data) setWeeklyHours(whRes.data);
-      if (exRes.data) setExceptions(exRes.data);
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [isStaffAuthorized, isAdmin, language, refreshTick]);
+
+  // ---------------- Appointment roster (issue #28) -------------------------
+  // One shared server-side seam for both staff roles: Cairo-default date
+  // window, date range, doctor, status, and the live partial search all
+  // combine server-side; results come back as bounded pages with the exact
+  // filtered total. Debounced so live typing does not hammer the database.
+  const loadRoster = useCallback(async (filters: StaffRosterFilters & { page: number }) => {
+    if (!supabase || !isStaffAuthorized) return;
+    const requestId = ++rosterRequest.current;
+    setRosterLoading(true);
+    try {
+      const page = await fetchStaffRoster(filters, filters.page, STAFF_ROSTER_PAGE_SIZE);
+      if (requestId !== rosterRequest.current) return;
+      if (!page.ok) {
+        setRosterError(
+          page.code === 'forbidden'
+            ? bilingual(language, 'غير مصرح لك برؤية قائمة المواعيد.', 'You are not authorized to view the appointment roster.')
+            : bilingual(language, 'تعذر تحميل قائمة المواعيد.', 'Failed to load the appointment roster.'),
+        );
+        return;
+      }
+      // Snapping back into the valid page range keeps the pager honest when
+      // filters shrink the result grid between fetches.
+      const clampedPage = clampRosterPage(filters.page, page.total, STAFF_ROSTER_PAGE_SIZE);
+      if (clampedPage !== filters.page) {
+        if (requestId !== rosterRequest.current) return;
+        setRosterFilters((prev) => ({ ...prev, page: clampedPage }));
+        return;
+      }
+      setRosterError(null);
+      setRoster({ rows: page.rows, total: page.total });
     } catch (e) {
-      console.error('Error loading dashboard data:', e);
-      setBannerMessage({
-        type: 'error',
-        text: bilingual(language, 'حدث خطأ أثناء تحميل بيانات لوحة التحكم.', 'Failed to load dashboard data.'),
-      });
+      console.error('Error loading appointment roster:', e);
+      if (requestId !== rosterRequest.current) return;
+      setRosterError(bilingual(language, 'تعذر تحميل قائمة المواعيد.', 'Failed to load the appointment roster.'));
     } finally {
-      setLoadingData(false);
+      if (requestId === rosterRequest.current) setRosterLoading(false);
     }
-  }, [isStaffAuthorized, selectedDoctorSlug, language]);
+  }, [isStaffAuthorized, language]);
 
   useEffect(() => {
-    if (isStaffAuthorized) {
-      loadDashboardData();
-    }
-  }, [isStaffAuthorized, loadDashboardData]);
+    if (!isStaffAuthorized) return;
+    const timer = window.setTimeout(() => void loadRoster(rosterFilters), 250);
+    return () => {
+      window.clearTimeout(timer);
+      rosterRequest.current += 1;
+    };
+  }, [isStaffAuthorized, loadRoster, rosterFilters, refreshTick]);
+
+  /** Merges filter changes and (unless the page is given) resets to page 0. */
+  const patchRosterFilters = useCallback(
+    (patch: Partial<StaffRosterFilters> & { page?: number }) => {
+      setRosterFilters((prev) => ({ ...prev, ...patch, page: patch.page ?? 0 }));
+    },
+    [],
+  );
+
+  const shiftRosterPage = useCallback((delta: -1 | 1) => {
+    setRosterFilters((prev) => ({ ...prev, page: Math.max(0, prev.page + delta) }));
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -257,25 +454,321 @@ export default function Staff() {
     setStaffInfo(null);
   };
 
+  const searchPatientRecords = useCallback(async (query = recordQuery) => {
+    const requestId = ++patientSearchRequest.current;
+    if (!supabase || !isStaffAuthorized) return;
+    const normalizedQuery = query.trim();
+    if (!normalizedQuery) {
+      setPatientMatches([]);
+      setPatientSearchLoading(false);
+      return;
+    }
+    setPatientSearchLoading(true);
+    try {
+      const { data, error } = await supabase.rpc('search_patient_records', { p_query: normalizedQuery });
+      if (error) throw error;
+      if (requestId !== patientSearchRequest.current) return;
+      setPatientMatches((data ?? []) as PatientRecord[]);
+    } catch (err) {
+      if (requestId !== patientSearchRequest.current) return;
+      console.error('Patient record search failed:', err);
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر البحث في سجلات المرضى.', 'Patient record search failed.') });
+    } finally {
+      if (requestId === patientSearchRequest.current) setPatientSearchLoading(false);
+    }
+  }, [recordQuery, isStaffAuthorized, language]);
+
+  useEffect(() => {
+    if (!isStaffAuthorized) return;
+    const query = recordQuery.trim();
+    if (!query) {
+      void searchPatientRecords('');
+      return;
+    }
+    const timer = window.setTimeout(() => void searchPatientRecords(query), 250);
+    return () => {
+      window.clearTimeout(timer);
+      patientSearchRequest.current += 1;
+    };
+  }, [isStaffAuthorized, recordQuery, searchPatientRecords]);
+
+  const openPatientRecord = async (record: PatientRecord) => {
+    if (!supabase) return;
+    setSelectedPatient(record);
+    setPatientReviews([]);
+    const [appointmentsResult, unlinkedAppointmentsResult, reviewsResult] = await Promise.all([
+      supabase.from('appointments').select('*').eq('patient_record_id', record.id).order('starts_at', { ascending: false, nullsFirst: false }),
+      supabase.rpc('find_unlinked_patient_appointments', { p_patient_record_id: record.id }),
+      supabase.from('patient_candidate_reviews').select('*').eq('patient_record_id', record.id).eq('status', 'pending'),
+    ]);
+    if (appointmentsResult.error || unlinkedAppointmentsResult.error || reviewsResult.error) {
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر تحميل سجل المريض.', 'Patient record could not be loaded.') });
+      return;
+    }
+    setPatientAppointments([
+      ...(appointmentsResult.data ?? []),
+      ...(unlinkedAppointmentsResult.data ?? []),
+    ] as AppointmentRow[]);
+    const reviewRows = (reviewsResult.data ?? []) as PatientCandidateReview[];
+    const candidateIds = [...new Set(reviewRows.map((review) => review.candidate_patient_record_id))];
+    const candidatesResult = candidateIds.length
+      ? await supabase.from('patient_records').select('*').in('id', candidateIds)
+      : { data: [], error: null };
+    if (candidatesResult.error) {
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر تحميل المرشحين للمراجعة.', 'Candidate matches could not be loaded.') });
+      return;
+    }
+    const candidateById = new Map((candidatesResult.data ?? []).map((candidate) => [candidate.id, candidate as PatientRecord]));
+    setPatientReviews(reviewRows.map((review) => ({ ...review, candidate: candidateById.get(review.candidate_patient_record_id) ?? null })));
+  };
+
+  const addPatientRecord = async () => {
+    const result = await createPatientRecord({ fullName: newPatientName, phone: newPatientPhone, email: newPatientEmail });
+    if (result.code === 'duplicate_contact' && result.matches?.length) {
+      setNewPatientFallbackMatches(result.matches);
+      setBannerMessage({ type: 'error', text: bilingual(language, 'رقم الهاتف أو البريد الإلكتروني مسجل بالفعل. اختر سجلًا موجودًا بدل إنشاء سجل جديد.', 'This phone number or email is already registered. Select an existing record instead of creating another.') });
+      return;
+    }
+    if (result.code === 'existing_match' && result.record) {
+      setNewPatientFallbackMatches([result.record]);
+      setBannerMessage({
+        type: 'error',
+        text: bilingual(language, 'يوجد سجل مطابق. اختره صراحةً من القائمة بدل إنشاء سجل مكرر.', 'A matching patient record exists. Select it from the list instead of creating a duplicate.'),
+      });
+      return;
+    }
+    if (!result.ok || !result.record) {
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر إنشاء سجل المريض. تحقق من الاسم والهاتف والبريد.', 'Could not create the patient record. Check the name, phone, and email.') });
+      return;
+    }
+    setNewPatientName('');
+    setNewPatientPhone('');
+    setNewPatientEmail('');
+    setNewPatientFallbackMatches([]);
+    await openPatientRecord(result.record);
+    setBannerMessage({ type: 'success', text: bilingual(language, 'تم إنشاء سجل المريض.', 'Patient record created.') });
+  };
+
+  const linkLegacyAppointment = async (appointmentId: string) => {
+    if (!supabase || !selectedPatient) return;
+    const result = await linkAppointmentToPatient(appointmentId, selectedPatient.id);
+    if (!result.ok) {
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر ربط الموعد بالسجل.', 'Could not link the appointment to this record.') });
+      return;
+    }
+    await openPatientRecord(selectedPatient);
+    refreshDashboard();
+  };
+
+  const decidePatientReview = async (review: PatientReviewRow, resolution: 'confirmed_match' | 'dismissed_different') => {
+    const result = resolution === 'confirmed_match' && selectedPatient && review.candidate
+      ? await mergePatientRecords(selectedPatient.id, review.candidate.id)
+      : await resolveCandidateReview(review.id, resolution);
+    if (!result.ok) {
+      setBannerMessage({ type: 'error', text: bilingual(language, 'تعذر حفظ قرار المراجعة.', 'Could not save the review decision.') });
+      return;
+    }
+    if (selectedPatient) {
+      await openPatientRecord(selectedPatient);
+    }
+    refreshDashboard();
+  };
+
   // Appointment Status Update
   const updateAppointmentStatus = async (id: string, newStatus: 'confirmed' | 'cancelled' | 'completed') => {
     if (!supabase) return;
+    setRosterBusy(true);
     try {
-      const { error } = await supabase.from('appointments').update({ status: newStatus }).eq('id', id);
-      if (error) throw error;
-      setAppointments((prev) =>
-        prev.map((a) => (a.id === id ? { ...a, status: newStatus } : a)),
-      );
+      if (newStatus === 'cancelled') {
+        const result = await staffCancelAppointment(id);
+        if (!result.ok) throw new Error(result.code ?? 'cancel_failed');
+      } else {
+        const { error } = await supabase.from('appointments').update({ status: newStatus }).eq('id', id);
+        if (error) throw error;
+      }
+      setRoster((prev) => ({
+        total: prev.total,
+        rows: prev.rows.map((a) => (a.id === id ? { ...a, status: newStatus } : a)),
+      }));
+      setRosterDetail((prev) => (prev && prev.id === id ? { ...prev, status: newStatus } : prev));
       setBannerMessage({
         type: 'success',
-        text: bilingual(language, `تم تحديث حالة الموعد إلى ${newStatus}.`, `Appointment updated to ${newStatus}.`),
+        text: newStatus === 'cancelled'
+          ? bilingual(language, 'تم إلغاء الموعد. تواصل مع المريض يدويًا لإبلاغه.', 'Appointment cancelled. Contact the patient manually.')
+          : bilingual(language, `تم تحديث حالة الموعد إلى ${newStatus}.`, `Appointment updated to ${newStatus}.`),
       });
+      refreshDashboard();
     } catch (err) {
       console.error('Update appointment status error:', err);
       setBannerMessage({
         type: 'error',
         text: bilingual(language, 'فشل تحديث حالة الموعد.', 'Failed to update appointment status.'),
       });
+    } finally {
+      setRosterBusy(false);
+    }
+  };
+
+  // Doctor Profile Actions (administrator only)
+  const handleCreateDoctor = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!supabase) return;
+    const slug = newDocSlug.trim().toLowerCase();
+    const nameAr = newDocNameAr.trim();
+    const nameEn = newDocNameEn.trim();
+    const specialtyAr = newDocSpecialtyAr.trim();
+    const specialtyEn = newDocSpecialtyEn.trim();
+
+    if (!slug || !nameAr || !nameEn || !specialtyAr || !specialtyEn) {
+      setBannerMessage({
+        type: 'error',
+        text: bilingual(
+          language,
+          'يرجى ملء جميع الحقول الإلزامية (المعرف، الاسم، والتخصص بالعربية والإنجليزية).',
+          'Please fill all required fields (slug, names, and specialties in both languages).',
+        ),
+      });
+      return;
+    }
+
+    try {
+      const expNum = newDocExp === '' ? null : parseInt(String(newDocExp), 10);
+      const { data, error } = await supabase
+        .from('doctors')
+        .insert({
+          slug,
+          name_ar: nameAr,
+          name_en: nameEn,
+          specialty_ar: specialtyAr,
+          specialty_en: specialtyEn,
+          bio_ar: newDocBioAr.trim(),
+          bio_en: newDocBioEn.trim(),
+          years_experience: isNaN(expNum as number) ? null : expNum,
+          image_url: newDocImage.trim() || null,
+          is_active: true,
+        })
+        .select()
+        .single();
+
+      if (error) throw error;
+      if (data) {
+        setDoctors((prev) => [...prev, data]);
+        setSelectedDoctorSlug((prev) => prev || data.slug);
+      }
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, 'تمت إضافة الطبيب بنجاح.', 'Doctor profile created successfully.'),
+      });
+      setNewDocSlug('');
+      setNewDocNameAr('');
+      setNewDocNameEn('');
+      setNewDocSpecialtyAr('');
+      setNewDocSpecialtyEn('');
+      setNewDocBioAr('');
+      setNewDocBioEn('');
+      setNewDocExp('');
+      setNewDocImage('');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error creating doctor profile';
+      setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  const startEditDoctor = (d: DoctorRow) => {
+    setEditingDoctorSlug(d.slug);
+    setEditDocNameAr(d.name_ar);
+    setEditDocNameEn(d.name_en);
+    setEditDocSpecialtyAr(d.specialty_ar || '');
+    setEditDocSpecialtyEn(d.specialty_en || '');
+    setEditDocBioAr(d.bio_ar || '');
+    setEditDocBioEn(d.bio_en || '');
+    setEditDocExp(d.years_experience ?? '');
+    setEditDocImage(d.image_url || '');
+  };
+
+  const cancelEditDoctor = () => {
+    setEditingDoctorSlug(null);
+  };
+
+  const handleSaveDoctorEdit = async (slug: string) => {
+    if (!supabase) return;
+    const nameAr = editDocNameAr.trim();
+    const nameEn = editDocNameEn.trim();
+    const specialtyAr = editDocSpecialtyAr.trim();
+    const specialtyEn = editDocSpecialtyEn.trim();
+
+    if (!nameAr || !nameEn || !specialtyAr || !specialtyEn) {
+      setBannerMessage({
+        type: 'error',
+        text: bilingual(
+          language,
+          'يرجى ملء الاسم والتخصص بالعربية والإنجليزية.',
+          'Please fill name and specialty in both languages.',
+        ),
+      });
+      return;
+    }
+
+    try {
+      const expNum = editDocExp === '' ? null : parseInt(String(editDocExp), 10);
+      const { data, error } = await supabase
+        .from('doctors')
+        .update({
+          name_ar: nameAr,
+          name_en: nameEn,
+          specialty_ar: specialtyAr,
+          specialty_en: specialtyEn,
+          bio_ar: editDocBioAr.trim(),
+          bio_en: editDocBioEn.trim(),
+          years_experience: isNaN(expNum as number) ? null : expNum,
+          image_url: editDocImage.trim() || null,
+        })
+        .eq('slug', slug)
+        .select()
+        .single();
+
+      if (error) throw error;
+      if (data) {
+        setDoctors((prev) => prev.map((d) => (d.slug === slug ? data : d)));
+      }
+      setEditingDoctorSlug(null);
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, 'تم حفظ تعديلات الطبيب بنجاح.', 'Doctor profile updated successfully.'),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error updating doctor profile';
+      setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  const handleToggleDoctorActive = async (doctor: DoctorRow) => {
+    if (!supabase) return;
+    const nextActive = !doctor.is_active;
+    try {
+      const { data, error } = await supabase
+        .from('doctors')
+        .update({ is_active: nextActive })
+        .eq('slug', doctor.slug)
+        .select()
+        .single();
+      if (error) throw error;
+      if (data) {
+        setDoctors((prev) => prev.map((d) => (d.slug === doctor.slug ? { ...d, ...data } : d)));
+      }
+      setBannerMessage({
+        type: 'success',
+        text: nextActive
+          ? bilingual(language, `تم تفعيل حساب الطبيب: ${doctor.name_ar}`, `Doctor profile activated: ${doctor.name_en}`)
+          : bilingual(
+              language,
+              `تم تعطيل حساب الطبيب: ${doctor.name_ar}. لن يتاح لحجوزات جديدة.`,
+              `Doctor profile deactivated: ${doctor.name_en}. Unavailable for new bookings.`,
+            ),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error updating doctor status';
+      setBannerMessage({ type: 'error', text: msg });
     }
   };
 
@@ -379,7 +872,7 @@ export default function Staff() {
     }
   };
 
-  // Service Configuration (duration, buffer, eligibility)
+  // Service Configuration (duration, buffer, price, eligibility)
   const handleSaveService = async (service: ServiceRow) => {
     if (!supabase) return;
     try {
@@ -388,6 +881,7 @@ export default function Staff() {
         .update({
           duration_minutes: service.duration_minutes,
           buffer_minutes: service.buffer_minutes,
+          price_egp: service.price_egp !== undefined ? service.price_egp : null,
         })
         .eq('slug', service.slug);
       if (error) throw error;
@@ -401,6 +895,31 @@ export default function Staff() {
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Error saving service';
+      setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  const handleSaveDoctorServicePrice = async (doctorSlug: string, serviceSlug: string, priceEgp: number | null) => {
+    if (!supabase) return;
+    try {
+      const { error } = await supabase
+        .from('doctor_services')
+        .update({ price_egp: priceEgp })
+        .match({ doctor_slug: doctorSlug, service_slug: serviceSlug });
+      if (error) throw error;
+      setDoctorServices((prev) =>
+        prev.map((ds) =>
+          ds.doctor_slug === doctorSlug && ds.service_slug === serviceSlug
+            ? { ...ds, price_egp: priceEgp }
+            : ds,
+        ),
+      );
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, 'تم تحديث سعر الخدمة للطبيب بنجاح.', 'Updated doctor service pricing.'),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error updating doctor service price';
       setBannerMessage({ type: 'error', text: msg });
     }
   };
@@ -430,11 +949,13 @@ export default function Staff() {
     }
   };
 
-  // Filtered appointments
-  const filteredAppointments = useMemo(() => {
-    if (statusFilter === 'all') return appointments;
-    return appointments.filter((a) => a.status === statusFilter);
-  }, [appointments, statusFilter]);
+  // Both staff roles share appointment and patient workflows. A receptionist
+  // is redirected away from administration tabs even if role state changes;
+  // the operational dashboard tab (issue #88) is staff-shared like the
+  // roster, and the administrator keeps their analytics/finance tabs.
+  const activeTab: typeof currentTab = isAdmin || currentTab === 'dashboard' || currentTab === 'appointments' || currentTab === 'patients' || currentTab === 'waitlist' ? currentTab : 'appointments';
+
+  const rosterTotalPagesLabel = rosterTotalPages(roster.total, STAFF_ROSTER_PAGE_SIZE);
 
   // Filtered doctor hours and exceptions
   const currentDoctorWeekly = useMemo(() => {
@@ -476,7 +997,7 @@ export default function Staff() {
               ) : (
                 <AlertCircle className="w-4 h-4 flex-shrink-0" />
               )}
-              <span>{bannerMessage.text}</span>
+              <span>{bannerMessage.text}{(bannerMessage.bookingReference || bannerMessage.appointmentId) && <> · {bilingual(language, 'رقم الحجز', 'Booking ID')}: <code className="select-all" data-testid="staff-booking-reference">{bannerMessage.bookingReference ?? bannerMessage.appointmentId}</code> <span className="text-xs opacity-80">{bilingual(language, 'ابحث به في القائمة للوصول للموعد', 'search it in the roster to open the appointment')}</span></>}</span>
             </div>
             <button
               onClick={() => setBannerMessage(null)}
@@ -513,9 +1034,9 @@ export default function Staff() {
               <p># Required deployment secrets:</p>
               <p>VITE_SUPABASE_URL=https://your-project.supabase.co</p>
               <p>VITE_SUPABASE_ANON_KEY=eyJ...</p>
-              <p># Register authorized employee in SQL:</p>
-              <p>insert into public.staff_members (user_id, display_name)</p>
-              <p>values ('user-uuid', 'Staff Member');</p>
+              <p># Register an authorized employee (role: administrator or receptionist):</p>
+              <p>insert into public.staff_members (user_id, display_name, role)</p>
+              <p>values ('user-uuid', 'Staff Member', 'administrator');</p>
             </div>
           </div>
         ) : !isStaffAuthorized ? (
@@ -625,14 +1146,24 @@ export default function Staff() {
                   </h3>
                   <span className="text-xs text-emerald-600 font-medium flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    {bilingual(language, 'حساب موظف معتمد', 'Authorized Staff Member')}
+                    {isAdmin
+                      ? bilingual(
+                          language,
+                          'حساب موظف معتمد · مدير العيادة',
+                          'Authorized Staff Member · Clinic Administrator',
+                        )
+                      : bilingual(
+                          language,
+                          'حساب موظف معتمد · موظف استقبال',
+                          'Authorized Staff Member · Receptionist',
+                        )}
                   </span>
                 </div>
               </div>
 
               <div className="flex items-center gap-2">
                 <button
-                  onClick={loadDashboardData}
+                  onClick={refreshDashboard}
                   disabled={loadingData}
                   className="btn-outline text-xs py-2 px-3"
                 >
@@ -649,47 +1180,83 @@ export default function Staff() {
               </div>
             </div>
 
-            {/* Navigation Tabs */}
+            {/* Navigation Tabs — the receptionist sees the shared
+                appointment workflow; administration tabs render for the
+                administrator role only (server-side RLS owns the boundary;
+                hiding controls here never replaces it). */}
             <div className="flex border-b border-neutral-200 bg-white rounded-t-2xl px-4 overflow-x-auto">
               {[
-                { id: 'appointments', labelAr: 'المواعيد والحجوزات', labelEn: 'Appointments', icon: Calendar },
-                { id: 'weekly', labelAr: 'ساعات العمل الأسبوعية', labelEn: 'Weekly Hours', icon: Clock },
-                { id: 'exceptions', labelAr: 'الاستثناءات والإجازات', labelEn: 'Schedule Exceptions', icon: ShieldCheck },
-                { id: 'services', labelAr: 'الخدمات والتأهيل والمدد', labelEn: 'Services & Durations', icon: Stethoscope },
-              ].map((tab) => {
-                const Icon = tab.icon;
-                const active = currentTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    onClick={() => setCurrentTab(tab.id as typeof currentTab)}
-                    className={`flex items-center gap-2 py-4 px-4 text-sm font-semibold border-b-2 transition-all whitespace-nowrap ${
-                      active
-                        ? 'border-primary-600 text-primary-700'
-                        : 'border-transparent text-neutral-500 hover:text-neutral-800'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" />
-                    <span>{bilingual(language, tab.labelAr, tab.labelEn)}</span>
-                  </button>
-                );
-              })}
+                { id: 'dashboard', labelAr: 'لوحة الاستقبال التشغيلية', labelEn: 'Reception Dashboard', icon: LayoutDashboard, adminOnly: false },
+                { id: 'appointments', labelAr: 'المواعيد والحجوزات', labelEn: 'Appointments', icon: Calendar, adminOnly: false },
+                { id: 'patients', labelAr: 'سجلات المرضى', labelEn: 'Patient Records', icon: UserCheck, adminOnly: false },
+                { id: 'waitlist', labelAr: 'قائمة الانتظار', labelEn: 'Waitlist', icon: ClipboardList, adminOnly: false },
+                { id: 'doctors', labelAr: 'أطباء العيادة', labelEn: 'Doctor Profiles', icon: UserCheck, adminOnly: true },
+                { id: 'weekly', labelAr: 'ساعات العمل الأسبوعية', labelEn: 'Weekly Hours', icon: Clock, adminOnly: true },
+                { id: 'exceptions', labelAr: 'الاستثناءات والإجازات', labelEn: 'Schedule Exceptions', icon: ShieldCheck, adminOnly: true },
+                { id: 'services', labelAr: 'الخدمات والتأهيل والمدد', labelEn: 'Services & Durations', icon: Stethoscope, adminOnly: true },
+                { id: 'finance', labelAr: 'الإيرادات والمصروفات', labelEn: 'Revenue & Expenses', icon: DollarSign, adminOnly: true },
+                { id: 'analytics', labelAr: 'التحليلات والتقارير', labelEn: 'Analytics & Reports', icon: Activity, adminOnly: true },
+              ]
+                .filter((tab) => !tab.adminOnly || isAdmin)
+                .map((tab) => {
+                  const Icon = tab.icon;
+                  const active = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      onClick={() => setCurrentTab(tab.id as typeof currentTab)}
+                      className={`flex items-center gap-2 py-4 px-4 text-sm font-semibold border-b-2 transition-all whitespace-nowrap ${
+                        active
+                          ? 'border-primary-600 text-primary-700'
+                          : 'border-transparent text-neutral-500 hover:text-neutral-800'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" />
+                      <span>{bilingual(language, tab.labelAr, tab.labelEn)}</span>
+                    </button>
+                  );
+                })}
             </div>
 
-            {/* TAB 1: Appointments List */}
-            {currentTab === 'appointments' && (
+            {/* TAB 1: Appointments List — the shared staff workflow, open to
+                both the receptionist and the administrator */}
+            {activeTab === 'appointments' && (
               <div className="card p-6 rounded-t-none space-y-5 animate-fade-in">
                 <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-neutral-100 pb-4">
                   <h4 className="font-bold text-neutral-900 text-base">
                     {bilingual(language, 'قائمة المواعيد', 'Appointment Roster')}
                   </h4>
-                  <div className="flex items-center gap-1.5 bg-neutral-100 p-1 rounded-xl text-xs">
-                    {(['all', 'confirmed', 'cancelled', 'completed'] as const).map((s) => (
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAppointmentWorkflow(null)}
+                      className="btn-primary text-xs py-2 px-3"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {bilingual(language, 'حجز موعد جديد', 'New Appointment')}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="staff-track-booking"
+                      onClick={() => {
+                        const search = document.getElementById('staff-booking-search');
+                        search?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        search?.focus();
+                      }}
+                      className="btn-outline text-xs py-2 px-3"
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                      {bilingual(language, 'تتبّع الحجز', 'Track booking')}
+                    </button>
+                    <div className="flex items-center gap-1.5 bg-neutral-100 p-1 rounded-xl text-xs">
+                    {(['all', 'pending', 'confirmed', 'cancelled', 'completed'] as const).map((s) => (
                       <button
                         key={s}
-                        onClick={() => setStatusFilter(s)}
+                        type="button"
+                        data-testid={`roster-status-${s}`}
+                        onClick={() => patchRosterFilters({ status: s })}
                         className={`px-3 py-1.5 rounded-lg capitalize font-medium transition-all ${
-                          statusFilter === s
+                          rosterFilters.status === s
                             ? 'bg-white shadow text-neutral-900 font-semibold'
                             : 'text-neutral-500 hover:text-neutral-800'
                         }`}
@@ -698,124 +1265,969 @@ export default function Staff() {
                           language,
                           s === 'all'
                             ? 'الكل'
-                            : s === 'confirmed'
-                              ? 'المؤكدة'
-                              : s === 'cancelled'
-                                ? 'الملغاة'
-                                : 'المكتملة',
+                            : s === 'pending'
+                              ? 'قيد الانتظار'
+                              : s === 'confirmed'
+                                ? 'المؤكدة'
+                                : s === 'cancelled'
+                                  ? 'الملغاة'
+                                  : 'المكتملة',
                           s,
                         )}
                       </button>
                     ))}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="roster-sort"
+                      onClick={() => patchRosterFilters({ sort: rosterFilters.sort === 'newest' ? 'oldest' : 'newest' })}
+                      className="btn-outline text-xs py-2 px-3"
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      {bilingual(
+                        language,
+                        rosterFilters.sort === 'newest' ? 'الترتيب: الأحدث أولاً' : 'الترتيب: الأقدم أولاً',
+                        rosterFilters.sort === 'newest' ? 'Sort: Newest first' : 'Sort: Oldest first',
+                      )}
+                    </button>
                   </div>
                 </div>
 
-                {filteredAppointments.length === 0 ? (
-                  <p className="text-center py-8 text-neutral-400 text-sm">
-                    {bilingual(language, 'لا توجد مواعيد مسجلة ضمن هذا التصنيف.', 'No appointments in this category.')}
+                {/* Roster filters (issue #28): the Cairo-default date window,
+                    an optional date range, doctor, and status all combine
+                    server-side with one partial live search. Sizes are
+                    bounded by the RPC and pagination — the browser never
+                    filters the full appointment history. */}
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
+                      {bilingual(language, 'من تاريخ (افتراضيًا اليوم بتوقيت القاهرة)', 'From date (defaults to today, Cairo)')}
+                    </label>
+                    <input
+                      type="date"
+                      data-testid="roster-date-from"
+                      value={rosterFilters.dateFrom ?? ''}
+                      disabled={rosterFilters.allDates}
+                      onChange={(e) => patchRosterFilters({ dateFrom: e.target.value || null })}
+                      className="input-field text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
+                      {bilingual(language, 'إلى تاريخ', 'To date')}
+                    </label>
+                    <input
+                      type="date"
+                      data-testid="roster-date-to"
+                      value={rosterFilters.dateTo ?? ''}
+                      disabled={rosterFilters.allDates}
+                      min={rosterFilters.dateFrom ?? undefined}
+                      onChange={(e) => patchRosterFilters({ dateTo: e.target.value || null })}
+                      className="input-field text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
+                      {bilingual(language, 'الطبيب', 'Doctor')}
+                    </label>
+                    <select
+                      data-testid="roster-doctor-filter"
+                      value={rosterFilters.doctor}
+                      onChange={(e) => patchRosterFilters({ doctor: e.target.value })}
+                      className="input-field text-sm"
+                    >
+                      <option value="">{bilingual(language, 'كل الأطباء', 'All doctors')}</option>
+                      {doctors.map((d) => (
+                        <option key={d.slug} value={d.slug}>
+                          {english ? d.name_en : d.name_ar}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex items-end gap-2">
+                    <button
+                      type="button"
+                      data-testid="roster-all-dates"
+                      onClick={() => patchRosterFilters({ allDates: !rosterFilters.allDates })}
+                      aria-pressed={rosterFilters.allDates}
+                      className={`btn-outline text-xs py-2 px-3 ${rosterFilters.allDates ? 'font-semibold border-primary-400 text-primary-700' : ''}`}
+                    >
+                      <Calendar className="w-3.5 h-3.5" />
+                      {bilingual(language, 'كل التواريخ', 'All dates')}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live partial search (issue #28): Booking ID, Patient ID,
+                    patient name, phone, e-mail — no submit button; the
+                    debounced effect reaches the database seam directly. */}
+                <div>
+                  <label className="text-xs font-semibold text-neutral-700 mb-1.5 block">
+                    {bilingual(language, 'بحث فوري (بدون زر)', 'Live search (no submit button)')}
+                  </label>
+                  <input
+                    type="search"
+                    id="staff-booking-search"
+                    data-testid="roster-search"
+                    value={rosterFilters.query}
+                    onChange={(e) => patchRosterFilters({ query: e.target.value })}
+                    placeholder={bilingual(
+                      language,
+                      'جزء من رقم الحجز أو رقم المريض (P…) أو اسم المريض أو الهاتف أو البريد الإلكتروني…',
+                      'Partial booking ID, patient ID (P…), patient name, phone, or e-mail…',
+                    )}
+                    className="input-field text-sm"
+                  />
+                  <p className="text-xs text-neutral-500 mt-1.5">
+                    {bilingual(
+                      language,
+                      'يتم البحث تلقائيًا أثناء الكتابة: رقم حجز جزئي، رقم مريض جزئي، اسم، هاتف (بأي تنسيق مع +20 أو 0)، أو بريد إلكتروني.',
+                      'Searching runs automatically while you type: partial booking ID, patient ID, name, phone (in +20 or 0 formats), or e-mail.',
+                    )}
                   </p>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left rtl:text-right text-xs">
-                      <thead className="bg-neutral-50 text-neutral-500 uppercase font-semibold">
-                        <tr>
-                          <th className="p-3">{bilingual(language, 'المريض', 'Patient')}</th>
-                          <th className="p-3">{bilingual(language, 'التاريخ والوقت (القاهرة)', 'Date & Time')}</th>
-                          <th className="p-3">{bilingual(language, 'الطبيب والخدمة', 'Doctor & Service')}</th>
-                          <th className="p-3">{bilingual(language, 'الحالة', 'Status')}</th>
-                          <th className="p-3 text-center">{bilingual(language, 'إجراءات الموظف', 'Staff Actions')}</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-neutral-100">
-                        {filteredAppointments.map((a) => (
-                          <tr key={a.id} className="hover:bg-neutral-50/80">
-                            <td className="p-3 font-medium text-neutral-900">
-                              <div>{a.full_name}</div>
-                              <div className="text-neutral-400 font-normal">{a.phone}</div>
-                              {a.email && <div className="text-neutral-400 font-normal">{a.email}</div>}
-                              {a.needs_reconciliation && (
-                                <div
-                                  className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-semibold max-w-full"
-                                  title={bilingual(
-                                    language,
-                                    'موعد قديم لم يمكن ربطه إلكترونياً؛ راجعه مع إدارة العيادة قبل اعتماده.',
-                                    'Legacy appointment that could not be mapped automatically; review manually before trusting it.',
+                </div>
+
+                <p className="text-xs text-neutral-500 flex items-center gap-2">
+                  {rosterLoading && <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />}
+                  <span data-testid="roster-result-info">
+                    {rosterLoading && roster.rows.length === 0
+                      ? bilingual(language, 'جارٍ تحميل قائمة المواعيد...', 'Loading the appointment roster...')
+                      : rosterLoading
+                        ? bilingual(language, 'جارٍ تحديث القائمة...', 'Updating the roster...')
+                        : bilingual(
+                            language,
+                            `${roster.total} موعد مطابق للفلاتر الحالية.`,
+                            `${roster.total} appointment(s) match the current filters.`,
+                          )}
+                  </span>
+                </p>
+
+                {rosterError && (
+                  <div
+                    data-testid="roster-error"
+                    className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2"
+                    role="alert"
+                  >
+                    <span className="flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                      {rosterError}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="roster-retry"
+                      onClick={() => void loadRoster(rosterFilters)}
+                      className="btn-outline text-xs py-1.5 px-3 text-red-700 hover:border-red-200"
+                    >
+                      {bilingual(language, 'إعادة المحاولة', 'Retry')}
+                    </button>
+                  </div>
+                )}
+
+                {rosterLoading && roster.rows.length === 0
+                  ? (
+                    <div className="text-center py-8 flex flex-col items-center justify-center gap-2" data-testid="roster-loading">
+                      <Loader2 className="w-6 h-6 text-primary-600 animate-spin" />
+                      <p className="text-neutral-500 text-sm">
+                        {bilingual(language, 'جارٍ تحميل مواعيد هذا التاريخ...', 'Loading this date\'s appointments...')}
+                      </p>
+                    </div>
+                  )
+                  : roster.rows.length === 0
+                    ? (
+                      <div className="text-center py-8 space-y-1" data-testid="roster-empty">
+                        <p className="text-neutral-400 text-sm">
+                          {bilingual(
+                            language,
+                            'لا توجد مواعيد مطابقة للفلاتر والبحث الحالي.',
+                            'No appointments match the current filters and search.',
+                          )}
+                        </p>
+                      </div>
+                    )
+                    : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left rtl:text-right text-xs">
+                          <thead className="bg-neutral-50 text-neutral-500 uppercase font-semibold">
+                            <tr>
+                              <th className="p-3">{bilingual(language, 'رقم الحجز', 'Booking ID')}</th>
+                              <th className="p-3">{bilingual(language, 'المريض', 'Patient')}</th>
+                              <th className="p-3">{bilingual(language, 'التاريخ والوقت (القاهرة)', 'Date & Time')}</th>
+                              <th className="p-3 hidden md:table-cell">{bilingual(language, 'الطبيب والخدمة', 'Doctor & Service')}</th>
+                              <th className="p-3">{bilingual(language, 'الحالة', 'Status')}</th>
+                              <th className="p-3 text-center">{bilingual(language, 'إجراءات الموظف', 'Staff Actions')}</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-neutral-100">
+                            {roster.rows.map((a) => (
+                              <tr
+                                key={a.id}
+                                data-testid="appointment-row"
+                                data-appointment-id={a.id}
+                                className="hover:bg-neutral-50/80 cursor-pointer"
+                                onClick={() => setRosterDetail(a)}
+                                title={bilingual(language, 'افتح تفاصيل الموعد', 'Open appointment details')}
+                              >
+                                <td className="p-3">
+                                  <code
+                                    className="select-all font-bold text-neutral-900 tracking-wider"
+                                    data-testid="row-booking-reference"
+                                  >
+                                    {a.booking_reference}
+                                  </code>
+                                  <div className="mt-0.5 text-neutral-400 font-normal">
+                                    <Eye className="w-3 h-3 inline -mt-0.5" />
+                                    {' '}
+                                    <span className="underline decoration-dotted">{bilingual(language, 'التفاصيل', 'Details')}</span>
+                                  </div>
+                                </td>
+                                <td className="p-3 font-medium text-neutral-900">
+                                  <div>{a.full_name}</div>
+                                  <div className="text-neutral-400 font-normal">{a.phone}</div>
+                                  {a.email && <div className="text-neutral-400 font-normal">{a.email}</div>}
+                                  {a.patient_code && (
+                                    <div className="text-neutral-500 font-normal">
+                                      {bilingual(language, 'رقم المريض', 'Patient ID')}: <code className="select-all">{a.patient_code}</code>
+                                    </div>
                                   )}
-                                >
-                                  <AlertCircle className="w-3 h-3 flex-shrink-0" />
-                                  <span className="truncate">
+                                  {a.needs_reconciliation && (
+                                    <div
+                                      className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-semibold max-w-full"
+                                      title={bilingual(
+                                        language,
+                                        'موعد قديم لم يمكن ربطه إلكترونياً؛ راجعه مع إدارة العيادة قبل اعتماده.',
+                                        'Legacy appointment that could not be mapped automatically; review manually before trusting it.',
+                                      )}
+                                    >
+                                      <AlertCircle className="w-3 h-3 flex-shrink-0" />
+                                      <span className="truncate">
+                                        {bilingual(
+                                          language,
+                                          'يحتاج مراجعة يدوية',
+                                          'Needs manual review',
+                                        )}
+                                      </span>
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="p-3 text-neutral-700">
+                                  <div className="font-semibold">{a.appointment_date}</div>
+                                  <div>{formatSlotLabel(a.appointment_time, language)}</div>
+                                </td>
+                                <td className="p-3 text-neutral-700 hidden md:table-cell">
+                                  <div className="font-medium text-neutral-900">
+                                    {english ? a.doctor_l10n.en ?? a.doctor : a.doctor_l10n.ar ?? a.doctor}
+                                  </div>
+                                  <div className="text-neutral-500">
+                                    {(a.services?.length ? a.services : [{ service: a.service, service_l10n: a.service_l10n }])
+                                      .map((service) => english
+                                        ? service.service_l10n?.en ?? service.service ?? a.service
+                                        : service.service_l10n?.ar ?? service.service ?? a.service)
+                                      .join(' + ')}
+                                  </div>
+                                </td>
+                                <td className="p-3">
+                                  <span
+                                    className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                                      a.status === 'confirmed'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : a.status === 'cancelled'
+                                          ? 'bg-red-100 text-red-800'
+                                          : a.status === 'completed'
+                                            ? 'bg-primary-100 text-primary-800'
+                                            : 'bg-amber-100 text-amber-800'
+                                    }`}
+                                  >
                                     {bilingual(
                                       language,
-                                      'يحتاج مراجعة يدوية',
-                                      'Needs manual review',
+                                      a.status === 'pending'
+                                        ? 'قيد الانتظار'
+                                        : a.status === 'confirmed'
+                                          ? 'مؤكدة'
+                                          : a.status === 'cancelled'
+                                            ? 'ملغاة'
+                                            : 'مكتملة',
+                                      a.status === 'pending'
+                                        ? 'Pending'
+                                        : a.status === 'confirmed'
+                                          ? 'Confirmed'
+                                          : a.status === 'cancelled'
+                                            ? 'Cancelled'
+                                            : 'Completed',
                                     )}
                                   </span>
-                                </div>
-                              )}
-                            </td>
-                            <td className="p-3 text-neutral-700">
-                              <div className="font-semibold">{a.appointment_date}</div>
-                              <div>{formatSlotLabel(a.appointment_time, language)}</div>
-                            </td>
-                            <td className="p-3 text-neutral-700">
-                              <div className="font-medium text-neutral-900">{a.doctor}</div>
-                              <div className="text-neutral-500">{a.service}</div>
-                            </td>
-                            <td className="p-3">
-                              <span
-                                className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                                  a.status === 'confirmed'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : a.status === 'cancelled'
-                                      ? 'bg-red-100 text-red-800'
-                                      : a.status === 'completed'
-                                        ? 'bg-primary-100 text-primary-800'
-                                        : 'bg-amber-100 text-amber-800'
-                                }`}
-                              >
-                                {a.status}
-                              </span>
-                            </td>
-                            <td className="p-3">
-                              <div className="flex items-center justify-center gap-1.5">
-                                {a.status === 'confirmed' && (
-                                  <>
+                                </td>
+                                <td className="p-3" onClick={(event) => event.stopPropagation()}>
+                                  <div className="flex items-center justify-center gap-1.5">
+                                    {a.status === 'confirmed' && (
+                                      <>
+                                        <button
+                                          onClick={() => setAppointmentWorkflow(a)}
+                                          title={bilingual(language, 'تعديل الموعد وبيانات المريض', 'Edit appointment and patient details')}
+                                          className="p-1.5 rounded-lg bg-primary-50 text-primary-700 hover:bg-primary-100"
+                                        >
+                                          <Pencil className="w-4 h-4" />
+                                        </button>
+                                        <button
+                                          onClick={() => updateAppointmentStatus(a.id, 'completed')}
+                                          title={bilingual(language, 'اكتمال الزيارة', 'Mark Completed')}
+                                          disabled={rosterBusy}
+                                          className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                                        >
+                                          <CheckCircle2 className="w-4 h-4" />
+                                        </button>
+                                        <button
+                                          onClick={() => updateAppointmentStatus(a.id, 'cancelled')}
+                                          title={bilingual(language, 'إلغاء الموعد', 'Cancel Appointment')}
+                                          disabled={rosterBusy}
+                                          className="p-1.5 rounded-lg bg-red-50 text-red-700 hover:bg-red-100 disabled:opacity-50"
+                                        >
+                                          <XCircle className="w-4 h-4" />
+                                        </button>
+                                      </>
+                                    )}
                                     <button
-                                      onClick={() => updateAppointmentStatus(a.id, 'completed')}
-                                      title={bilingual(language, 'اكتمال الزيارة', 'Mark Completed')}
-                                      className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                                      onClick={() => setRosterDetail(a)}
+                                      title={bilingual(language, 'تفاصيل الموعد', 'Appointment details')}
+                                      className="p-1.5 rounded-lg bg-neutral-100 text-neutral-700 hover:bg-neutral-200"
                                     >
-                                      <CheckCircle2 className="w-4 h-4" />
+                                      <Eye className="w-4 h-4" />
                                     </button>
-                                    <button
-                                      onClick={() => updateAppointmentStatus(a.id, 'cancelled')}
-                                      title={bilingual(language, 'إلغاء الموعد', 'Cancel Appointment')}
-                                      className="p-1.5 rounded-lg bg-red-50 text-red-700 hover:bg-red-100"
+                                    <a
+                                      href={`tel:${a.phone.replace(/[^+\d]/g, '')}`}
+                                      title={bilingual(language, 'اتصال بالمريض', 'Call Patient')}
+                                      className="p-1.5 rounded-lg bg-neutral-100 text-neutral-700 hover:bg-neutral-200"
                                     >
-                                      <XCircle className="w-4 h-4" />
-                                    </button>
-                                  </>
-                                )}
-                                <a
-                                  href={`tel:${a.phone.replace(/[^+\d]/g, '')}`}
-                                  title={bilingual(language, 'اتصال بالمريض', 'Call Patient')}
-                                  className="p-1.5 rounded-lg bg-neutral-100 text-neutral-700 hover:bg-neutral-200"
-                                >
-                                  <Phone className="w-4 h-4" />
-                                </a>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                                      <Phone className="w-4 h-4" />
+                                    </a>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                {roster.total > STAFF_ROSTER_PAGE_SIZE && !rosterLoading && (
+                  <div className="flex flex-col sm:flex-row items-center justify-between gap-2 border-t border-neutral-100 pt-4">
+                    <button
+                      type="button"
+                      data-testid="roster-page-prev"
+                      onClick={() => shiftRosterPage(-1)}
+                      disabled={rosterFilters.page === 0}
+                      className="btn-outline text-xs py-2 px-3 disabled:opacity-40"
+                    >
+                      {bilingual(language, 'الصفحة السابقة', 'Previous page')}
+                    </button>
+                    <span data-testid="roster-pagination-info" className="text-xs text-neutral-500">
+                      {bilingual(
+                        language,
+                        `صفحة ${rosterFilters.page + 1} من ${rosterTotalPagesLabel} · ${roster.total} موعد`,
+                        `Page ${rosterFilters.page + 1} of ${rosterTotalPagesLabel} · ${roster.total} appointments`,
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="roster-page-next"
+                      onClick={() => shiftRosterPage(1)}
+                      disabled={rosterFilters.page + 1 >= rosterTotalPagesLabel}
+                      className="btn-outline text-xs py-2 px-3 disabled:opacity-40"
+                    >
+                      {bilingual(language, 'الصفحة التالية', 'Next page')}
+                    </button>
                   </div>
+                )}
+
+                {rosterDetail && (
+                  <StaffAppointmentDetail
+                    appointment={rosterDetail}
+                    busy={rosterBusy}
+                    onClose={() => setRosterDetail(null)}
+                    onEdit={(appointment) => {
+                      setRosterDetail(null);
+                      setAppointmentWorkflow(appointment);
+                    }}
+                    onStatusChange={(id, status) => void updateAppointmentStatus(id, status)}
+                  />
+                )}
+
+                {appointmentWorkflow !== false && (
+                  <StaffAppointmentWorkflow
+                    key={appointmentWorkflow?.id ?? 'new-appointment'}
+                    appointment={appointmentWorkflow || undefined}
+                    onCancel={() => setAppointmentWorkflow(false)}
+                    onSaved={(booking) => {
+                      setAppointmentWorkflow(false);
+                      setBannerMessage({
+                        type: 'success',
+                        text: appointmentWorkflow
+                          ? bilingual(language, 'تم حفظ التعديلات. تواصل مع المريض يدويًا.', 'Changes saved. Contact the patient manually.')
+                          : bilingual(language, 'تم تأكيد الموعد. أعطِ المريض رقم الحجز لمتابعته.', 'Appointment confirmed. Share the booking ID with the patient.'),
+                        appointmentId: booking.id,
+                        bookingReference: booking.bookingReference,
+                      });
+                      refreshDashboard();
+                    }}
+                  />
                 )}
               </div>
             )}
 
-            {/* TAB 2: Doctor Weekly Hours */}
-            {currentTab === 'weekly' && (
+            {activeTab === 'dashboard' && (
+              <div className="card p-6 rounded-t-none animate-fade-in">
+                <StaffReceptionDashboard />
+              </div>
+            )}
+
+            {activeTab === 'patients' && (
+              <div className="card p-6 rounded-t-none space-y-6 animate-fade-in" data-testid="patient-records">
+                <section className="space-y-3">
+                  <h4 className="font-bold text-neutral-900 text-base">{bilingual(language, 'بحث سجلات المرضى', 'Search patient records')}</h4>
+                  <form className="flex flex-col sm:flex-row gap-2" onSubmit={(event) => { event.preventDefault(); void searchPatientRecords(); }}>
+                    <input
+                      type="search"
+                      value={recordQuery}
+                      onChange={(event) => setRecordQuery(event.target.value)}
+                      placeholder={bilingual(language, 'الهاتف، أو معرّف المريض، أو الاسم، أو البريد الإلكتروني', 'Phone, patient ID, name, or email')}
+                      aria-label={bilingual(language, 'بحث برقم الهاتف أو معرّف المريض أو الاسم أو البريد الإلكتروني', 'Search by phone, patient ID, name, or email')}
+                      className="input-field text-sm flex-1"
+                    />
+                    <button className="btn-primary text-sm" disabled={patientSearchLoading || !recordQuery.trim()}>
+                      {patientSearchLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                      {bilingual(language, 'بحث', 'Search')}
+                    </button>
+                  </form>
+                  <p className="text-xs text-neutral-500">{bilingual(language, 'يُعرض تطابق معرّف المريض والهاتف أولاً. اختر السجل صراحةً عند وجود أكثر من نتيجة.', 'Patient ID and phone matches appear first. Select a record explicitly when several results match.')}</p>
+                  {patientMatches.length > 0 && (
+                    <ul className="divide-y divide-neutral-100 border border-neutral-200 rounded-xl" aria-label={bilingual(language, 'نتائج سجلات المرضى', 'Patient record results')}>
+                      {patientMatches.map((record) => (
+                        <li key={record.id}>
+                          <button type="button" onClick={() => void openPatientRecord(record)} className="w-full text-left rtl:text-right p-3 hover:bg-neutral-50 flex items-center justify-between gap-3">
+                            <span><strong className="block text-sm text-neutral-900">{record.full_name}</strong><span className="text-xs text-neutral-500">{bilingual(language, 'رقم المريض', 'Patient ID')}: <code className="select-all">{record.patient_code}</code> · {record.phone}{record.email ? ` · ${record.email}` : ''}</span></span>
+                            <ChevronDown className="w-4 h-4 text-neutral-400 -rotate-90" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {recordQuery.trim() && !patientSearchLoading && patientMatches.length === 0 && (
+                    <p className="text-sm text-neutral-500">{bilingual(language, 'لا توجد سجلات مطابقة. يمكنك إنشاء سجل جديد أدناه.', 'No matching records. You can create a new record below.')}</p>
+                  )}
+                </section>
+
+                <details className="border border-neutral-200 rounded-xl p-4">
+                  <summary className="cursor-pointer font-semibold text-sm text-neutral-800 flex items-center gap-2"><UserPlus className="w-4 h-4" />{bilingual(language, 'إنشاء سجل مريض', 'Create patient record')}</summary>
+                  <div className="grid sm:grid-cols-3 gap-3 mt-4">
+                    <label className="text-xs text-neutral-600">{bilingual(language, 'الاسم الكامل', 'Full name')}<input className="input-field mt-1" value={newPatientName} onChange={(e) => setNewPatientName(e.target.value)} /></label>
+                    <label className="text-xs text-neutral-600">{bilingual(language, 'رقم الهاتف', 'Phone number')}<input className="input-field mt-1" type="tel" value={newPatientPhone} onChange={(e) => setNewPatientPhone(e.target.value)} /></label>
+                    <label className="text-xs text-neutral-600">{bilingual(language, 'البريد الإلكتروني (اختياري)', 'Email (optional)')}<input className="input-field mt-1" type="email" value={newPatientEmail} onChange={(e) => setNewPatientEmail(e.target.value)} /></label>
+                  </div>
+                  <PatientRecordMatchCandidates
+                    records={newPatientMatches}
+                    fullName={newPatientName}
+                    phone={newPatientPhone}
+                    email={newPatientEmail}
+                    language={language}
+                    testId="new-patient-matches"
+                    className="mt-3 rounded-xl"
+                    showEmail
+                    onSelect={(record) => {
+                      setNewPatientName('');
+                      setNewPatientPhone('');
+                      setNewPatientEmail('');
+                      setNewPatientFallbackMatches([]);
+                      void openPatientRecord(record);
+                      setBannerMessage({
+                        type: 'success',
+                        text: bilingual(language, 'تم اختيار سجل المريض الحالي وتجنب التكرار.', 'Selected existing patient record; duplicate avoided.'),
+                      });
+                    }}
+                  />
+                  <button type="button" className="btn-primary text-sm mt-3" onClick={() => void addPatientRecord()} disabled={!newPatientName.trim() || !newPatientPhone.trim() || newPatientContactMatches.length > 0}>{bilingual(language, 'إنشاء السجل', 'Create record')}</button>
+                  <p className="text-xs text-neutral-500 mt-2">{bilingual(language, 'تُحفظ بيانات التواصل الخاصة بالحجز فقط.', 'Only booking contact details are stored.')}</p>
+                </details>
+
+                {selectedPatient && (
+                  <section className="border-t border-neutral-200 pt-5 space-y-4" aria-label={bilingual(language, 'تفاصيل سجل المريض', 'Patient record details')}>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div><h4 className="font-bold text-lg text-neutral-900">{selectedPatient.full_name}</h4><p className="text-sm text-neutral-600">{bilingual(language, 'رقم المريض', 'Patient ID')}: <code className="select-all" data-testid="selected-patient-id">{selectedPatient.patient_code}</code> · {selectedPatient.phone}{selectedPatient.email ? ` · ${selectedPatient.email}` : ''}</p></div>
+                      <span className="text-xs text-neutral-500">{bilingual(language, 'بيانات التواصل فقط', 'Contact details only')}</span>
+                    </div>
+
+                    {patientReviews.length > 0 && <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-3">
+                      <h5 className="font-semibold text-sm text-amber-900">{bilingual(language, 'مطابقات هاتف تحتاج مراجعة', 'Phone matches for review')}</h5>
+                      {patientReviews.map((review) => <div key={review.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm">
+                        <span>{review.candidate?.full_name ?? bilingual(language, 'سجل مرشح غير متاح', 'Candidate record unavailable')} · {review.candidate?.phone ?? review.candidate_patient_record_id}</span>
+                        <span className="flex gap-2">
+                          <button className="btn-outline text-xs py-1.5" onClick={() => void decidePatientReview(review, 'dismissed_different')}>{bilingual(language, 'شخص مختلف', 'Different person')}</button>
+                          <button className="btn-primary text-xs py-1.5" onClick={() => { if (window.confirm(bilingual(language, 'سيتم دمج السجلين ونقل المواعيد. هل تؤكد؟', 'This merges both records and moves their appointments. Confirm?'))) void decidePatientReview(review, 'confirmed_match'); }}>{bilingual(language, 'تأكيد التطابق والدمج', 'Confirm match and merge')}</button>
+                        </span>
+                      </div>)}
+                    </div>}
+
+                    {(() => {
+                      const { upcoming, past } = categorizeAppointments(patientAppointments);
+                      return <div className="grid lg:grid-cols-2 gap-4">
+                        {[[bilingual(language, 'المواعيد القادمة', 'Upcoming appointments'), upcoming], [bilingual(language, 'المواعيد السابقة', 'Past appointments'), past]].map(([title, rows]) => <div key={String(title)} className="border border-neutral-200 rounded-xl p-4">
+                          <h5 className="font-semibold text-sm mb-2">{title as string}</h5>
+                          {(rows as AppointmentRow[]).length ? <ul className="space-y-2">{(rows as AppointmentRow[]).map((appointment) => <li key={appointment.id} className="text-xs text-neutral-700 border-t border-neutral-100 pt-2"><strong>{appointment.appointment_date} · {appointment.appointment_time}</strong><div>{appointment.doctor} · {appointment.service} · {appointment.status}</div></li>)}</ul> : <p className="text-xs text-neutral-400">{bilingual(language, 'لا توجد مواعيد.', 'No appointments.')}</p>}
+                        </div>)}
+                      </div>;
+                    })()}
+
+                    <div className="border border-neutral-200 rounded-xl p-4 space-y-2">
+                      <h5 className="font-semibold text-sm">{bilingual(language, 'مواعيد قديمة غير مرتبطة', 'Unlinked legacy appointments')}</h5>
+                      <p className="text-xs text-neutral-500">{bilingual(language, 'لا يتم ربط السجل تلقائياً. راجع الاسم والهاتف ثم أكد الربط صراحةً.', 'Records are never linked automatically. Review the name and phone, then explicitly confirm the link.')}</p>
+                      {patientAppointments.filter((appointment) => !appointment.patient_record_id && appointment.full_name.trim().toLowerCase() === selectedPatient.full_name.trim().toLowerCase() && phonesMatch(appointment.phone, selectedPatient.phone)).map((appointment) => <div key={appointment.id} className="flex items-center justify-between gap-3 text-xs border-t border-neutral-100 pt-2"><span>{appointment.full_name} · {appointment.phone} · {appointment.appointment_date}</span><button type="button" className="btn-outline py-1.5 text-xs" onClick={() => { if (window.confirm(bilingual(language, 'هل راجعت بيانات هذا الموعد وتؤكد ربطه بهذا السجل؟', 'Have you reviewed this appointment and confirmed it belongs to this record?'))) void linkLegacyAppointment(appointment.id); }}>{bilingual(language, 'تأكيد الربط', 'Confirm link')}</button></div>)}
+                    </div>
+                    <StaffPatientCrmPanel patientId={selectedPatient.id} />
+                  </section>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'waitlist' && <div className="card p-6 rounded-t-none animate-fade-in"><StaffWaitlistPanel /></div>}
+
+            {/* TAB: Doctor Profiles (administrator only; RLS enforces
+                doctor management at the database boundary) */}
+            {activeTab === 'doctors' && isAdmin && (
+              <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
+                <div>
+                  <h4 className="font-bold text-neutral-900 text-base mb-1">
+                    {bilingual(language, 'إدارة الملفات التعريفية للأطباء', 'Doctor Profiles Management')}
+                  </h4>
+                  <p className="text-xs text-neutral-500 mb-4">
+                    {bilingual(
+                      language,
+                      'إضافة وتعديل بيانات الأطباء وتفعيل أو تعطيل حساباتهم وتحديد الخدمات المؤهلين لها. الأطباء غير النشطين يتم إيقاف حجوزاتهم الجديدة تلقائياً.',
+                      'Create, edit, activate, or deactivate doctor profiles and configure their service eligibility. Inactive doctors are immediately unavailable for new bookings.',
+                    )}
+                  </p>
+                </div>
+
+                {/* Add Doctor Form */}
+                <div className="bg-neutral-50 p-4 sm:p-5 rounded-xl border border-neutral-200 space-y-4">
+                  <h5 className="font-semibold text-xs text-neutral-800 flex items-center gap-1.5">
+                    <Plus className="w-4 h-4 text-primary-600" />
+                    {bilingual(language, 'إضافة طبيب جديد للعيادة', 'Add New Doctor Profile')}
+                  </h5>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'المعرف البرمجي (Slug)', 'Doctor Slug')} *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={newDocSlug}
+                        onChange={(e) => setNewDocSlug(e.target.value)}
+                        placeholder="dr-sarah-ahmed"
+                        className="input-field py-1.5 text-xs font-mono"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'الاسم (إنجليزي)', 'Name (English)')} *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={newDocNameEn}
+                        onChange={(e) => setNewDocNameEn(e.target.value)}
+                        placeholder="Dr. Sarah Ahmed"
+                        className="input-field py-1.5 text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'الاسم (عربي)', 'Name (Arabic)')} *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={newDocNameAr}
+                        onChange={(e) => setNewDocNameAr(e.target.value)}
+                        placeholder="د. سارة أحمد"
+                        className="input-field py-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'التخصص (إنجليزي)', 'Specialty (English)')} *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={newDocSpecialtyEn}
+                        onChange={(e) => setNewDocSpecialtyEn(e.target.value)}
+                        placeholder="Orthodontics"
+                        className="input-field py-1.5 text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'التخصص (عربي)', 'Specialty (Arabic)')} *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={newDocSpecialtyAr}
+                        onChange={(e) => setNewDocSpecialtyAr(e.target.value)}
+                        placeholder="تقويم الأسنان"
+                        className="input-field py-1.5 text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'سنوات الخبرة', 'Years of Experience')}
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={newDocExp}
+                        onChange={(e) => setNewDocExp(e.target.value)}
+                        placeholder="10"
+                        className="input-field py-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'النبذة المهنية (إنجليزي)', 'Bio (English)')}
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={newDocBioEn}
+                        onChange={(e) => setNewDocBioEn(e.target.value)}
+                        placeholder="Experienced orthodontist..."
+                        className="input-field py-1.5 text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-xs text-neutral-500 mb-1 block">
+                        {bilingual(language, 'النبذة المهنية (عربي)', 'Bio (Arabic)')}
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={newDocBioAr}
+                        onChange={(e) => setNewDocBioAr(e.target.value)}
+                        placeholder="استشارية تقويم الأسنان..."
+                        className="input-field py-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-xs text-neutral-500 mb-1 block">
+                      {bilingual(language, 'رابط الصورة (اختياري)', 'Image URL (optional)')}
+                    </label>
+                    <input
+                      type="url"
+                      value={newDocImage}
+                      onChange={(e) => setNewDocImage(e.target.value)}
+                      placeholder="https://images.unsplash.com/..."
+                      className="input-field py-1.5 text-xs"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleCreateDoctor}
+                    disabled={!newDocSlug || !newDocNameEn || !newDocNameAr || !newDocSpecialtyEn || !newDocSpecialtyAr}
+                    className="btn-primary py-2 px-4 text-xs flex items-center gap-1.5 disabled:opacity-40"
+                  >
+                    <Plus className="w-4 h-4" />
+                    {bilingual(language, 'إضافة الطبيب', 'Add Doctor')}
+                  </button>
+                </div>
+
+                {/* Existing Doctors List */}
+                <div>
+                  <h5 className="font-bold text-neutral-900 text-sm mb-3">
+                    {bilingual(language, 'قائمة أطباء العيادة', 'Registered Clinic Doctors')} ({doctors.length})
+                  </h5>
+
+                  {doctors.length === 0 ? (
+                    <p className="text-neutral-400 text-xs py-4">
+                      {bilingual(language, 'لا يوجد أطباء مسجلون حالياً.', 'No doctors registered yet.')}
+                    </p>
+                  ) : (
+                    <div className="space-y-4">
+                      {doctors.map((d) => {
+                        const isEditing = editingDoctorSlug === d.slug;
+                        return (
+                          <div
+                            key={d.slug}
+                            data-doctor-slug={d.slug}
+                            className={`p-4 rounded-xl border-2 transition-all ${
+                              d.is_active
+                                ? 'border-neutral-200 bg-white'
+                                : 'border-neutral-300 bg-neutral-50/70'
+                            }`}
+                          >
+                            {/* Card Header */}
+                            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-b border-neutral-100 pb-3 mb-3">
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className="font-bold text-sm text-neutral-900">
+                                    {english ? d.name_en : d.name_ar}
+                                  </span>
+                                  {d.is_active ? (
+                                    <span className="px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-800 font-medium flex items-center gap-1">
+                                      <CheckCircle2 className="w-3 h-3" />
+                                      {bilingual(language, 'نشط (متاح للحجز)', 'Active (Bookable)')}
+                                    </span>
+                                  ) : (
+                                    <span className="px-2 py-0.5 rounded text-xs bg-red-100 text-red-800 font-medium flex items-center gap-1">
+                                      <XCircle className="w-3 h-3" />
+                                      {bilingual(language, 'معطل (غير متاح للحجز)', 'Inactive (Not Bookable)')}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 text-xs text-neutral-500 mt-0.5">
+                                  <span className="font-mono text-neutral-400">{d.slug}</span>
+                                  <span>·</span>
+                                  <span>{english ? d.specialty_en : d.specialty_ar}</span>
+                                  {d.years_experience !== null && d.years_experience !== undefined && (
+                                    <>
+                                      <span>·</span>
+                                      <span>
+                                        {english
+                                          ? `${d.years_experience} yrs exp`
+                                          : `${d.years_experience} سنوات خبرة`}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2">
+                                {!isEditing && (
+                                  <button
+                                    type="button"
+                                    onClick={() => startEditDoctor(d)}
+                                    className="btn-outline py-1 px-3 text-xs flex items-center gap-1"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                    {bilingual(language, 'تعديل', 'Edit')}
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleDoctorActive(d)}
+                                  className={`py-1 px-3 text-xs rounded-lg font-medium transition-all flex items-center gap-1 border ${
+                                    d.is_active
+                                      ? 'border-red-200 text-red-700 bg-red-50 hover:bg-red-100'
+                                      : 'border-emerald-200 text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                                  }`}
+                                >
+                                  {d.is_active ? (
+                                    <>
+                                      <XCircle className="w-3.5 h-3.5" />
+                                      {bilingual(language, 'تعطيل الحساب', 'Deactivate')}
+                                    </>
+                                  ) : (
+                                    <>
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      {bilingual(language, 'تفعيل الحساب', 'Activate')}
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Editing Mode */}
+                            {isEditing ? (
+                              <div className="bg-neutral-50 p-4 rounded-xl border border-neutral-200 space-y-3 mt-3">
+                                <h6 className="font-semibold text-xs text-neutral-800">
+                                  {bilingual(language, 'تعديل بيانات الطبيب', 'Edit Doctor Details')}
+                                </h6>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                  <div>
+                                    <label className="text-xs text-neutral-500 mb-1 block">
+                                      {bilingual(language, 'الاسم (إنجليزي)', 'Name (English)')}
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editDocNameEn}
+                                      onChange={(e) => setEditDocNameEn(e.target.value)}
+                                      className="input-field py-1 text-xs"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="text-xs text-neutral-500 mb-1 block">
+                                      {bilingual(language, 'الاسم (عربي)', 'Name (Arabic)')}
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editDocNameAr}
+                                      onChange={(e) => setEditDocNameAr(e.target.value)}
+                                      className="input-field py-1 text-xs"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                  <div>
+                                    <label className="text-xs text-neutral-500 mb-1 block">
+                                      {bilingual(language, 'التخصص (إنجليزي)', 'Specialty (English)')}
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editDocSpecialtyEn}
+                                      onChange={(e) => setEditDocSpecialtyEn(e.target.value)}
+                                      className="input-field py-1 text-xs"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="text-xs text-neutral-500 mb-1 block">
+                                      {bilingual(language, 'التخصص (عربي)', 'Specialty (Arabic)')}
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editDocSpecialtyAr}
+                                      onChange={(e) => setEditDocSpecialtyAr(e.target.value)}
+                                      className="input-field py-1 text-xs"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="text-xs text-neutral-500 mb-1 block">
+                                      {bilingual(language, 'سنوات الخبرة', 'Years of Experience')}
+                                    </label>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      value={editDocExp}
+                                      onChange={(e) => setEditDocExp(e.target.value)}
+                                      className="input-field py-1 text-xs"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                  <div>
+                                    <label className="text-xs text-neutral-500 mb-1 block">
+                                      {bilingual(language, 'النبذة (إنجليزي)', 'Bio (English)')}
+                                    </label>
+                                    <textarea
+                                      rows={2}
+                                      value={editDocBioEn}
+                                      onChange={(e) => setEditDocBioEn(e.target.value)}
+                                      className="input-field py-1 text-xs"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="text-xs text-neutral-500 mb-1 block">
+                                      {bilingual(language, 'النبذة (عربي)', 'Bio (Arabic)')}
+                                    </label>
+                                    <textarea
+                                      rows={2}
+                                      value={editDocBioAr}
+                                      onChange={(e) => setEditDocBioAr(e.target.value)}
+                                      className="input-field py-1 text-xs"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <label className="text-xs text-neutral-500 mb-1 block">
+                                    {bilingual(language, 'رابط الصورة', 'Image URL')}
+                                  </label>
+                                  <input
+                                    type="url"
+                                    value={editDocImage}
+                                    onChange={(e) => setEditDocImage(e.target.value)}
+                                    className="input-field py-1 text-xs"
+                                  />
+                                </div>
+
+                                <div className="flex items-center gap-2 pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSaveDoctorEdit(d.slug)}
+                                    className="btn-primary py-1 px-3 text-xs"
+                                  >
+                                    {bilingual(language, 'حفظ', 'Save')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={cancelEditDoctor}
+                                    className="btn-outline py-1 px-3 text-xs"
+                                  >
+                                    {bilingual(language, 'إلغاء', 'Cancel')}
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              /* View Mode: Bio & Service Eligibility */
+                              <div className="space-y-3">
+                                {(d.bio_en || d.bio_ar) && (
+                                  <p className="text-xs text-neutral-600 leading-relaxed">
+                                    {english ? d.bio_en || d.bio_ar : d.bio_ar || d.bio_en}
+                                  </p>
+                                )}
+
+                                <div>
+                                  <label className="text-xs font-semibold text-neutral-600 block mb-1.5">
+                                    {bilingual(
+                                      language,
+                                      'الخدمات المؤهل لها هذا الطبيب:',
+                                      'Eligible Services for this Doctor:',
+                                    )}
+                                  </label>
+                                  <div className="flex flex-wrap gap-2">
+                                    {services.map((s) => {
+                                      const isAssigned = doctorServices.some(
+                                        (ds) => ds.doctor_slug === d.slug && ds.service_slug === s.slug,
+                                      );
+                                      return (
+                                        <button
+                                          key={s.slug}
+                                          type="button"
+                                          onClick={() => toggleDoctorService(d.slug, s.slug, isAssigned)}
+                                          className={`px-3 py-1 rounded-lg text-xs font-medium border transition-all flex items-center gap-1.5 ${
+                                            isAssigned
+                                              ? 'bg-primary-50 border-primary-400 text-primary-800'
+                                              : 'bg-neutral-50 border-neutral-200 text-neutral-500 hover:border-neutral-300'
+                                          }`}
+                                        >
+                                          <span
+                                            className={`w-2.5 h-2.5 rounded-full ${
+                                              isAssigned ? 'bg-primary-600' : 'bg-neutral-300'
+                                            }`}
+                                          />
+                                          <span>{english ? s.name_en : s.name_ar}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 2: Doctor Weekly Hours (administrator only; RLS enforces
+                this server-side regardless of this render condition) */}
+            {activeTab === 'weekly' && isAdmin && (
               <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
                 {/* Doctor Picker */}
                 <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-neutral-100 pb-4">
@@ -831,11 +2243,25 @@ export default function Staff() {
                       {doctors.map((d) => (
                         <option key={d.slug} value={d.slug}>
                           {english ? d.name_en : d.name_ar}
+                          {!d.is_active ? (english ? ' (Inactive)' : ' (معطل)') : ''}
                         </option>
                       ))}
                     </select>
                   </div>
                 </div>
+
+                {doctors.find((d) => d.slug === selectedDoctorSlug)?.is_active === false && (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                    <span>
+                      {bilingual(
+                        language,
+                        'تنبيه: هذا الطبيب معطل حالياً؛ لن تكون مواعيده متاحة للحجز الإلكتروني للجمهور حتى يتم تفعيله من تبويب أطباء العيادة.',
+                        'Notice: This doctor is currently inactive; their hours will not be offered for new online bookings until activated in Doctor Profiles.',
+                      )}
+                    </span>
+                  </div>
+                )}
 
                 {/* Add Weekly Hour Row */}
                 <div className="bg-neutral-50 p-4 rounded-xl border border-neutral-200 space-y-3">
@@ -952,8 +2378,8 @@ export default function Staff() {
               </div>
             )}
 
-            {/* TAB 3: Schedule Exceptions */}
-            {currentTab === 'exceptions' && (
+            {/* TAB 3: Schedule Exceptions (administrator only) */}
+            {activeTab === 'exceptions' && isAdmin && (
               <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
                 {/* Doctor Picker */}
                 <div className="flex items-center gap-3 border-b border-neutral-100 pb-4">
@@ -968,10 +2394,24 @@ export default function Staff() {
                     {doctors.map((d) => (
                       <option key={d.slug} value={d.slug}>
                         {english ? d.name_en : d.name_ar}
+                        {!d.is_active ? (english ? ' (Inactive)' : ' (معطل)') : ''}
                       </option>
                     ))}
                   </select>
                 </div>
+
+                {doctors.find((d) => d.slug === selectedDoctorSlug)?.is_active === false && (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                    <span>
+                      {bilingual(
+                        language,
+                        'تنبيه: هذا الطبيب معطل حالياً؛ لن تكون مواعيده متاحة للحجز الإلكتروني للجمهور حتى يتم تفعيله من تبويب أطباء العيادة.',
+                        'Notice: This doctor is currently inactive; their hours will not be offered for new online bookings until activated in Doctor Profiles.',
+                      )}
+                    </span>
+                  </div>
+                )}
 
                 {/* Add Exception Form */}
                 <div className="bg-neutral-50 p-4 rounded-xl border border-neutral-200 space-y-3">
@@ -1132,8 +2572,9 @@ export default function Staff() {
               </div>
             )}
 
-            {/* TAB 4: Services Durations, Buffers & Doctor Eligibility */}
-            {currentTab === 'services' && (
+            {/* TAB 4: Services Durations, Buffers & Doctor Eligibility
+                (administrator only) */}
+            {activeTab === 'services' && isAdmin && (
               <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
                 <div>
                   <h4 className="font-bold text-neutral-900 text-base mb-1">
@@ -1228,6 +2669,24 @@ export default function Staff() {
                               />
                             </div>
 
+                            <div className="flex items-center gap-1.5 text-xs">
+                              <span className="text-neutral-500">{bilingual(language, 'السعر الأساسي (ج.م):', 'Base (EGP):')}</span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="10"
+                                placeholder={bilingual(language, 'غير محدد', 'Unset')}
+                                value={s.price_egp ?? ''}
+                                onChange={(e) => {
+                                  const val = e.target.value === '' ? null : Math.max(0, parseFloat(e.target.value));
+                                  setServices((prev) =>
+                                    prev.map((item) => (item.slug === s.slug ? { ...item, price_egp: isNaN(val as number) ? null : val } : item)),
+                                  );
+                                }}
+                                className="input-field w-24 py-1 text-xs"
+                              />
+                            </div>
+
                             <button
                               onClick={() => handleSaveService(s)}
                               className="btn-primary py-1 px-3 text-xs"
@@ -1237,34 +2696,77 @@ export default function Staff() {
                           </div>
                         </div>
 
-                        {/* Doctor Eligibility Checkboxes for this service */}
+                        {/* Doctor Eligibility & Overrides for this service */}
                         <div>
                           <label className="text-xs font-semibold text-neutral-600 block mb-2">
-                            {bilingual(language, 'الأطباء المؤهلون لتقديم هذه الخدمة:', 'Eligible Doctors for this Service:')}
+                            {bilingual(language, 'الأطباء المؤهلون وأسعارهم (الموروثة والمخصصة):', 'Eligible Doctors & Pricing (Inherited vs Overrides):')}
                           </label>
                           <div className="flex flex-wrap gap-2">
                             {doctors.map((d) => {
-                              const isAssigned = doctorServices.some(
+                              const dsRow = doctorServices.find(
                                 (ds) => ds.doctor_slug === d.slug && ds.service_slug === s.slug,
                               );
+                              const isAssigned = dsRow !== undefined;
+                              const hasOverride = dsRow !== undefined && dsRow.price_egp !== null && dsRow.price_egp !== undefined;
                               return (
-                                <button
-                                  key={d.slug}
-                                  type="button"
-                                  onClick={() => toggleDoctorService(d.slug, s.slug, isAssigned)}
-                                  className={`px-3 py-1 rounded-lg text-xs font-medium border transition-all flex items-center gap-1.5 ${
-                                    isAssigned
-                                      ? 'bg-primary-50 border-primary-400 text-primary-800'
-                                      : 'bg-neutral-50 border-neutral-200 text-neutral-500 hover:border-neutral-300'
-                                  }`}
-                                >
-                                  <span
-                                    className={`w-2.5 h-2.5 rounded-full ${
-                                      isAssigned ? 'bg-primary-600' : 'bg-neutral-300'
+                                <div key={d.slug} className="flex items-center gap-1.5 bg-neutral-50 p-1.5 rounded-lg border border-neutral-200">
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleDoctorService(d.slug, s.slug, isAssigned)}
+                                    className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-all flex items-center gap-1.5 ${
+                                      isAssigned
+                                        ? 'bg-primary-50 border-primary-400 text-primary-800'
+                                        : 'bg-white border-neutral-200 text-neutral-500 hover:border-neutral-300'
                                     }`}
-                                  />
-                                  <span>{english ? d.name_en : d.name_ar}</span>
-                                </button>
+                                  >
+                                    <span
+                                      className={`w-2 h-2 rounded-full ${
+                                        isAssigned ? 'bg-primary-600' : 'bg-neutral-300'
+                                      }`}
+                                    />
+                                    <span>{english ? d.name_en : d.name_ar}</span>
+                                  </button>
+                                  {dsRow && (
+                                    <div className="flex items-center gap-1 text-[11px]">
+                                      <span className="text-neutral-400">
+                                        {hasOverride
+                                          ? bilingual(language, 'مخصص:', 'Override:')
+                                          : bilingual(language, 'موروث:', 'Inherited:')}
+                                      </span>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="10"
+                                        placeholder={s.price_egp !== null && s.price_egp !== undefined ? `${s.price_egp}` : bilingual(language, 'فارغ', 'None')}
+                                        value={dsRow.price_egp ?? ''}
+                                        onChange={(e) => {
+                                          // Local edit only; the committed write happens on blur/Enter
+                                          // so partial typing never stamps a wrong override price.
+                                          const text = e.target.value;
+                                          setDoctorServices((prev) =>
+                                            prev.map((ds) =>
+                                              ds.doctor_slug === d.slug && ds.service_slug === s.slug
+                                                ? { ...ds, price_egp: text === '' ? null : Math.max(0, parseFloat(text)) }
+                                                : ds,
+                                            ),
+                                          );
+                                        }}
+                                        onBlur={(e) => {
+                                          const text = e.target.value;
+                                          const parsed = text === '' ? null : parseFloat(text);
+                                          const value = parsed === null || Number.isNaN(parsed) || parsed < 0 ? null : parsed;
+                                          void handleSaveDoctorServicePrice(d.slug, s.slug, value);
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') e.currentTarget.blur();
+                                        }}
+                                        className="input-field w-16 py-0.5 px-1.5 text-[11px]"
+                                        title={bilingual(language, 'حدد سعراً مخصصاً لهذا الطبيب أو اتركه فارغاً لوراثة السعر الأساسي', 'Set custom price for this doctor, or clear to inherit service base price')}
+                                      />
+                                      <span className="text-neutral-400">{bilingual(language, 'ج.م', 'EGP')}</span>
+                                    </div>
+                                  )}
+                                </div>
                               );
                             })}
                           </div>
@@ -1275,6 +2777,9 @@ export default function Staff() {
                 </div>
               </div>
             )}
+
+            {activeTab === 'finance' && isAdmin && <AdminFinancePanel />}
+            {activeTab === 'analytics' && isAdmin && <div className="card p-6 rounded-t-none animate-fade-in"><AdminAnalyticsPanel /></div>}
           </div>
         )}
       </div>

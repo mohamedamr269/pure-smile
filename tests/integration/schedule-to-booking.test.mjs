@@ -164,10 +164,11 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     anonKey: process.env.VITE_SUPABASE_ANON_KEY,
   };
 
-  // Fixture constants: EXPLICIT duration and buffer approved for the
-  // isolated stack (never defaults, never coalesced).
+  // Fixture constants: EXPLICIT duration, buffer, and base EGP price
+  // approved for the isolated stack (never defaults, never coalesced).
   const DURATION_MINUTES = 30;
   const BUFFER_MINUTES = 10;
+  const BASE_PRICE_EGP = 50;
 
   // Window start/end are Cairo LOCAL times, exactly as the employee's
   // rendered Weekly-hours form stores them.
@@ -181,11 +182,18 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
   const DOCTOR_NAME = `Dr. Test ${RUN_TAG}`;
   const SERVICE = `svc-issue5-${RUN_TAG}`;
   const SERVICE_NAME = `Test Service ${RUN_TAG}`;
+  // Prefix stays ≤ 12 digits: FIXTURE_PHONE appends a 3-digit suffix and
+  // stored phones validate to 10-15 digits in total (contact validation).
   const PHONE_PREFIX =
-    `+2011${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
+    `+2011${String(Date.now() % 1_000_000).padStart(6, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
   const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
   const STAFF_EMAIL = `issue5-staff-${RUN_TAG}@clinic-test.local`;
   const PLAIN_EMAIL = `issue5-plain-${RUN_TAG}@clinic-test.local`;
+
+  // Secure self-service tokens (issue #32): the raw value travels only inside
+  // the e-mailed link; the server stores its SHA-256 hash.
+  const tokenFor = () => crypto.randomBytes(32).toString('base64url');
+  const hashOf = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
   const createdUserIds = [];
   const suiteErrors = [];
@@ -195,6 +203,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
   /** The reserved instants (set by the rendered patient booking). */
   let reservedStart = null;
   let reservedCompetingStart = null;
+  let bookedId = null;
 
   // -----------------------------------------------------------------------
   // jsdom browser plumbing: two persistent per-role windows; exactly one
@@ -208,7 +217,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     'Node', 'Element',
     'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent',
     'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'MutationObserver',
-    'screen', 'Image',
+    'screen', 'Image', 'confirm',
   ];
   const savedGlobals = new Map();
 
@@ -240,7 +249,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
       async reloadedModule(path) {
         return server.ssrLoadModule(path);
       },
-      async render(pagePath) {
+      async render(pagePath, routePath = null) {
         // Fresh mount each time: the pages fetch their catalog on mount,
         // so a re-mount is the rendered equivalent of loading the page.
         activateGlobals(browser);
@@ -255,10 +264,23 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
           server.ssrLoadModule('/src/lib/language.tsx'),
           server.ssrLoadModule('react-router-dom'),
         ]);
+        const page = React.createElement(pageMod.default);
         const el = React.createElement(
           langMod.LanguageProvider,
           null,
-          React.createElement(routerMod.MemoryRouter, null, React.createElement(pageMod.default)),
+          // A routePath mounts the page under its real URL, so `useParams`
+          // sees the same path segments the production router provides.
+          routePath
+            ? React.createElement(
+              routerMod.MemoryRouter,
+              { initialEntries: [routePath] },
+              React.createElement(
+                routerMod.Routes,
+                null,
+                React.createElement(routerMod.Route, { path: '/appointment/:token', element: page }),
+              ),
+            )
+            : React.createElement(routerMod.MemoryRouter, null, page),
         );
         browser.root = createRoot(browser.container);
         browser.root.render(el);
@@ -343,9 +365,9 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
   const healthCheck = async () =>
     fetch(`${STACK_URL}/auth/v1/health`).then((r) => r.status);
 
-  // Each rendered service card contains the service slug, two number
-  // inputs (duration, buffer) and a Save button; located by walking up from
-  // its slug text — mirroring what a user visually scans.
+  // Each rendered service card contains the service slug, three number
+  // inputs (duration, buffer, base EGP price) and a Save button; located by
+  // walking up from its slug text — mirroring what a user visually scans.
   const findServiceCard = (browser, slug) => {
     const spans = [...browser.window.document.querySelectorAll('span')];
     const slugSpan = spans.find((s) => s.textContent.trim() === slug);
@@ -354,7 +376,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     while (node && node !== browser.window.document.body) {
       if (
         node.querySelectorAll
-        && node.querySelectorAll('input[type="number"]').length === 2
+        && node.querySelectorAll('input[type="number"]').length === 3
         && [...node.querySelectorAll('button')].some((button) => button.textContent.includes(DOCTOR_NAME))
       ) {
         return node;
@@ -409,6 +431,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     createdUserIds.push(createdStaff.data.user.id);
     const roster = await service.from('staff_members').insert({
       user_id: createdStaff.data.user.id, display_name: 'Issue 5 Test Employee', is_active: true,
+      role: 'administrator',
     });
     assert.ifError(roster.error);
 
@@ -582,11 +605,12 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
       'the card honestly reports the unset duration/buffer before the save',
     );
 
-    // Explicit values (30 / 10 fixture constants — never defaults), then
+    // Explicit values (30 / 10 / 50 fixture constants — never defaults), then
     // the card's own Save button.
     const numberInputs = [...card.querySelectorAll('input[type="number"]')];
     setValue(staffBrowser, numberInputs[0], String(DURATION_MINUTES));
     setValue(staffBrowser, numberInputs[1], String(BUFFER_MINUTES));
+    setValue(staffBrowser, numberInputs[2], String(BASE_PRICE_EGP));
     const saveService = [...card.querySelectorAll('button')]
       .find((button) => button.textContent.trim() === 'Save');
     assert.ok(saveService, 'the synthetic service card has its own Save button');
@@ -750,6 +774,11 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     assert.ok(page.includes(SERVICE_NAME), 'the service is visible on the confirmation card');
     assert.ok(page.includes(targetDay), 'the chosen date is visible on the confirmation card');
 
+    const refCode = patientBrowser.window.document.querySelector('[data-testid="booking-reference"] code');
+    assert.ok(refCode, 'booking ID is rendered on the confirmation card');
+    bookedId = refCode.textContent.trim();
+    assert.match(bookedId, /^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$/, 'booking reference uses the readable alphabet');
+
     // Decode the reserved instant from the visible slot label.
     const m = slotLabel.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/);
     assert.ok(m, `slot label "${slotLabel}" is parseable`);
@@ -778,6 +807,111 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
       assert.equal(refused.data.code, 'conflict');
       assert.equal(refused.data.id, undefined, 'a conflicting request reserves nothing');
     }
+  });
+
+  test('rendered patient manages an appointment only through the secure link (issue #32)', async () => {
+    assert.ok(bookedId, 'confirmed booking reference from previous step is present');
+
+    // 1. Open the self-service page WITHOUT a link: there is nothing to type.
+    //    The booking-ID lookup form is gone — the Booking ID alone commands
+    //    nothing for unauthenticated visitors.
+    await patientBrowser.render('/src/pages/AppointmentSelfService.tsx');
+    await waitForText(patientBrowser, 'There is nothing to type here');
+    assert.equal(
+      patientBrowser.window.document.getElementById('appointment-reference'),
+      null,
+      'no booking-ID entry form is rendered',
+    );
+
+    // 2. A Booking ID deep link fails closed and discloses nothing.
+    await patientBrowser.render('/src/pages/AppointmentSelfService.tsx', `/appointment/${bookedId}`);
+    await waitForText(
+      patientBrowser,
+      'This record no longer exists or the link was already used',
+      { timeout: 15_000 },
+    );
+    const deniedPage = textOf(patientBrowser);
+    assert.ok(!deniedPage.includes(PATIENT_NAME), 'the patient name is not revealed through a Booking-ID link');
+    assert.ok(!deniedPage.includes(DOCTOR_NAME), 'the doctor is not revealed through a Booking-ID link');
+
+    // 3. The secure e-mailed token link keeps the whole original workflow.
+    const linkedAppointment = await service
+      .from('appointments')
+      .select('id')
+      .eq('booking_reference', bookedId)
+      .single();
+    assert.ifError(linkedAppointment.error);
+    const token = tokenFor();
+    const tokenInsert = await service.from('appointment_access_tokens').insert({
+      token_hash: hashOf(token),
+      appointment_id: linkedAppointment.data.id,
+    });
+    assert.ifError(tokenInsert.error);
+
+    await patientBrowser.render('/src/pages/AppointmentSelfService.tsx', `/appointment/${token}`);
+    await waitForText(patientBrowser, 'Appointment is confirmed', { timeout: 15_000 });
+    const pageBefore = textOf(patientBrowser);
+    assert.ok(pageBefore.includes(PATIENT_NAME), 'patient name is shown');
+    assert.ok(pageBefore.includes(DOCTOR_NAME), 'doctor name is shown');
+    assert.ok(pageBefore.includes(SERVICE_NAME), 'service name is shown');
+    assert.ok(pageBefore.includes(bookedId), 'booking ID is shown');
+
+    // 4. Reschedule through the page controls
+    press(patientBrowser, 'Reschedule', 'open reschedule mode');
+    await waitForText(patientBrowser, 'Available times', { timeout: 15_000 });
+
+    const slotButtons = () => findButton(
+      patientBrowser,
+      (b) => /^\s*\d{1,2}:\d{2}\s*(AM|PM)\s*$/.test(b.textContent),
+    );
+    let slots = slotButtons();
+    let waited = 0;
+    while (slots.length === 0 && waited < 15_000) {
+      await tick(60);
+      waited += 60;
+      slots = slotButtons();
+    }
+    assert.ok(slots.length > 0, 'available times are rendered for reschedule');
+
+    const newSlotLabel = slots[0].textContent.trim();
+    press(patientBrowser, newSlotLabel, 'select new slot');
+    const confirmBtn = expectButton(patientBrowser, 'Confirm new time', 'reschedule submit button');
+    const slotDeadline = Date.now() + 3_000;
+    while (confirmBtn.disabled && Date.now() < slotDeadline) await tick(20);
+    assert.ok(!confirmBtn.disabled, 'selecting a slot enables Confirm new time');
+    press(patientBrowser, 'Confirm new time', 'submit reschedule');
+
+    // 5. Verify the updated appointment remains visible
+    await waitForText(patientBrowser, 'Appointment is confirmed', { timeout: 15_000 });
+    await waitForText(patientBrowser, 'Reschedule', { timeout: 15_000 });
+    const pageAfterReschedule = textOf(patientBrowser);
+    assert.ok(pageAfterReschedule.includes(PATIENT_NAME), 'patient name still visible after reschedule');
+    assert.ok(pageAfterReschedule.includes(DOCTOR_NAME), 'doctor name still visible after reschedule');
+    assert.ok(pageAfterReschedule.includes(bookedId), 'booking ID still visible after reschedule');
+
+    const persisted = await service.from('appointments').select('status, starts_at').eq('booking_reference', bookedId).single();
+    assert.ifError(persisted.error);
+    assert.equal(persisted.data.status, 'confirmed');
+    assert.notEqual(persisted.data.starts_at, reservedStart, 'persisted start time changed from original');
+
+    // 6. Cancel through the page and verify cancelled state
+    patientBrowser.window.confirm = () => true;
+    globalThis.confirm = () => true;
+    press(patientBrowser, 'Cancel', 'click cancel appointment');
+
+    // 7. Cancellation is terminal and the link is single-use: the consumed
+    //    token discloses nothing afterwards (issue #32 keeps that contract).
+    await waitForText(
+      patientBrowser,
+      'This record no longer exists or the link was already used',
+      { timeout: 15_000 },
+    );
+    const pageAfterCancel = textOf(patientBrowser);
+    assert.ok(!pageAfterCancel.includes(PATIENT_NAME), 'the consumed link no longer shows the appointment card');
+
+    const persistedCancelled = await service.from('appointments').select('status').eq('booking_reference', bookedId).single();
+    assert.ifError(persistedCancelled.error);
+    assert.equal(persistedCancelled.data.status, 'cancelled');
   });
 
   test('anonymous clients cannot manage schedules or read patient appointments', async () => {

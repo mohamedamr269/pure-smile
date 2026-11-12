@@ -1,12 +1,12 @@
 import { MessageCircle } from 'lucide-react';
 import { whatsappLink } from '../data/clinic';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 export default function WhatsAppButton() {
   const { language } = useLanguage();
   return (
     <a
-      href={whatsappLink(bilingual(language, 'مرحباً، أود حجز موعد في عيادات ابتسامة القاهرة.', 'Hello, I would like to book an appointment at Cairo Smile Dental Clinics.'))}
+      href={whatsappLink(bilingual(language, 'مرحباً، أود حجز موعد في عيادات بيور سمايل.', 'Hello, I would like to book an appointment at Pure Smile Dental Clinics.'))}
       target="_blank"
       rel="noopener noreferrer"
       className="fixed bottom-6 end-6 z-50 w-14 h-14 rounded-full bg-accent-500 text-white flex items-center justify-center shadow-2xl shadow-accent-500/40 hover:bg-accent-600 transition-all duration-300 hover:scale-110 animate-pulse-soft"

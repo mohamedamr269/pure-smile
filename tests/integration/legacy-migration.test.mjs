@@ -99,8 +99,10 @@ describeHelper('legacy appointment migration (issue #2) against isolated Supabas
   // Per-run unique identifiers: no collisions with pre-existing
   // appointments/accounts, and leftovers after a crash are findable.
   const RUN_TAG = crypto.randomBytes(6).toString('hex');
+  // Prefix must stay ≤ 12 digits: FIXTURE_PHONE appends a 3-digit suffix and
+  // stored phones validate to 10-15 digits in total (contact validation).
   const PHONE_PREFIX =
-    `+2010${String(Date.now() % 1_000_000_000).padStart(9, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
+    `+2010${String(Date.now() % 1_000_000).padStart(6, '0')}${String(Math.floor(Math.random() * 100)).padStart(2, '0')}`;
   /** Fixture phone for a given integer suffix (all digits). */
   const FIXTURE_PHONE = (n) => `${PHONE_PREFIX}${String(n).padStart(3, '0')}`;
   const STAFF_EMAIL = `legacy-staff-${RUN_TAG}@clinic-test.local`;
@@ -128,6 +130,7 @@ describeHelper('legacy appointment migration (issue #2) against isolated Supabas
     createdUserIds.push(created.data.user.id);
     const roster = await service.from('staff_members').upsert({
       user_id: created.data.user.id, display_name: 'Legacy Test Employee', is_active: true,
+      role: 'administrator',
     });
     assert.ifError(roster.error);
     const { error: signInErr } = await staff.auth
@@ -137,7 +140,7 @@ describeHelper('legacy appointment migration (issue #2) against isolated Supabas
 
   const snapshotState = async () => {
     const [svc, elig, weekly, exc] = await Promise.all([
-      service.from('services').select('slug, duration_minutes, buffer_minutes').eq('slug', SERVICE).maybeSingle(),
+      service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp').eq('slug', SERVICE).maybeSingle(),
       service.from('doctor_services').select('*').eq('doctor_slug', DOCTOR),
       service.from('doctor_weekly_hours').select('*').eq('doctor_slug', DOCTOR),
       service.from('schedule_exceptions').select('*').eq('doctor_slug', DOCTOR),
@@ -254,6 +257,7 @@ describeHelper('legacy appointment migration (issue #2) against isolated Supabas
         .update({
           duration_minutes: snapshot.serviceRow.duration_minutes,
           buffer_minutes: snapshot.serviceRow.buffer_minutes,
+          price_egp: snapshot.serviceRow.price_egp,
         })
         .eq('slug', SERVICE);
       assert.ifError(restore.error);
@@ -263,9 +267,11 @@ describeHelper('legacy appointment migration (issue #2) against isolated Supabas
     }
   };
 
-  /** Fixture values for the suite's configured duration+buffer tests. */
+  /** Fixture values for the suite's configured duration+buffer tests. The
+   *  effective price is set too: the pricing migration refuses unpriced
+   *  bookings and legacy-anchored appointments must be bookable. */
   const seedCatalogDefaults = async () => {
-    const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10 }).eq('slug', SERVICE);
+    const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10, price_egp: 50 }).eq('slug', SERVICE);
     assert.ifError(upd.error);
     const elig = await service.from('doctor_services').upsert(
       { doctor_slug: DOCTOR, service_slug: SERVICE },
@@ -642,6 +648,7 @@ describeHelper('legacy appointment migration (issue #2) against isolated Supabas
     assert.ok(plainUser?.user?.id);
     const deact = await service.from('staff_members').insert({
       user_id: plainUser.user.id, display_name: 'Deactivated Employee', is_active: false,
+      role: 'receptionist',
     });
     assert.ifError(deact.error);
     try {

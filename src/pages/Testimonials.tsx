@@ -2,7 +2,7 @@ import { Star, Quote } from 'lucide-react';
 import { testimonials } from '../data/clinic';
 import PageHero from '../components/PageHero';
 import CTASection from '../components/CTASection';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 export default function Testimonials() {
   const { language } = useLanguage();
@@ -13,7 +13,7 @@ export default function Testimonials() {
     <div className="pt-16 lg:pt-20">
       <PageHero
         title={bilingual(language, 'آراء المرضى', 'Patient Testimonials')}
-        subtitle={bilingual(language, 'تعرف على تجارب زوار عيادات ابتسامة القاهرة والخدمات التي حصلوا عليها.', 'Read about visitors’ experiences at Cairo Smile Dental Clinics and the care they received.')}
+        subtitle={bilingual(language, 'تعرف على تجارب زوار عيادات بيور سمايل والخدمات التي حصلوا عليها.', 'Read about visitors’ experiences at Pure Smile Dental Clinics and the care they received.')}
         crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'آراء المرضى', 'Testimonials') }]}
       />
 

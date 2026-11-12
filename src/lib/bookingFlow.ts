@@ -1,55 +1,59 @@
-// Booking submit orchestration (issue #3): the language-agnostic core of the
-// patient's final booking step. The React page wires these results onto UI
+// Booking submit orchestration (issues #3, #7): the language-agnostic core of
+// the patient's final booking step. The React page wires these results onto UI
 // state; this module contains no React and no network imports, so it can be
 // exercised directly by Node's built-in test runner (Node 22 strip-types).
 //
 // Guarantees under test (tests/unit/booking-flow.test.mjs):
 //   * A confirmed booking is returned IMMEDIATELY, independent of the
-//     optional confirmation e-mail: the e-mail decision resolves later via a
-//     separate promise (`emailFollowup`) with a bounded budget. E-mail can
+//     optional booking webhook: the decision resolves later via a separate
+//     promise (`webhookFollowup`) with a bounded budget. Webhook delivery can
 //     never delay, undo, or fake a booking result.
 //   * A refused booking keeps its server code and, for `conflict` /
 //     `outside_hours`, is marked retryable: the page sends the patient back
 //     to the time-selection step (fresh slots) to choose again.
-//   * A refused booking never dispatches an e-mail.
+//   * A refused booking dispatches no webhook event.
 
-import type { BookResult } from './onlineBooking';
+import type { BookResult, PriceQuoteItem } from './onlineBooking';
 
 export type BookingAttemptInput = {
   doctor: string;
-  service: string;
+  /** One or more active services, all offered by the doctor (issue #47). */
+  services: string[];
   start: string; // ISO instant (UTC) chosen from the slot grid
   fullName: string;
   phone: string;
-  email: string | null; // optional: enables the e-mailed self-service link
+  email: string | null; // optional supplemental contact detail
   notes: string | null;
+  /** Accepted quote total in EGP (issue #85). Server revalidates atomically. */
+  acceptedTotalPriceEgp?: number | null;
 };
 
-export type EmailFollowupState = 'notified' | 'manual_contact';
+export type WebhookFollowupState = 'notified' | 'manual_contact';
 
-/** Upper bound on how long the page lets a confirmation e-mail call run. */
-export const EMAIL_FOLLOWUP_BUDGET_MS = 4000;
+/** Upper bound on how long the page lets a booking webhook call run. */
+export const WEBHOOK_FOLLOWUP_BUDGET_MS = 4000;
 
-export type EmailSender = (appointmentId: string) => Promise<boolean> | boolean;
+export type WebhookSender = (appointmentId: string) => Promise<boolean> | boolean;
 
 /**
- * Fire-and-forget confirmation e-mail dispatch. Resolves to:
- *   - 'notified'         — the provider accepted the message
- *   - 'manual_contact'   — provider refused/failed, or the call exceeded the
+ * Fire-and-forget booking webhook dispatch (the clinic's own WhatsApp
+ * workflow consumes the event). Resolves to:
+ *   - 'notified'         — the webhook endpoint accepted the event
+ *   - 'manual_contact'   — delivery refused/failed, or the call exceeded the
  *                          budget (patient keeps the confirmed booking and is
  *                          asked to contact the clinic for changes)
  * Never rejects; the booking outcome is unaffected in every branch.
  */
-export function dispatchConfirmationEmail(
-  send: EmailSender,
+export function dispatchBookingWebhook(
+  send: WebhookSender,
   appointmentId: string,
-  budgetMs: number = EMAIL_FOLLOWUP_BUDGET_MS,
-): Promise<EmailFollowupState> {
+  budgetMs: number = WEBHOOK_FOLLOWUP_BUDGET_MS,
+): Promise<WebhookFollowupState> {
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   const delivery = Promise.resolve()
     .then(() => send(appointmentId))
     .then(Boolean, () => false);
-  // Bounded budget: a slow/hung e-mail call cannot hold the UI hostage.
+  // Bounded budget: a slow/hung webhook call cannot hold the UI hostage.
   const timeout = new Promise<boolean>((resolve) => {
     timeoutId = setTimeout(() => resolve(false), budgetMs);
   });
@@ -68,43 +72,56 @@ export type BookingAttemptOutcome = {
   code: string | null;
   /** Reserved appointment id (null when refused). */
   appointmentId: string | null;
+  /** Readable booking reference (issue #26; null when refused or unknown). */
+  bookingReference: string | null;
+  /** Confirmed total price in EGP (issue #85). */
+  totalPriceEgp?: number | null;
   /**
    * True when the patient can fix the refusal by choosing another time
    * (conflict / outside_hours): the page should return to the time step and
    * reload fresh availability.
    */
   retryToTimeStep: boolean;
+  /**
+   * True when the server refused booking because prices changed (issue #85).
+   * Patient must review the updated pricing before reconfirming.
+   */
+  priceChanged?: boolean;
+  /** Fresh server quote items on price_changed refusal. */
+  freshItems?: PriceQuoteItem[];
+  /** Fresh server quote total on price_changed refusal. */
+  freshTotalPriceEgp?: number | null;
 };
 
 export type BookingAttemptResult = {
   outcome: BookingAttemptOutcome;
   /**
-   * Resolves after (or despite) the optional e-mail delivery; null when no
-   * e-mail was provided or the booking was refused. The page surfaces the
-   * confirmation BEFORE awaiting this.
+   * Resolves after (or despite) the optional webhook delivery; null when the
+   * booking was refused. The page surfaces the confirmation BEFORE awaiting
+   * this.
    */
-  emailFollowup: Promise<EmailFollowupState> | null;
+  webhookFollowup: Promise<WebhookFollowupState> | null;
 };
 
 export type AttemptBookingOptions = {
   input: BookingAttemptInput;
   /** Server-authoritative booking RPC binding (injected for tests). */
   book: (input: BookingAttemptInput) => Promise<BookResult>;
-  /** Confirmation e-mail sender (injected for tests). */
-  send: EmailSender;
+  /** Booking webhook sender (injected for tests). */
+  send: WebhookSender;
   /** Called when the refusal lets the patient retry with a new time. */
   onRetry?: () => void;
-  /** E-mail budget override (tests inject a small value). */
-  emailBudgetMs?: number;
+  /** Webhook budget override (tests inject a small value). */
+  webhookBudgetMs?: number;
 };
 
 /**
  * Run one booking attempt. Resolves as soon as the authoritative booking RPC
- * returns — never later than that. The optional e-mail continues in
- * `emailFollowup` and must not block anything.
+ * returns — never later than that. The optional webhook event continues in
+ * `webhookFollowup` and must not block anything.
  */
 export async function attemptBooking(options: AttemptBookingOptions): Promise<BookingAttemptResult> {
-  const { input, book, send, onRetry, emailBudgetMs } = options;
+  const { input, book, send, onRetry, webhookBudgetMs } = options;
 
   const result = await book(input);
 
@@ -114,20 +131,39 @@ export async function attemptBooking(options: AttemptBookingOptions): Promise<Bo
     if (retryToTimeStep) {
       onRetry?.();
     }
+    const priceChanged = code === 'price_changed';
     return {
-      outcome: { confirmed: false, code, appointmentId: null, retryToTimeStep },
-      emailFollowup: null,
+      outcome: {
+        confirmed: false,
+        code,
+        appointmentId: null,
+        bookingReference: null,
+        retryToTimeStep,
+        priceChanged,
+        freshItems: priceChanged ? result.items ?? [] : undefined,
+        freshTotalPriceEgp: priceChanged ? result.total_price_egp ?? null : undefined,
+      },
+      webhookFollowup: null,
     };
   }
 
-  const appointmentId = result.id ?? '';
-  const emailFollowup =
-    input.email && appointmentId
-      ? dispatchConfirmationEmail(send, appointmentId, emailBudgetMs)
-      : null;
+  const appointmentId = result.id ?? null;
+  const bookingReference = result.booking_reference ?? null;
+  const totalPriceEgp = result.total_price_egp ?? null;
+  // EVERY confirmed booking is dispatched (phone-based WhatsApp workflow);
+  // the patient's e-mail is optional and unrelated to delivery.
+  const webhookFollowup =
+    appointmentId ? dispatchBookingWebhook(send, appointmentId, webhookBudgetMs) : null;
 
   return {
-    outcome: { confirmed: true, code: null, appointmentId, retryToTimeStep: false },
-    emailFollowup,
+    outcome: {
+      confirmed: true,
+      code: null,
+      appointmentId,
+      bookingReference,
+      totalPriceEgp,
+      retryToTimeStep: false,
+    },
+    webhookFollowup,
   };
 }

@@ -3,7 +3,7 @@ import { Calendar, Award, Briefcase, CheckCircle2, GraduationCap } from 'lucide-
 import { doctors, type Doctor } from '../data/clinic';
 import PageHero from '../components/PageHero';
 import CTASection from '../components/CTASection';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 function DoctorCard({ doctor, index, language }: { doctor: Doctor; index: number; language: 'ar' | 'en' }) {
   const english = language === 'en';

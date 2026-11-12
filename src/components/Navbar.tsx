@@ -2,7 +2,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { useEffect, useState } from 'react';
 import { Menu, X, Phone, Calendar } from 'lucide-react';
 import { navLinks, clinicInfo, phoneLink } from '../data/clinic';
-import { useLanguage, bilingual } from '../lib/language';
+import { useLanguage, bilingual } from '../lib/language-context';
 
 export default function Navbar() {
   const [isOpen, setIsOpen] = useState(false);
@@ -32,10 +32,10 @@ export default function Navbar() {
       <nav className="container-page flex items-center justify-between h-16 lg:h-20">
         <Link to="/" className="flex items-center gap-2 group">
           <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-primary-500 to-primary-700 flex items-center justify-center text-white font-display font-bold text-lg shadow-lg shadow-primary-600/20 group-hover:scale-105 transition-transform">
-            {bilingual(language, 'ق', 'C')}
+            {bilingual(language, 'ب', 'P')}
           </div>
           <span className="font-display font-bold text-lg lg:text-xl text-neutral-900 hidden sm:block">
-            {bilingual(language, 'ابتسامة القاهرة', 'Cairo Smile')}
+            {bilingual(language, 'بيور سمايل', 'Pure Smile')}
           </span>
         </Link>
 

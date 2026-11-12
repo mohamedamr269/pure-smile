@@ -1,4 +1,46 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
+  "rewrites": [
+    {
+      "source": "/api/v1/staff/patients",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/staff-patient-api/v1/staff/patients"
+    },
+    {
+      "source": "/api/v1/staff/patients/:path*",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/staff-patient-api/v1/staff/patients/:path*"
+    },
+    {
+      "source": "/api/v1/staff/appointments",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/staff-appointment-api/v1/staff/appointments"
+    },
+    {
+      "source": "/api/v1/staff/appointments/:path*",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/staff-appointment-api/v1/staff/appointments/:path*"
+    },
+    {
+      "source": "/api/v1/staff/:path*",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/staff-appointment-api/v1/staff/:path*"
+    },
+    {
+      "source": "/api/v1/admin",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/admin-clinic-api/v1/admin"
+    },
+    {
+      "source": "/api/v1/admin/:path*",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/admin-clinic-api/v1/admin/:path*"
+    },
+    {
+      "source": "/api/v1/notification-delivery",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/notification-delivery"
+    },
+    {
+      "source": "/api/v1",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/public-clinic-api/v1"
+    },
+    {
+      "source": "/api/v1/:path*",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/public-clinic-api/v1/:path*"
+    },
+    { "source": "/(.*)", "destination": "/index.html" }
+  ]
 }

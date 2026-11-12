@@ -1,86 +1,359 @@
-# CONTEXT — Clinic appointment booking
+﻿# CONTEXT â€” Clinic appointment booking
 
 The application context: patients at the clinic choose a doctor, then a
 service that doctor offers, then a real available time, and receive an
-immediate, server-authoritative confirmation (ADR-0001). This project is a
-showcase, not a live clinic deployment. Its restricted panel has two demo
-roles: receptionist and clinic administrator.
+immediate, server-authoritative confirmation (ADR-0001). Staff manage
+schedules and appointments through a restricted panel. Purpose, vocabulary,
+and settled decisions below; the glossary holds the complete term list.
 
 ## Vocabulary (core terms; full list in [GLOSSARY.md](GLOSSARY.md))
 
-- **Appointment** — a visit for a patient with a selected service, doctor,
+- **Appointment** â€” a visit for a patient with a selected service, doctor,
   and date and time. Becomes a **confirmed appointment** once the time is
   reserved after an availability check; staff approval is not part of
   confirmation.
-- **Schedule** — a doctor's **doctor availability**: recurring weekly hours
+- **Schedule** â€” a doctor's **doctor availability**: recurring weekly hours
   plus date-specific **schedule exceptions** (leave, closure, adjusted
   hours). Doctors with no published availability are not bookable online.
-- **Service duration / appointment buffer** — both must be explicitly
+- **Service duration / appointment buffer** â€” both must be explicitly
   configured per service; neither is ever assumed, defaulted, or coalesced.
   A service missing either cannot be booked online, and schedule rows that
   cannot be safely anchored stay flagged (`needs_reconciliation`) for staff.
-- **Self-service link** — a token whose SHA-256 hash is stored server-side;
-  the raw token is delivered by confirmation e-mail and never shown in the
-  booking response or confirmation page. The link remains usable for viewing;
-  eligible changes are limited to before the 24-hour cutoff, and cancellation
-  invalidates the token.
+- **Appointment ID / booking ID** â€” the appointment's random UUID plus its
+  readable reference (issue #26), both collected by authenticated staff search
+  (roster: Booking ID, Patient ID, name, phone, e-mail). A booking ID is
+  **not** a public self-service key (issue #32): it commands no read and no
+  manage for anonymous callers.
+- **Self-service link** â€” a confirmation-delivered link carrying the SHA-256-hashed
+  self-service token; the token remains usable for viewing and eligible
+  changes: rescheduling until the appointment starts, and patient
+  cancellation until **3 hours** before it (issue #33; the superseded single
+  24-hour cutoff is retired). Cancellation (public or staff) deletes
+  the token rows, making the link single-use. The delivery channel is the
+  clinic's own booking webhook (issue #7, [ADR-0008](docs/adr/0008-booking-webhook-delivery.md));
+  the earlier e-mail-only channel is retired.
+- **Verification recovery** â€” a patient who lost the link proves control of
+  the booking's registered phone with a **verification code** (6 digits,
+  hash-only storage, 10-minute single use, delivered as a direct-POST
+  `verification.requested` event) and exchanges it for a **session token**
+  (15-minute inactivity window renewed by every successful use, one
+  appointment) that lookup/reschedule/cancel accept as an
+  alternative credential, exactly one per request (issues #122â#126 and
+  #132,
+  [ADR-0009](docs/adr/0009-phone-verification-self-service-recovery.md));
+  recovery only â booking creation stays verification-free.
+- **Patient record** â€” a staff-only record containing a patient's booking
+  contact details (name, phone, email) and optional demographics (date of
+  birth, gender), accompanied by append-only administrative notes and contact
+  logs (issue #46, ADR-0003); contains no clinical data.
+- **Multi-service appointment** â€” one visit may include multiple services
+  offered by the selected doctor. It reserves one contiguous interval equal to
+  the sum of each configured service duration and buffer; itemized snapshots â€”
+  including each service's EGP price at booking time (issue #85) â€” preserve
+  the booking while legacy single-service rows remain readable.
 
 ## Decisions that shape this context
 
-- **Patient records (first release)** — each patient has a reusable record
-  with name and contact details plus linked appointment history; clinical
-  history and staff notes are excluded. Phone number is the first matching
-  clue. Staff review ambiguous matches. Existing appointments are not merged
-  automatically; clear matches may be linked after staff review.
-- **Staff access direction** — receptionists create, edit, and cancel
-  appointments and search patient records. They may change patient contact
-  details, doctor, service, and appointment time, subject to the
-  server-authoritative availability check. The clinic administrator manages
-  doctor records, schedules, clinic documents, and management dashboards.
-- **Showcase account scope** — one receptionist account and one clinic
-  administrator account are provisioned directly in Supabase Auth for the
-  presentation. There is no public sign-up or in-product staff account
-  administration. Multi-staff administration is outside this showcase scope.
-- **Showcase staff and patient records spec** — [GitHub issue #8](https://github.com/mohamedamr269/clinic-connect-website/issues/8)
-  describes the first implementation phase; analytics, document ingestion,
-  and chatbot booking are separate later phases.
-- **Delivery sequence** — first deliver booking operations and patient
-  records; management analytics follow, then document ingestion and the
-  booking-capable chatbot.
-
-- [ADR-0001 — Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
+- **Issue #85 (doctor-specific service pricing)** â€” services gain an
+  administrator-configured **base EGP price** (`services.price_egp`) and
+  doctor/service pairs an optional **override**
+  (`doctor_services.price_egp`); NULL means UNSET and is never free â€” self
+  service booking refuses any selection whose effective price is unset
+  (`price_not_set`) until pricing is configured. The effective price of a
+  doctor/service pair is exactly
+  `coalesce(override, base)`, computed SERVER-SIDE: a public
+  `booking_price_quote` RPC is the only truth the discovery and booking
+  surfaces display, and `book_appointment` revalidates the accepted total
+  atomically â€” a changed amount answers
+  `price_changed` with the fresh quote and NEVER books silently. The
+  revalidation is serialized against concurrent admin price edits by a row
+  lock protocol (`lock_catalog_pricing_rows`): every transaction that reads
+  or fresh-stamps effective prices pins the price-bearing `services` and
+  `doctor_services` rows FOR UPDATE in one global order â€” doctor rows, then
+  services rows (slug asc), then doctor_services rows (slug asc) â€” which the
+  admin price writers honor as a subset, so an edit either commits before
+  the booking re-reads it (`price_changed`) or waits behind a committed
+  snapshot; no deadlocks. Confirmed
+  appointments persist immutable per-service and total snapshots
+  (`appointment_services.price_egp`, `appointments.total_price_egp`); staff
+  time/doctor-only changes preserve them verbatim while a changed selection
+  re-prices. Pricing management joins the issue #69 doctrine: the same
+  two-credential administrative boundary with field-allowlisted writes
+  (`price_egp` on service create/update, optional price on eligibility
+  create, and a dedicated `PATCH
+  /v1/admin/doctor-services/{doctor}/{service}` that sets or clears one
+  override without touching eligibility), all audited in
+  `clinic_admin_audit`; eligibility listings expose the base, the override,
+  and the effective price WITH its source (override/inherited/unset).
+- **Issue #86 (saved prices in patient and staff records)** â€” the patient's
+  secure self-service appointment view, the shared staff appointment roster
+  detail, and the staff patient record all show ONLY the immutable
+  booking-time snapshots of issue #85 (`appointment_services.price_egp`,
+  `appointments.total_price_egp`): the payloads read the stored amounts and
+  no view re-quotes the catalog, so a later price edit can never rewrite what
+  a visit cost. Legacy visits without snapshots keep NULL amounts and render
+  an explicit unpriced/amount-unavailable state instead of any estimated
+  figure (`get_patient_profile` was the only payload missing the fields and
+  was re-created in
+  `20261107010000_patient_history_price_records.sql`). Price display adds no
+  clinical data to patient records and does not move the self-service token
+  boundary: the booking reference alone still commands no read, and history
+  stays reachable only through the delivered token link or staff access.
+- **Issue #87 (interactive administrator analytics charts)** â€” the
+  administrator analytics panel leads with responsive interactive charts
+  (daily volume by status, booked value per day/doctor/service, doctor
+  performance, service demand, ledger revenue/expenses/net) that respond to
+  the Cairo date range, doctor, service, and appointment-status filters;
+  displayed totals and the PDF/XLSX exports use the same filters. Every
+  "booked" amount is read strictly from the immutable appointment-time
+  snapshots of issue #85, while collected revenue, expenses, and net stay
+  sourced only from the audited finance ledger with date-range-only
+  semantics â€” the two money families carry distinct wording, colors, and
+  export blocks, never inferred from each other. Charts ship readable
+  tooltips, a collapsible exact-value table for touch and assistive
+  technology, and explicit empty/loading/error states; all analytics reads
+  stay administrator-only server-side (`admin_clinic_analytics` re-created
+  in `20261108010000_admin_analytics_charts.sql` with the preserved output
+  keys and the fail-closed role check first).
+- [ADR-0001 â€” Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
-  `Africa/Cairo` clock, 2-hour lead, 30-day horizon); optional bilingual
-  confirmation e-mail with a secure self-service link valid until 24 hours
-  before the start; a failed or absent e-mail never undoes a confirmation —
-  the patient contacts the clinic instead; staff appointment changes are
-  manual-notification-only.
-- **Issue #2 (schedules & atomic availability)** — staff-only management via
+  `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
+  booking displays its booking ID (random UUID, readable reference since
+  issue #26) for staff-assisted tracking, while public self-service runs
+  solely through the secure webhook-delivered token link (issues #32 and #7,
+  ADR-0008) with the
+  patient cutoffs of issue #33 â€” rescheduling until the visit starts,
+  cancellation until 3 hours before it; delivery remains independent of
+  booking success;
+  staff appointment changes are manual-notification-only.
+- **Issue #2 (schedules & atomic availability)** â€” staff-only management via
   RLS; deterministic legacy-migration contract (recognized names mapped,
   unresolvable days closed via exceptions, unrecognized rows retained and
   flagged); anonymous users can only read the public catalog and generated
   slot listings.
-- **Issue #3 (patient booking confirmation & self-service)** — browser flow:
-  doctor first → eligible services → real available times → instant on-page
-  confirmation; e-mail is fire-and-forget with a bounded budget; conflicts
+- **Issue #3 (patient booking confirmation & self-service)** â€” browser flow:
+  doctor first â†’ eligible services â†’ real available times â†’ instant on-page
+  confirmation; the booking webhook is fire-and-forget with a bounded
+  budget; conflicts
   are retryable (patient chooses another time).
+- **Issue #11 (two showcase staff roles)** â€” [ADR-0002](docs/adr/0002-two-showcase-staff-roles.md):
+  operator-provisioned **receptionist** and **clinic administrator** roles,
+  stored server-authoritatively on the roster and enforced by RLS
+  (`is_clinic_administrator()` gates clinic administration; the shared
+  `is_staff()` gate keeps both roles managing appointments). No
+  self-registration into staff access and no role self-assignment; existing
+  rows are backfilled as administrator once, while every future row must set
+  its role explicitly.
+- **Issue #15 (reusable patient records, historical)** â€” [ADR-0003](docs/adr/0003-reusable-patient-records.md):
+  initial staff-only reusable patient records with booking contact details only (name,
+  phone, email) guarded by RLS (`is_staff()`); phone as the primary search
+  clue; explicit staff selection for ambiguous matches (never auto-merged);
+  legacy appointments remain unmerged until staff reviews/confirms a match;
+  public booking with an ambiguous phone match creates a separate record and
+  surfaces a candidate review; anonymous visitors denied all read access.
+  Phone formats are normalized on patient-record writes and before matching;
+  booking transactions recheck identity under a per-phone lock (issue #48).
+- **Issue #46 (patient CRM, waitlist & analytics)** â€” supersedes the contact-only
+  scope of Issue #15 ([ADR-0003](docs/adr/0003-reusable-patient-records.md)):
+  expands staff patient profiles with optional demographic fields (date of birth,
+  gender), append-only administrative notes, and contact logs with audited staff
+  authors, while strictly excluding clinical data. Adds a staff waitlist
+  with preference filtering and manual contact workflows, and administrator-only
+  clinic analytics covering appointment volumes and audited financial ledger
+  totals.
+- **Issue #47 (multiple services per appointment)** â€” every selected service
+  must be active, configured with duration and buffer, and offered by the same
+  doctor. The booking stores an ordered service snapshot, but reserves one
+  contiguous interval for all service durations and buffers; the existing
+  appointment-level overlap rules remain authoritative.
+- **Issue #28 (filtered staff appointment roster)** â€” receptionists and
+  administrators share one server-side roster seam
+  (`staff_appointment_roster` RPC): the date window defaults to today in
+  Africa/Cairo, date range / doctor / status / partial search (Booking ID,
+  Patient ID, name, phone, e-mail) all combine at the database with bounded
+  pagination and a stable filtered total; the browser never receives full
+  appointment history to filter client-side. Status actions, staff RBAC, and
+  anonymous restrictions are unchanged.
+- **Issue #34 (reminder & feedback-request tracking)** â€” the clinic owes
+  exactly **one reminder and one feedback request per appointment**, tracked
+  as a row each in `appointment_notifications` with the message type, due
+  time, status, sent time, creation time, attempt count, next retry time,
+  and one business-safe diagnostic reason; a unique
+  (appointment_id, type) index makes duplicates impossible at the storage
+  layer, not by sender discipline. An `appointments` trigger holds the
+  tracking rows to the visit's lifecycle on every scheduling path: a visit
+  is tracked when it is active (pending/confirmed) and anchored
+  (absolute start + configured duration), the reminder is due 2 hours
+  before it and the feedback request 2 hours after its scheduled end;
+  reschedule re-times still-pending rows transactionally (delivered history
+  keeps its sent/scheduled times), cancellation revokes still-owed rows as
+  non-deliverable with a safe reason, completion revokes only the reminder
+  because completion is exactly the gate that makes feedback deliverable.
+  The delivery program claims and reports through two service-role RPCs
+  (`claim_appointment_notifications` / `report_appointment_notification`)
+  with row-locked exclusivity, attempt counting, a stepped retry backoff,
+  and a claim lease for crashed workers; reminders are deliverable only
+  while a visit is still active, feedback requests only for completed
+  visits. No patient-visible surface changes.
+- **Issue #35 (WhatsApp delivery through n8n)** â€” [ADR-0004](docs/adr/0004-whatsapp-delivery-through-n8n.md):
+   n8n is the delivery worker but holds **no Supabase service-role key and no
+   table access**; it polls only the `notification-delivery` Edge Function â€”
+   the narrow authenticated server boundary that holds server credentials
+   internally and exposes exactly `claim` and `report` under the worker's
+   shared token. The claim response carries only the fields needed to send
+   (recipient phone, patient name, visit start); eligibility is re-checked at
+   the boundary so a cancelled visit is never handed out as a reminder and a
+   feedback request never before completion. Failures are reported as
+   business-safe reason codes only (never raw provider error text), provider
+   message ids are stamped on `sent` rows through their own service-role RPC,
+   and retry/attempt limits stay in the database RPCs. The importable n8n
+   workflow ships inactive with placeholders; provider credentials live only
+   in n8n's credential store.
+- **Issue #7 (booking webhook delivery)** â€”
+  [ADR-0008](docs/adr/0008-booking-webhook-delivery.md): the confirmation
+  e-mail channel is retired; every confirmed patient booking posts one
+  best-effort `appointment.created` event to the clinic's own webhook
+  endpoint configured through the dedicated `APPOINTMENT_WEBHOOK_URL` plus
+  optional auth-header Edge Function secrets (the clinic owner supplies them
+  later; nothing is committed or shipped in client code, and no n8n workflow
+  is created by this repository). The event carries the booking reference,
+  patient name/phone (+ e-mail only when present), doctor and itemized
+  services with bilingual display names, Cairo-local date/time, and the
+  secure self-service link whose raw token is persisted hash-only exactly as
+  before. Booking success, token security, and the patient cutoffs are
+  unchanged; delivery stays fail-safe, bounded, and idempotent (the single
+  live `appointment_access_tokens` row per appointment prevents duplicate
+  events on replays and concurrent requests, and a failed POST drops the
+  undelivered token so a retry can still deliver once).
+- **Issues #122–#126 (verification-code self-service recovery)** â€”
+  [ADR-0009](docs/adr/0009-phone-verification-self-service-recovery.md):
+  phone-possession verification is adopted for **self-service recovery
+  only** (a lost-link patient proves control of the booking's phone;
+  creation stays verification-free per ADR-0001). Two service-role-only
+  RPCs behind the public API edge function mint a hash-only 6-digit code
+  (10-minute single use, 3 wrong attempts â 15-minute booking-wide lockout
+  that also suppresses new requests, 1/60 s and 3/hour per-booking request
+  caps, 20 req/min IP limit) delivered as a direct-POST
+  `verification.requested` event â the queued-events path is rejected
+  because its payloads persist in tables and the raw code must never sit
+  in any table. The confirm exchange returns a **session token**
+  scoped to exactly one appointment, and lookup/reschedule/cancel accept
+  either credential, exactly one per request, with verdicts, envelopes,
+  and cutoffs byte-identical under both (computed in one place in the
+  self-service RPCs); a session-driven cancellation still deletes the
+  long-token rows, and the change-event trigger records the hash of
+  whichever credential the patient actually used.
+- **Issue #132 (sliding self-service session)** — the #122–#126 addendum
+  to [ADR-0009](docs/adr/0009-phone-verification-self-service-recovery.md):
+  the session token's 15-minute window is anchored to the **most recent
+  successful use**, not to the confirm instant — a successful lookup or
+  reschedule renews it to a full 15 minutes, a failed attempt never does,
+  the link-token branch never touches it, and a successful cancel is
+  terminal for the session too (its rows die with the link-token rows, so
+  nothing survives to poll a dead booking). `expires_in_seconds: 900`
+  keeps its value, documented as the inactivity window; the verification
+  code, lockout, and request caps are untouched.
+- **Issue #49 (clinic finance ledger)** â€” [ADR-0005](docs/adr/0005-auditable-finance-ledger.md): administrators maintain an RLS-protected EGP ledger of collected revenue and paid expenses, dated in the Africa/Cairo business calendar. Revenue may reference an appointment; corrections preserve creator/creation time and stamp updater/time without changing appointment history. Receptionists and anonymous callers cannot access the ledger.
+- **Issue #64 (public clinic discovery & availability API)** â€” [ADR-0006](docs/adr/0006-public-clinic-discovery-api.md): one read-only Edge Function (`public-clinic-api`) serves versioned `/v1` routes for doctors, services, clinic info, FAQs, and availability. Catalog and availability reads use the anon key so RLS stays the access authority, and each response is narrowed further to handler-side field allowlists, so ids, timestamps, patient or appointment data can never cross the boundary. Availability reuses `available_slots` unchanged (Cairo clock, published schedule, duration + buffer, 2-hour lead, 30-day horizon); method and route shape are rejected before the rate limiter so malformed paths never consume budget, while every accepted route request â€” including invalid query inputs â€” spends one rate-limit unit before query validation or data processing, and limiting is a Postgres fixed-window limiter (per-client via salted gateway `x-forwarded-for`, plus a global key) invoked with the function's own service-role credential â€” its EXECUTE privilege is granted to `service_role` only, so anonymous callers can never drive the counters directly â€” that fails closed with 503 if unreachable.
+- **Issue #68 (administrator clinic settings API)** â€” [ADR-0007](docs/adr/0007-administrator-api-audience.md): the administrator-only `admin-clinic-api` Edge Function gates `GET/PATCH /v1/admin/clinic-settings` behind TWO independent credentials â€” the caller's Supabase access token re-verified server-side by SECURITY DEFINER RPCs, and the dedicated `ADMIN_API_AUDIENCE` Edge Function secret presented in the `x-admin-audience` header and compared in constant time â€” so a leaked access token alone can never change the clinic's public configuration. Updates are strictly field-allowlisted (unknown fields and out-of-bounds values refused, nothing partially applied), recorded in an append-only `clinic_settings_audit` table with the acting administrator and before/after values, and surfaced through the public discovery seam only when the row is published.
+- **Issue #69 (administrator doctor, service & schedule API)** â€” the same `admin-clinic-api` function and the same two credentials now cover doctors (`/v1/admin/doctors[/{slug}]`), services (`/v1/admin/services[/{slug}]`), eligibility (`/v1/admin/doctor-servicesâ€¦`), and schedule administration (`/v1/admin/schedule/{doctor}/weekly-hoursâ€¦` and `â€¦/exceptionsâ€¦`). Everything runs through SECURITY DEFINER verdict RPCs on the `{ok, code}` pattern that re-verify `is_clinic_administrator()` server-side â€” the HTTP allowlist is defense in depth, never the access authority. Doctor/service puts are field-allowlisted with the slug as immutable identity; service duration/buffer re-validate on every write (`null` stays explicitly unbookable); weekly hours and exceptions use doctor-local `HH:MM` windows that feed the SAME `available_slots` computation patient booking uses. Because that generator emits one row per stored window, `admin_add_weekly_hours` refuses any same-doctor/same-weekday window that overlaps another under half-open intervals (`409 overlapping_window`, checked transactionally under the doctor row `FOR UPDATE` lock so concurrent additions cannot race; adjacency is allowed and exact duplicates keep `409 duplicate`) â€” keeping published slot starts unique without touching the availability SQL. Eligibility deletes are idempotent (removed-nothing answers `deleted: false`, not audited again) while exception deletes deny absent rows; all mutations record the acting administrator in the new append-only `clinic_admin_audit` table (admin-only select RLS, same doctrine as `clinic_settings_audit`).
 
 ## Code map
 
-- `src/lib/onlineBooking.ts` — typed RPC bindings for booking/slots,
-  self-service, staff actions; bilingual code-to-message map.
-- `src/lib/bookingFlow.ts` — pure orchestration of the final booking step
-  (confirmed outcome surfaces before the optional e-mail resolves).
+- `src/lib/onlineBooking.ts` â€” typed RPC bindings for booking/slots,
+  self-service, patient records, staff actions; bilingual code-to-message map.
+- `src/lib/bookingFlow.ts` â€” pure orchestration of the final booking step
+  (confirmed outcome surfaces before the optional webhook event resolves).
 - `src/lib/voiceCall.ts` — the chat's link-based ElevenLabs voice-call
   seam (issue #135): exact Milo Talk To URL, activation-only new-tab open,
   bilingual entry copy.
-- `src/pages/Booking.tsx`, `src/pages/AppointmentSelfService.tsx` — patient
-  flows; `src/pages/Staff.tsx` — staff scheduling panel.
-- `supabase/migrations/` — server-authoritative schema, RPCs, RLS, grants.
-- `supabase/functions/appointment-confirmation/` — deployment-only e-mail
-  Edge Function (`handler.js` is the shared, dependency-injected core run
-  under Deno in production and under Node 22 in unit tests).
-- `tests/integration/` — API-boundary suites against an isolated Supabase
-  stack (missing config fails the run; it is never a passing skip).
-- `tests/unit/` — Node 22 unit tests for the e-mail handler and booking
-  orchestration seam (mocked HTTP/functions; no network, no real e-mails).
+- `src/pages/Booking.tsx`, `src/pages/AppointmentSelfService.tsx` â€” patient
+  flows; `src/pages/Staff.tsx` â€” staff scheduling panel (role-aware:
+  receptionists render the shared appointment & patient workflow, administrators
+  the full administration set); the appointments tab renders the filtered,
+  paged roster through `fetchStaffRoster` and opens
+  `src/components/StaffAppointmentDetail.tsx` for the per-appointment detail
+  (appointment + linked patient profile, existing staff actions reused).
+- `src/components/AdminFinancePanel.tsx` â€” administrator-only revenue and
+  expense ledger UI backed by the RLS-protected `clinic_finance_entries` table.
+- `src/components/StaffPatientCrmPanel.tsx` â€” staff CRM panel (demographics,
+  administrative notes, contact log, multi-service appointment history).
+- `src/components/StaffWaitlistPanel.tsx` â€” staff waitlist management (preferences,
+  slot offers, booking confirmation).
+- `src/components/AdminAnalyticsPanel.tsx` â€” administrator-only analytics with
+  interactive charts (issue #87) leading the report, PDF and XLSX export.
+- `src/components/ChartKit.tsx` â€” dependency-free SVG chart kit (bar, line,
+  donut) with tooltips, accessible exact-value tables, and bilingual labels.
+- `src/lib/clinicOperations.ts` â€” typed RPC bindings for CRM, waitlist, and
+  analytics operations.
+- `src/lib/receptionDashboard.ts` â€” typed binding for the staff-shared
+  receptionist operational dashboard (issue #88), aggregates only.
+- `src/components/StaffReceptionDashboard.tsx` â€” staff operational dashboard
+  panel (Cairo-today/upcoming counts, status breakdown, doctor workload,
+  new/returning patient activity charts) reading the aggregate-only
+  `reception_operational_dashboard` RPC; finance and admin analytics stay
+  administrator-only (issues #49 and #52).
+- `src/lib/clinicAnalyticsExport.ts` â€” deterministic export generation for PDF
+  and spreadsheet reporting.
+- `supabase/demo/setup-demo-clinic.mjs` â€” guarded operator provisioning of
+  the showcase clinic, including the two showcase role accounts.
+- `supabase/migrations/` â€” server-authoritative schema, RPCs, RLS, grants;
+  includes the verification-recovery storage (issues #122â#126,
+  ADR-0009): `appointment_verifications` (hash-only 6-digit codes,
+  attempt counts, lockouts) and `appointment_sessions` (hash-only
+  15-minute session tokens), both RLS-enabled with every grant revoked
+  except service_role.
+- `supabase/functions/appointment-webhook/` â€” deployment-only booking webhook
+  Edge Function (issue #7, ADR-0008): one best-effort `appointment.created`
+  POST per confirmed booking to the clinic's own WhatsApp workflow endpoint,
+  with the single-use self-service token, fail-safe/idempotent delivery, and
+  bounded timeout; also delivers the `verification.requested` event
+  (issue #123, ADR-0009) as a direct POST â the raw code exists only inside
+  the event, never in any queued table (`handler.js` is the shared,
+  dependency-injected core run under Deno in production and under Node 22
+  in unit tests).
+- `supabase/functions/notification-delivery/` â€” the worker-facing
+  notification delivery boundary (issue #35): claim/report only, worker
+  token auth, eligibility re-check; `handler.js` shared core, `index.ts` the
+  Deno entry.
+- `supabase/functions/public-clinic-api/` â€” the public clinic API
+  (issues #64 and #122–#126, ADR-0006 and ADR-0009): versioned `/v1`
+  routes over doctors, services,
+  clinic info, FAQs, and slot availability with field allowlists and
+  Postgres-backed rate limiting; the verification-recovery routes:
+  `POST /v1/appointments/verification/request`
+  (indistinguishable `sent_if_found` envelope) and
+  `POST /v1/appointments/verification/confirm` (code-to-session exchange),
+  both driving their service-role-only RPCs; and the self-service
+  lookup/cancel/reschedule routes accepting either credential
+  (link token or session token, exactly one); `handler.js` shared core,
+  `index.ts` the Deno entry.
+- `supabase/functions/admin-clinic-api/` â€” the administrator-only clinic
+  settings, doctor/service/catalog, and schedule API (issues #68 and #69,
+  ADR-0007): `GET/PATCH /v1/admin/clinic-settings`, doctors/services
+  create-list-update by slug, eligibility pairs, recurring weekly hours, and
+  date-specific leave/closure/adjusted-hour exceptions â€” all behind the bearer
+  token plus the administrator-audience secret, with strict field allowlists
+  and the append-only `clinic_settings_audit` / `clinic_admin_audit` trails;
+  `handler.js` shared core, `index.ts` the Deno entry.
+- `docs/api/openapi.yaml`, `docs/api/curl-examples.md` â€” the `/v1` public
+  API contract (OpenAPI 3.1) and runnable request examples.
+- `supabase/n8n/appointment-whatsapp-delivery.workflow.json` â€” the importable
+  n8n delivery workflow (schedule â†’ claim â†’ WhatsApp send â†’ report); imports
+  inactive, no secrets, placeholder configuration.
+- `docs/n8n/whatsapp-delivery-setup.md` â€” operator setup: secrets, credential
+  binding, import/configuration, activation, safe verification.
+- `tests/integration/` â€” API-boundary suites against an isolated Supabase
+  stack (missing config fails the run; it is never a passing skip);
+  `patient-booking-api.test.mjs` covers the deployed verification-recovery
+  surface (issues #122â#126): request/confirm flow, indistinguishable
+  envelopes, attempt lockout and request caps, hash-only code storage,
+  credential equivalence and cutoff independence under the link token and
+  session token, session expiry and single-appointment scoping.
+- `tests/unit/` â€” Node 22 unit tests for the booking webhook handler
+  (including the `verification.requested` delivery shape), the
+  notification delivery boundary, the workflow definition, the public
+  clinic API handler (including the verification routes and dual-credential
+  body parsing), booking orchestration seam, the booking free-text
+  cap mirror (client `maxLength` ↔ schema CHECK lockstep), and patient
+  record helpers.
