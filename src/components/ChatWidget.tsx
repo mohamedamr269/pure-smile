@@ -11,10 +11,11 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { useLanguage } from '../lib/language-context';
-import { supabase } from '../lib/supabase';
+import { supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
 
 const MAX_TEXT_LENGTH = 2_000;
 const MAX_MEDIA_BYTES = 2 * 1024 * 1024;
+const MAX_PROVIDER_MEDIA_BYTES = 10_000_000;
 const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const ALLOWED_AUDIO_TYPES = new Set(['audio/webm', 'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg']);
 
@@ -32,8 +33,9 @@ function loadChatSessionId(): string | null {
 type Message = {
   id: string;
   sender: 'user' | 'bot';
-  type: 'text' | 'image' | 'voice';
+  type: 'text' | 'image' | 'voice' | 'media';
   content: string;
+  mediaType?: string;
   duration?: number;
   timestamp: number;
 };
@@ -99,6 +101,7 @@ export default function ChatWidget() {
   const [showNotification, setShowNotification] = useState(true);
   const [sessionId, setSessionId] = useState<string | null>(loadChatSessionId);
   const sendingRef = useRef(false);
+  const mediaObjectUrlsRef = useRef(new Set<string>());
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -151,27 +154,79 @@ export default function ChatWidget() {
     addMessage(userMsg);
     setTyping(true);
     try {
-      let reply: string;
-      let replyMessageId = crypto.randomUUID();
-      if (supabase) {
-        const { data, error } = await supabase.functions.invoke('chat-webhook', {
-          body: {
+      let replyType: Message['type'] = 'text';
+      let replyContent = '';
+      let replyMediaType: string | undefined;
+      let replyMessageId: string = crypto.randomUUID();
+      if (supabase && supabaseUrl && supabaseAnonKey) {
+        const response = await fetch(`${supabaseUrl.replace(/\/+$/, '')}/functions/v1/chat-webhook`, {
+          method: 'POST',
+          headers: {
+            apikey: supabaseAnonKey,
+            Authorization: `Bearer ${supabaseAnonKey}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/plain, audio/*, image/*, video/*',
+          },
+          body: JSON.stringify({
             session_id: sessionId,
             message_id: messageId,
             type,
             content: cleanContent,
             ...(type === 'voice' && durationSeconds ? { duration_seconds: durationSeconds } : {}),
-          },
+          }),
         });
-        if (error || !data?.ok || typeof data.reply !== 'string') throw new Error('Chat request failed');
-        reply = data.reply;
-        replyMessageId = typeof data.reply_message_id === 'string' ? data.reply_message_id : replyMessageId;
-        if (typeof data.session_id === 'string') {
-          setSessionId(data.session_id);
-          try { sessionStorage.setItem('pure-smile-chat-session', data.session_id); } catch { /* session remains in memory */ }
+        if (!response.ok) throw new Error('Chat request failed');
+
+        const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() ?? '';
+        const mediaType = /^(audio|image|video)\/[a-z0-9][a-z0-9.+-]{0,63}$/.test(contentType)
+          && contentType !== 'image/svg+xml'
+          ? contentType
+          : null;
+        replyMessageId = response.headers.get('x-chat-reply-message-id') || replyMessageId;
+        const responseSessionId = response.headers.get('x-chat-session-id');
+        if (responseSessionId && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(responseSessionId)) {
+          setSessionId(responseSessionId);
+          try { sessionStorage.setItem('pure-smile-chat-session', responseSessionId); } catch { /* session remains in memory */ }
+        }
+
+        if (mediaType) {
+          const blob = await response.blob();
+          if (blob.size === 0 || blob.size > MAX_PROVIDER_MEDIA_BYTES) {
+            throw new Error('Invalid media reply');
+          }
+          replyType = 'media';
+          replyMediaType = mediaType;
+          replyContent = URL.createObjectURL(new Blob([blob], { type: mediaType }));
+          mediaObjectUrlsRef.current.add(replyContent);
+        } else if (contentType === 'application/json' || contentType.endsWith('+json')) {
+          const fallbackResponse = response.clone();
+          let data: unknown;
+          let parsedJson = true;
+          try {
+            data = await response.json();
+          } catch {
+            const fallbackText = await fallbackResponse.text();
+            if (!fallbackText.trim() || fallbackText.length > 4_000) throw new Error('Chat request failed');
+            replyContent = fallbackText;
+            parsedJson = false;
+          }
+          if (parsedJson) {
+            if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Chat request failed');
+            const result = data as { ok?: unknown; reply?: unknown; reply_message_id?: unknown; session_id?: unknown };
+            if (result.ok !== true || typeof result.reply !== 'string') throw new Error('Chat request failed');
+            replyContent = result.reply;
+            replyMessageId = typeof result.reply_message_id === 'string' ? result.reply_message_id : replyMessageId;
+            if (typeof result.session_id === 'string') {
+              setSessionId(result.session_id);
+              try { sessionStorage.setItem('pure-smile-chat-session', result.session_id); } catch { /* session remains in memory */ }
+            }
+          }
+        } else {
+          replyContent = await response.text();
+          if (!replyContent.trim() || replyContent.length > 4_000) throw new Error('Invalid text reply');
         }
       } else {
-        reply = type === 'text'
+        replyContent = type === 'text'
           ? getBotResponse(cleanContent)
           : isArabic
             ? 'استقبلنا رسالتك. يمكنك التواصل مع العيادة إذا احتجت مساعدة إضافية.'
@@ -181,8 +236,9 @@ export default function ChatWidget() {
       addMessage({
         id: replyMessageId,
         sender: 'bot',
-        type: 'text',
-        content: reply,
+        type: replyType,
+        content: replyContent,
+        ...(replyMediaType ? { mediaType: replyMediaType } : {}),
         timestamp: Date.now(),
       });
       if (!isOpen) setUnreadCount((count) => count + 1);
@@ -288,8 +344,11 @@ export default function ChatWidget() {
   };
 
   useEffect(() => {
+    const mediaObjectUrls = mediaObjectUrlsRef.current;
     return () => {
       if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+      for (const objectUrl of mediaObjectUrls) URL.revokeObjectURL(objectUrl);
+      mediaObjectUrls.clear();
     };
   }, []);
 
@@ -488,6 +547,7 @@ function formatTime(seconds: number) {
 function MessageBubble({ message }: { message: Message }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
+  const [audioDuration, setAudioDuration] = useState(message.duration ?? 0);
 
   const isUser = message.sender === 'user';
 
@@ -497,8 +557,7 @@ function MessageBubble({ message }: { message: Message }) {
       audioRef.current.pause();
       setPlaying(false);
     } else {
-      audioRef.current.play();
-      setPlaying(true);
+      void audioRef.current.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
     }
   };
 
@@ -530,7 +589,7 @@ function MessageBubble({ message }: { message: Message }) {
           </div>
         )}
 
-        {message.type === 'voice' && (
+        {(message.type === 'voice' || (message.type === 'media' && message.mediaType?.startsWith('audio/'))) && (
           <div
             className={`flex items-center gap-2 px-4 py-3 shadow-sm ${
               isUser
@@ -555,14 +614,32 @@ function MessageBubble({ message }: { message: Message }) {
               ))}
             </div>
             <span className={`text-xs ${isUser ? 'text-primary-100' : 'text-neutral-400'}`}>
-              {message.duration ? formatTime(message.duration) : '0:00'}
+              {audioDuration ? formatTime(audioDuration) : 'Audio'}
             </span>
             <audio
               ref={audioRef}
               src={message.content}
+              preload="metadata"
+              onLoadedMetadata={() => {
+                if (!message.duration && Number.isFinite(audioRef.current?.duration)) {
+                  setAudioDuration(Math.round(audioRef.current?.duration ?? 0));
+                }
+              }}
               onEnded={() => setPlaying(false)}
               className="hidden"
             />
+          </div>
+        )}
+
+        {message.type === 'media' && message.mediaType?.startsWith('image/') && (
+          <div className="rounded-2xl overflow-hidden shadow-sm border border-neutral-100">
+            <img src={message.content} alt="Assistant attachment" className="max-w-full max-h-64 object-contain" />
+          </div>
+        )}
+
+        {message.type === 'media' && message.mediaType?.startsWith('video/') && (
+          <div className="rounded-2xl overflow-hidden shadow-sm border border-neutral-100">
+            <video src={message.content} controls preload="metadata" className="max-w-full max-h-64" aria-label="Assistant video reply" />
           </div>
         )}
 
