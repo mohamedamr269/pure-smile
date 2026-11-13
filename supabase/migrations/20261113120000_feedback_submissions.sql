@@ -213,7 +213,7 @@ returns jsonb
 language plpgsql
 security definer
 set search_path = ''
-as $$
+as $feedback$
 declare
   v_token text := coalesce(p_submission_token, '');
   v_hash text;
@@ -303,7 +303,7 @@ begin
     'feedback_code', v_row.feedback_code
   );
 end;
-$$;
+$feedback$;
 revoke execute on function public.submit_feedback(text, text, text, text, text, int, boolean) from public;
 grant execute on function public.submit_feedback(text, text, text, text, text, int, boolean) to anon, authenticated;
 
