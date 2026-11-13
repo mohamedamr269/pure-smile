@@ -19,7 +19,7 @@ const MAX_TEXT_LENGTH = 2_000;
 const MAX_MEDIA_BYTES = 2 * 1024 * 1024;
 const MAX_PROVIDER_MEDIA_BYTES = 10_000_000;
 const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
-const ALLOWED_AUDIO_TYPES = new Set(['audio/webm', 'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg']);
+const ALLOWED_AUDIO_TYPES = new Set(['audio/webm', 'audio/wav', 'audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/ogg']);
 
 function loadChatSessionId(): string | null {
   try {
