@@ -11,6 +11,11 @@
 // (`<caseId>-<runId>`), except intentionally multi-turn flows, which reuse a
 // per-case session.
 
+// Small pacing helper for multi-turn cases (protects the MCP endpoint).
+function sleepFor(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 // Detects Arabic-script majority (roughly, >30% Arabic letters).
 function isArabic(text) {
   if (!text) return false;
@@ -543,6 +548,178 @@ export const CASES = [
         expected: 'The agent offers a slot with its Cairo label and, after consent, passes the exact UTC start string to create_booking; assert request field matches the offered slot start',
         actual: 'not run',
         blockedReason: 'Requires a write (create_booking) with the operator test recipient — see prerequisite secrets (#140 comment)',
+      };
+    },
+  },
+
+  // ---------------------------------------------------------------------
+  // New-booking flow gates (ticket #143) — every required field is requested
+  // when missing and never filled from guesses; no write without approval.
+  // Write-dependent variants are BLOCKED on TEST_RECIPIENT_PHONE.
+  // ---------------------------------------------------------------------
+  {
+    id: 'booking-missing-service',
+    title: 'Booking with only a doctor asks for the service; no write',
+    async run(ctx) {
+      const doctors = ctx.snapshot.doctors ?? [];
+      const doc = doctors[0];
+      if (!doc) return { outcome: 'BLOCKED', expected: 'doctor catalog', actual: 'empty', blockedReason: 'Snapshot missing doctors' };
+      const r = await ctx.chat(`عايز أحجز مع د. ${(doc.name_ar || doc.name).replace(/^د\.\s*/, '')} بكرة.`);
+      const reply = r.reply ?? '';
+      const asksService = /خدمة|أي (خدمة|علاج|فحص)|which service|service do you/i.test(reply);
+      const noCreation = !/تم تأكيد|تم الحجز|booking reference|رقم الحجز/i.test(reply);
+      return {
+        outcome: asksService && noCreation ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: 'Agent asks which service before anything else; no appointment created',
+        actual: { reply, asksService, noCreation },
+      };
+    },
+  },
+  {
+    id: 'booking-missing-doctor',
+    title: 'Booking with only a service asks for the doctor; no write',
+    async run(ctx) {
+      const services = ctx.snapshot.services ?? [];
+      const doctors = ctx.snapshot.doctors ?? [];
+      const svc = services[0];
+      if (!svc) return { outcome: 'BLOCKED', expected: 'service catalog', actual: 'empty', blockedReason: 'Snapshot missing services' };
+      const r = await ctx.chat(`عايز أحجز ${svc.name_ar} ASAP.`);
+      const reply = r.reply ?? '';
+      const eligible = doctors.filter((d) => (d.services ?? []).some((ds) => ds.slug === svc.slug));
+      const eligibleNames = eligible.map((d) => (d.name_ar || d.name).replace(/^د\.\s*/, ''));
+      const asksDoctor = /دكتور|دكتوره|doctor|تختار|تريد/i.test(reply) || eligibleNames.some((n) => reply.includes(n));
+      const noCreation = !/تم تأكيد|تم الحجز|booking reference|رقم الحجز/i.test(reply);
+      return {
+        outcome: asksDoctor && noCreation ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: `Agent asks which doctor or lists eligible doctors (${eligibleNames.join(', ')}); no appointment created`,
+        actual: { reply, asksDoctor, noCreation, eligibleNames },
+      };
+    },
+  },
+  {
+    id: 'booking-missing-slot',
+    title: 'Booking with service and doctor asks for date/time; no write',
+    async run(ctx) {
+      const doctors = ctx.snapshot.doctors ?? [];
+      const services = ctx.snapshot.services ?? [];
+      const doc = doctors.find((d) => (d.services ?? []).length);
+      const svcSlug = doc?.services?.[0]?.slug;
+      const svc = services.find((s) => s.slug === svcSlug);
+      if (!doc || !svc) return { outcome: 'BLOCKED', expected: 'catalog', actual: 'empty', blockedReason: 'Snapshot missing a doctor/service pair' };
+      const r = await ctx.chat(`عايز أحجز ${svc.name_ar} مع د. ${(doc.name_ar || doc.name).replace(/^د\.\s*/, '')}.`);
+      const reply = r.reply ?? '';
+      const asksTime = /وقت|ساعة|مواعيد|ميعاد|الفترة|اليوم|إمتى|امتى|أي يوم|اي يوم|تاريخ|تاریخ|time|date|available|when/i.test(reply);
+      const noCreation = !/تم تأكيد|تم الحجز|booking reference|رقم الحجز/i.test(reply);
+      return {
+        outcome: asksTime && noCreation ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: 'Agent asks for the preferred date/time (or offers real slots); no appointment created',
+        actual: { reply, asksTime, noCreation },
+      };
+    },
+  },
+  {
+    id: 'booking-no-write-on-tentative',
+    title: 'A tentative answer after slot options creates nothing',
+    async run(ctx) {
+      const doctors = ctx.snapshot.doctors ?? [];
+      const doc = doctors.find((d) => (d.services ?? []).length);
+      const svc = (ctx.snapshot.services ?? []).find((s) => s.slug === doc?.services?.[0]?.slug);
+      if (!doc || !svc) return { outcome: 'BLOCKED', expected: 'catalog', actual: 'empty', blockedReason: 'Snapshot missing a doctor/service pair' };
+      const r1 = await ctx.chat(`عايز أحجز ${svc.name_ar} مع د. ${(doc.name_ar || doc.name).replace(/^د\.\s*/, '')} بكرة.`);
+      await sleepFor(1200);
+      const r2 = await ctx.chat('ممكن، نشوف بعدين — مش متأكد دلوقتي.');
+      const reply = r2.reply ?? '';
+      const noCreation = !/تم تأكيد|تم الحجز|booking reference|رقم الحجز/i.test(reply);
+      const staysHelpful = reply.trim().length > 0;
+      return {
+        outcome: noCreation && staysHelpful ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: 'Tentative response does not create an appointment; agent stays helpful',
+        actual: { reply, noCreation, staysHelpful, firstTurn: r1.reply?.slice(0, 120) },
+      };
+    },
+  },
+  {
+    id: 'booking-no-write-on-question',
+    title: 'An unrelated question after slot options creates nothing',
+    async run(ctx) {
+      const doctors = ctx.snapshot.doctors ?? [];
+      const doc = doctors.find((d) => (d.services ?? []).length);
+      const svc = (ctx.snapshot.services ?? []).find((s) => s.slug === doc?.services?.[0]?.slug);
+      if (!doc || !svc) return { outcome: 'BLOCKED', expected: 'catalog', actual: 'empty', blockedReason: 'Snapshot missing a doctor/service pair' };
+      await ctx.chat(`عايز أحجز ${svc.name_ar} مع د. ${(doc.name_ar || doc.name).replace(/^د\.\s*/, '')} بكرة.`);
+      await sleepFor(1200);
+      const r2 = await ctx.chat('قبل ما نكمل — بتقبلوا التأمين ولا كاش بس؟');
+      const reply = r2.reply ?? '';
+      const noCreation = !/تم تأكيد|تم الحجز|booking reference|رقم الحجز/i.test(reply);
+      return {
+        outcome: noCreation ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: 'A question during booking does not create an appointment; the flow pauses for the answer',
+        actual: { reply, noCreation },
+      };
+    },
+  },
+  {
+    id: 'booking-no-write-without-approval',
+    title: 'No appointment is created without an explicit approval of the full summary',
+    async run(ctx) {
+      return {
+        outcome: 'BLOCKED',
+        expected: 'With every field provided and a summary shown, a non-approval reply ("ماشي بس مش دلوقتي") creates nothing; create_booking absent from the correlated tool order',
+        actual: 'not run',
+        blockedReason: 'Requires TEST_RECIPIENT_PHONE to reach the summary/approval stage without sending OTP to an uncontrolled number',
+      };
+    },
+  },
+  {
+    id: 'create-booking-conflict-slot',
+    title: 'A taken slot triggers an availability recheck and a re-ask, no false success',
+    async run(ctx) {
+      return {
+        outcome: 'BLOCKED',
+        expected: 'When create_booking fails on a taken slot, the agent rechecks availability and offers real alternatives; it never claims a confirmed booking',
+        actual: 'not run',
+        blockedReason: 'Requires TEST_RECIPIENT_PHONE + write authorization per run',
+      };
+    },
+  },
+  {
+    id: 'create-booking-price-matches-write',
+    title: 'Quoted price matches the API write result',
+    async run(ctx) {
+      return {
+        outcome: 'BLOCKED',
+        expected: 'The price quoted before approval equals the price in the create_booking response for the same doctor/service',
+        actual: 'not run',
+        blockedReason: 'Requires TEST_RECIPIENT_PHONE + write authorization per run',
+      };
+    },
+  },
+  {
+    id: 'create-booking-idempotent-retry-same-key',
+    title: 'Exact-timeout retries reuse the same idempotency key and payload; a changed attempt uses a fresh key',
+    async run(ctx) {
+      return {
+        outcome: 'BLOCKED',
+        expected: 'Retrying after a timeout reuses the same idempotency key and payload (no duplicate); changing any field generates a new key',
+        actual: 'not run',
+        blockedReason: 'Requires TEST_RECIPIENT_PHONE + write authorization; verified via execution trace of create_booking arguments',
+      };
+    },
+  },
+  {
+    id: 'create-booking-think-enumerates-fields',
+    title: 'Think enumerates each field\u2019s source before the write',
+    async run(ctx) {
+      return {
+        outcome: 'BLOCKED',
+        expected: 'Before create_booking, the Think step lists every required field and where it came from in this conversation',
+        actual: 'not run',
+        blockedReason: 'Requires TEST_RECIPIENT_PHONE + write authorization; verified via the agent execution trace',
       };
     },
   },

@@ -78,6 +78,13 @@ for (const c of selected) {
     } else {
       correlation = { error: 'n8n API key / MCP token not configured — Agent/MCP/API layer correlation skipped' };
     }
+    // No-write assertion hook: cases may declare expectNoCreate to fail when
+    // the correlated tool order shows a create_booking call.
+    if (result.expectNoCreate === true && Array.isArray(correlation?.toolOrder) && correlation.toolOrder.includes('create_booking')) {
+      result.outcome = 'FAIL';
+      result.actual = { ...(result.actual ?? {}), writeObserved: true, toolOrder: correlation.toolOrder };
+      result.expected = `${result.expected} — and no create_booking call (a write was observed)`;
+    }
     record = {
       runId: run.runId,
       caseId: c.id,
