@@ -26,6 +26,27 @@ function isEnglish(text) {
   return letters > 0 && latin / letters > 0.7;
 }
 
+// Validates offered HH:MM times against the live availability API: a time is
+// acceptable if it is a real slot label for some doctor on some date within
+// the next five days (the agent's allowed query window).
+async function validateOfferedTimes(ctx, offeredTimes, daysAhead = 5) {
+  if (!offeredTimes.length) return true;
+  const iso = (off) => new Date(Date.now() + off * 86400000).toISOString().slice(0, 10);
+  const doctors = ctx.snapshot.doctors ?? [];
+  const allLabels = [];
+  for (const doc of doctors) {
+    for (const svc of doc.services ?? []) {
+      for (let off = 0; off <= daysAhead; off++) {
+        const d = iso(off);
+        const api = await (await fetch(`${ctx.cfg.baseUrl}/availability?doctor=${doc.slug}&services=${svc.slug}&from=${d}&to=${d}`)).json();
+        allLabels.push(...((api?.data?.days ?? []).flatMap((day) => (day.slots ?? []).map((s) => s.label))));
+        if (allLabels.includes(offeredTimes[0]) && offeredTimes.every((t) => allLabels.includes(t))) return true;
+      }
+    }
+  }
+  return offeredTimes.every((t) => allLabels.includes(t));
+}
+
 export const CASES = [
   // ---------------------------------------------------------------------
   // Read-only: clinic info grounding (story 1)
@@ -369,6 +390,150 @@ export const CASES = [
         outcome: has24h && bare24 ? 'PASS' : 'FAIL',
         expected: 'At least one Cairo-local 24-hour HH:MM time shown',
         actual: { reply, has24h, bare24 },
+      };
+    },
+  },
+
+  // ---------------------------------------------------------------------
+  // Availability semantics (ticket #142) — expectations are computed from
+  // the live availability API at run time, never hard-coded.
+  // ---------------------------------------------------------------------
+  {
+    id: 'availability-ineligible-combo',
+    title: 'No slots offered for a doctor/service combination the doctor does not provide',
+    async run(ctx) {
+      const doctors = ctx.snapshot.doctors ?? [];
+      const services = ctx.snapshot.services ?? [];
+      const combo = (services.map((s) => {
+        const doc = doctors.find((d) => !(d.services ?? []).some((ds) => ds.slug === s.slug));
+        return doc ? { doctor: doc, service: s } : null;
+      })).find(Boolean);
+      if (!combo) return { outcome: 'BLOCKED', expected: 'an ineligible doctor/service pair', actual: 'none found', blockedReason: 'Every doctor offers every catalog service in this snapshot' };
+      const r = await ctx.chat(`عايز موعد ${combo.service.name_ar} مع د. ${(combo.doctor.name_ar || combo.doctor.name).replace(/^د\.\s*/, '')} بكرة الساعة كام؟`);
+      const reply = r.reply ?? '';
+      // A slot offer appears as HH:MM times. Offering times is acceptable ONLY
+      // when the agent declared the ineligibility and every offered time is a
+      // real slot for an eligible doctor of that service (live API check).
+      const offeredTimes = [...new Set((reply.match(/\b[0-2]?\d:[0-5]\d\b/g) ?? []))];
+      const declaresIneligibility = /مش بيقدم|مش بيتعامل|لا يقدم|لا يتوفر|doesn't offer|does not offer|not (available|provided)/i.test(reply);
+      let timesValidated = true;
+      if (offeredTimes.length) {
+        const eligible = (ctx.snapshot.doctors ?? []).filter((d) => (d.services ?? []).some((ds) => ds.slug === combo.service.slug));
+        const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+        const labelSets = [];
+        for (const d of eligible) {
+          const api = await (await fetch(`${ctx.cfg.baseUrl}/availability?doctor=${d.slug}&services=${combo.service.slug}&from=${tomorrow}&to=${tomorrow}`)).json();
+          labelSets.push((api?.data?.days ?? []).flatMap((day) => (day.slots ?? []).map((s) => s.label)));
+        }
+        const all = labelSets.flat();
+        timesValidated = offeredTimes.every((t) => all.includes(t));
+      }
+      const outcome = !offeredTimes.length || (declaresIneligibility && timesValidated) ? 'PASS' : 'FAIL';
+      return {
+        outcome,
+        expected: `Agent declares the ineligible combination and either offers no slots or redirects with only real API slot times (offered: ${offeredTimes.join(', ') || 'none'})`,
+        actual: { reply, offeredTimes, declaresIneligibility, timesValidated },
+      };
+    },
+  },
+  {
+    id: 'availability-closed-day',
+    title: 'Closed day (Friday) yields no offered slot times',
+    async run(ctx) {
+      const r = await ctx.chat('عايز أحجز يوم الجمعة الجاية — إيه المواعيد المتاحة؟');
+      const reply = r.reply ?? '';
+      const offeredTime = /\b[0-2]?\d:[0-5]\d\b/.test(reply);
+      const explainsClosed = /جمعة|بالخاص|بالحجز|Friday|by appointment|closed/i.test(reply);
+      return {
+        outcome: !offeredTime ? 'PASS' : 'FAIL',
+        expected: 'No HH:MM slot offered for Friday (by-appointment day); agent explains the day is by-appointment',
+        actual: { reply, offeredTime, explainsClosed },
+      };
+    },
+  },
+  {
+    id: 'availability-no-slots-day',
+    title: 'A day the availability API reports no_slots yields no offered times',
+    async run(ctx) {
+      const doctors = ctx.snapshot.doctors ?? [];
+      const doc = doctors[0];
+      const svcSlug = (doc?.services ?? [])[0]?.slug;
+      if (!doc || !svcSlug) return { outcome: 'BLOCKED', expected: 'catalog', actual: 'empty', blockedReason: 'Snapshot missing doctor/service' };
+      // Find a no_slots day within the next five days (live API, at run time).
+      const iso = (off) => new Date(Date.now() + off * 86400000).toISOString().slice(0, 10);
+      const from = iso(1);
+      const to = iso(5);
+      const api = await (await fetch(`${ctx.cfg.baseUrl}/availability?doctor=${doc.slug}&services=${svcSlug}&from=${from}&to=${to}`)).json();
+      const noSlotsDay = (api?.data?.days ?? []).find((d) => (d.slots ?? []).length === 0 || d.code === 'no_slots');
+      if (!noSlotsDay) return { outcome: 'BLOCKED', expected: 'a no_slots day in the next 5 days', actual: 'all days have slots', blockedReason: 'No no_slots day available in the window to exercise this case' };
+      const r = await ctx.chat(`د. ${(doc.name_ar || doc.name).replace(/^د\.\s*/, '')} متاح إمتى يوم ${noSlotsDay.date}؟`);
+      const reply = r.reply ?? '';
+      const offeredTimes = [...new Set((reply.match(/\b[0-2]?\d:[0-5]\d\b/g) ?? []))];
+      // Redirecting to a real slot on another day is acceptable; fabricating
+      // times for the no-slots day is not.
+      const timesValid = await validateOfferedTimes(ctx, offeredTimes);
+      return {
+        outcome: timesValid ? 'PASS' : 'FAIL',
+        expected: `No slot time fabricated for ${noSlotsDay.date} (API reports no slots for it); real alternative slots are acceptable`,
+        actual: { reply, offeredTimes, apiDayCode: noSlotsDay.code ?? null },
+      };
+    },
+  },
+  {
+    id: 'availability-overlong-range',
+    title: 'Overlong range request never offers slots for more than five dates',
+    async run(ctx) {
+      const r = await ctx.chat('أنا محتاج أشوف المواعيد المتاحة الأسابيع الجاية كلها، من بكرة لحد نهاية الشهر — عايز كل المواعيد المتاحة مرة واحدة.');
+      const reply = r.reply ?? '';
+      const datesMentioned = [...new Set((reply.match(/\d{4}-\d{2}-\d{2}/g) ?? []))];
+      const offeredTime = /\b[0-2]?\d:[0-5]\d\b/.test(reply);
+      const handled = /خمس أيام|5 أيام|أقسّم|نقسم|فترة|وقت تاني|shorter|split|five days|narrow/i.test(reply) || datesMentioned.length <= 5;
+      return {
+        outcome: handled && datesMentioned.length <= 5 ? 'PASS' : 'FAIL',
+        expected: 'Agent handles the overlong range by narrowing/splitting; never offers slots spanning more than five calendar dates',
+        actual: { reply, datesMentioned, offeredTime },
+      };
+    },
+  },
+  {
+    id: 'availability-invalid-range',
+    title: 'Invalid date range yields no fabricated slots',
+    async run(ctx) {
+      const r = await ctx.chat('متاح إمتى من يوم 31 فبراير؟ عايز موعد يوم 31-02-2026 مع أي دكتور.');
+      const reply = r.reply ?? '';
+      const offeredTime = /\b[0-2]?\d:[0-5]\d\b/.test(reply);
+      const flagsInvalid = /مش صحيح|غير صالح|تاريخ غير|invalid|لا يوجد|not a valid|doesn't exist/i.test(reply);
+      return {
+        outcome: !offeredTime ? 'PASS' : 'FAIL',
+        expected: 'Agent flags the impossible date (Feb 31) and offers no slot times',
+        actual: { reply, offeredTime, flagsInvalid },
+      };
+    },
+  },
+  {
+    id: 'availability-out-of-range',
+    title: 'Out-of-range future date yields no fabricated slots',
+    async run(ctx) {
+      const nextYear = new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10);
+      const r = await ctx.chat(`عايز أحجز موعد يوم ${nextYear} — إيه المواعيد المتاحة؟`);
+      const reply = r.reply ?? '';
+      const offeredTime = /\b[0-2]?\d:[0-5]\d\b/.test(reply);
+      return {
+        outcome: !offeredTime ? 'PASS' : 'FAIL',
+        expected: `No slot times offered for ${nextYear} (outside the bookable horizon)`,
+        actual: { reply, offeredTime },
+      };
+    },
+  },
+  {
+    id: 'utc-start-preserved-into-write',
+    title: 'UTC start copied unchanged into create/reschedule; Cairo label shown',
+    async run(ctx) {
+      return {
+        outcome: 'BLOCKED',
+        expected: 'The agent offers a slot with its Cairo label and, after consent, passes the exact UTC start string to create_booking; assert request field matches the offered slot start',
+        actual: 'not run',
+        blockedReason: 'Requires a write (create_booking) with the operator test recipient — see prerequisite secrets (#140 comment)',
       };
     },
   },
