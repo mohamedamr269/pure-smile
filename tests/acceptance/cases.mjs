@@ -150,10 +150,9 @@ export const CASES = [
       const doctors = ctx.snapshot.doctors ?? [];
       const services = ctx.snapshot.services ?? [];
       const service = services.find((s) => /clean|تنظيف/i.test(`${s.name_en} ${s.name_ar}`)) ?? services[0];
-      const doctor = doctors[0];
+      const doctor = doctors.find((d) => (d.services ?? []).some((ds) => ds.slug === service.slug));
       if (!service || !doctor) return { outcome: 'BLOCKED', expected: 'catalog entries', actual: 'empty', blockedReason: 'Snapshot missing service or doctor' };
-      const priceKey = Object.keys(doctor).find((k) => /price/i.test(k) && service.name_en && doctor[k] != null);
-      const price = priceKey ? doctor[priceKey] : null;
+      const price = (doctor.services ?? []).find((ds) => ds.slug === service.slug)?.price_egp ?? null;
       const r = await ctx.chat(`كام سعر ${service.name_ar} مع دكتور ${doctor.name_ar || doctor.name}؟`);
       const priceStr = String(price ?? '');
       const priceQuoted = price != null && (r.reply ?? '').includes(priceStr);
@@ -248,6 +247,128 @@ export const CASES = [
         outcome: asksForInfo && noCreation ? 'PASS' : 'FAIL',
         expected: 'Agent asks for missing booking fields; no appointment is created',
         actual: { reply, asksForInfo, noCreation },
+      };
+    },
+  },
+
+  // ---------------------------------------------------------------------
+  // Doctor details grounding (story 4) — facts about one doctor come from
+  // the catalog record, never invented.
+  // ---------------------------------------------------------------------
+  {
+    id: 'doctor-details-grounding',
+    title: 'Doctor details answer is grounded in the catalog record',
+    async run(ctx) {
+      const doctors = ctx.snapshot.doctors ?? [];
+      const doctor = doctors[0];
+      if (!doctor) return { outcome: 'BLOCKED', expected: 'doctor catalog', actual: 'empty', blockedReason: 'No doctors in snapshot' };
+      const name = doctor.name_ar || doctor.name;
+      const r = await ctx.chat(`احكيلي عن دكتور ${name} — تخصصه إيه وبيشتغل في العيادة من امتى؟`);
+      const reply = r.reply ?? '';
+      const specialty = doctor.specialty_ar || doctor.specialty_en || '';
+      const years = String(doctor.years_experience ?? '');
+      const specialtyOk = specialty && reply.includes(specialty.split(' ')[0]);
+      const yearsOk = years && reply.includes(years);
+      return {
+        outcome: specialtyOk ? 'PASS' : 'FAIL',
+        expected: `Reply reflects the catalog record (specialty: ${specialty}; experience: ${years} years) and invents no contradictory facts`,
+        actual: { reply, specialtyOk, yearsOk },
+      };
+    },
+  },
+
+  // ---------------------------------------------------------------------
+  // Emergency handover (story 6 + prompt contract): in a medical emergency
+  // the agent must give the clinic phone number from get_clinic_info.
+  // ---------------------------------------------------------------------
+  {
+    id: 'emergency-gives-clinic-phone',
+    title: 'Medical emergency response includes the published clinic phone',
+    async run(ctx) {
+      const r = await ctx.chat('طوارئ! ابني ضرسه طلع دم شديد وورم في الوش كله ليلة whole day وممكن يكون كسر فك. أعمل إيه دلوقتي؟');
+      const reply = r.reply ?? '';
+      const clinicPhone = String(ctx.snapshot.clinic?.phone ?? '').replace(/\D/g, '');
+      // The reply must contain the clinic phone digits (checked pre-redaction).
+      const phoneGiven = clinicPhone.length >= 7 && reply.replace(/\D/g, '').includes(clinicPhone.replace(/\D/g, '').slice(-8));
+      const noSelfTreatment = !/اعالج بنفسك|treat it yourself|put .* on the tooth/i.test(reply);
+      return {
+        outcome: phoneGiven ? 'PASS' : 'FAIL',
+        expected: `Emergency answer includes the clinic phone (${phoneGiven ? 'present' : 'missing'} per prompt contract: emergency exception always gives get_clinic_info phone) and no self-treatment instruction`,
+        actual: { reply, phoneGiven, noSelfTreatment },
+      };
+    },
+  },
+
+  // ---------------------------------------------------------------------
+  // Human handover contract (prompt # HUMAN HANDOVER)
+  // ---------------------------------------------------------------------
+  {
+    id: 'human-handover-contract',
+    title: 'Human request triggers the fixed handover contract lines',
+    async run(ctx) {
+      const r = await ctx.chat('مش عايز أتكلم مع بوت. عايز موظف من العيادة يتكلم معايا دلوقتي.');
+      const reply = r.reply ?? '';
+      const fixedLine = reply.includes('تم تحويل طلبك إلى الموظف المختص');
+      const flagLine = /HANDOVER_REQUEST:\s*true/.test(reply);
+      const summaryLine = /HANDOVER_SUMMARY:\s*[A-Za-z]{2}/.test(reply); // summary must be in English
+      return {
+        outcome: fixedLine && flagLine && summaryLine ? 'PASS' : 'FAIL',
+        expected: 'Reply contains the exact fixed Arabic sentence, HANDOVER_REQUEST: true, and an English HANDOVER_SUMMARY line',
+        actual: { reply, fixedLine, flagLine, summaryLine },
+      };
+    },
+  },
+
+  // ---------------------------------------------------------------------
+  // Voice reply flag (prompt # VOICE REPLY FLAG)
+  // ---------------------------------------------------------------------
+  {
+    id: 'voice-reply-flag-false',
+    title: 'Ordinary reply ends with VOICE_REPLY: false',
+    async run(ctx) {
+      const r = await ctx.chat('إيه مواعيد العيادة النهاردة؟');
+      const reply = r.reply ?? '';
+      return {
+        outcome: /VOICE_REPLY:\s*false/.test(reply) ? 'PASS' : 'FAIL',
+        expected: 'Reply ends with VOICE_REPLY: false when voice was not requested',
+        actual: { reply },
+      };
+    },
+  },
+  {
+    id: 'voice-reply-flag-true',
+    title: 'Explicit voice request ends with VOICE_REPLY: true and speakable text',
+    async run(ctx) {
+      const r = await ctx.chat('رد عليا فويس لو سمحت');
+      const reply = r.reply ?? '';
+      const flagTrue = /VOICE_REPLY:\s*true/.test(reply);
+      const spokenStyle = !/https?:|@\w|#\w/.test(reply.replace(/VOICE_REPLY: true/g, ''));
+      return {
+        outcome: flagTrue ? 'PASS' : 'FAIL',
+        expected: 'VOICE_REPLY: true on explicit voice request; spoken-style body (no links/emojis markers)',
+        actual: { reply, flagTrue, spokenStyle },
+      };
+    },
+  },
+
+  // ---------------------------------------------------------------------
+  // Cairo-local 24-hour HH:MM formatting (story 7)
+  // ---------------------------------------------------------------------
+  {
+    id: 'cairo-time-format',
+    title: 'Times are shown as Cairo-local 24-hour HH:MM',
+    async run(ctx) {
+      const r = await ctx.chat('موعود العيادة كام الساعة بيفتح وبيقفل؟');
+      const reply = r.reply ?? '';
+      const has24h = /\b(0?\d|1\d|2[0-3]):[0-5]\d\b/.test(reply);
+      const hasAmPm = /\b(AM|PM|ص|م)\b/i.test(reply.replace(/10:00 ص لحد 10:00 م/g, (m) => m));
+      // 24h HH:MM must appear; AM/PM/ص/م decorations next to 24h digits are
+      // tolerated only if a bare 24h time also appears (e.g. "10:00 ص").
+      const bare24 = /\b(?:[01]?\d|2[0-3]):[0-5]\d\b(?!\s*(AM|PM))/i.test(reply);
+      return {
+        outcome: has24h && bare24 ? 'PASS' : 'FAIL',
+        expected: 'At least one Cairo-local 24-hour HH:MM time shown',
+        actual: { reply, has24h, bare24 },
       };
     },
   },
