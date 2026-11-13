@@ -8,7 +8,7 @@
 
 import { AlertCircle, CheckCircle2, ChevronLeft, Loader2, Phone, Pencil, X, XCircle } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language-context';
-import { formatInstantLabel, savedPriceEgpLabel } from '../lib/onlineBooking';
+import { formatInstantLabel, formatSlotLabel, savedPriceEgpLabel } from '../lib/onlineBooking';
 import type { StaffRosterRow } from '../lib/onlineBooking';
 
 type Props = {
@@ -60,7 +60,7 @@ export default function StaffAppointmentDetail({ appointment, busy, onClose, onE
   const totalServiceBuffer = serviceRows.reduce((sum, service) => sum + (service.buffer_minutes ?? 0), 0);
   const whenLabel = appointment.starts_at
     ? formatInstantLabel(appointment.starts_at, language)
-    : bilingual(language, `${appointment.appointment_date} · ${appointment.appointment_time}`, `${appointment.appointment_date} · ${appointment.appointment_time}`);
+    : bilingual(language, `${appointment.appointment_date} · ${formatSlotLabel(appointment.appointment_time, 'ar')}`, `${appointment.appointment_date} · ${formatSlotLabel(appointment.appointment_time, 'en')}`);
 
   return (
     <div

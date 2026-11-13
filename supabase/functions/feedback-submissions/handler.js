@@ -1,0 +1,297 @@
+// Public patient feedback submission boundary (issue #157; parent spec #156).
+//
+// One purpose: accept a patient's minimal feedback submission (contact
+// details, required consent, overall 1-5 rating) from the public feedback
+// page, validate EVERYTHING server-side, and store exactly one row with
+// processing status `pending`. The analysis-webhook delivery is deliberately
+// NOT part of this tracer: an unconfigured or failing webhook never blocks
+// the patient's success (spec #156 — the delivery slice arrives later).
+//
+//   * `POST /feedback-submissions` — a JSON body with exactly the allowlisted
+//     fields: submission_token (client-generated idempotency key),
+//     patient_name, patient_phone (Egyptian mobile, local or international,
+//     normalized to E.164 server-side), patient_email (optional),
+//     language ('ar'|'en'), overall_rating (1-5), consented (must be true).
+//
+// Safety posture:
+//   * Strict unknown-field rejection: anything beyond the allowlist is a
+//     400 before any database work, so future columns can never be written
+//     through this seam by accident.
+//   * Free text has control characters stripped and hard length limits;
+//     the phone is normalized to one canonical E.164 form.
+//   * Consent is a hard requirement: a submission without explicit consent
+//     is never stored, and the consent timestamp is stamped SERVER-side.
+//   * Storage happens through `public.submit_feedback` — a SECURITY DEFINER
+//     RPC that re-validates defensively, hashes the submission token
+//     (hash-only storage), generates the readable feedback code, and makes
+//     a retry with the same token replay the committed answer (one row per
+//     token). The RPC runs under the ANON role so the table's RLS — no
+//     policies, deny-all — is what keeps submissions invisible; anonymous
+//     callers can write only through this RPC and can never read rows.
+//   * Failures are safe machine codes, never raw database/provider errors.
+//
+// This module is deliberately dependency-free so it runs under BOTH the
+// Deno edge runtime (see `index.ts`) and Node >= 22 (built-in fetch/Request/
+// Response) for unit tests with injected fakes.
+//
+// Platform-provided env:
+//   SUPABASE_URL      — the project's PostgREST base.
+//   SUPABASE_ANON_KEY — used for the submit_feedback RPC so RLS stays the
+//                       access authority (the table itself grants nothing).
+
+export const MAX_BODY_JSON_BYTES = 16384;
+
+/** The exact field set a submission may carry; anything else is rejected. */
+export const FEEDBACK_SUBMISSION_FIELDS = new Set([
+  'submission_token',
+  'patient_name',
+  'patient_phone',
+  'patient_email',
+  'language',
+  'overall_rating',
+  'consented',
+]);
+
+/** A client submission token is an opaque idempotency marker, not data:
+ *  bounded length, URL-safe characters (it is hashed server-side). */
+export const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,200}$/;
+
+export const MAX_NAME_LENGTH = 200;
+export const MAX_EMAIL_LENGTH = 200;
+
+export const EMAIL_PATTERN = /^(?:[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)(?:\.(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?))+$/i;
+
+/** Readable feedback code shape: `FB-` + year + 8 unambiguous characters
+ *  (the same alphabet as the booking references; allocated server-side). */
+export const FEEDBACK_CODE_PATTERN = /^FB-\d{4}-[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$/;
+
+export const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+const json = (body, status = 200, extraHeaders = {}) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders,
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+      ...extraHeaders,
+    },
+  });
+
+const errorJson = (code, status) => json({ ok: false, code }, status);
+
+/** Business verdicts of the submit_feedback RPC -> safe HTTP statuses. */
+export const FEEDBACK_VERDICT_STATUSES = {
+  invalid_token: 400,
+  invalid_name: 400,
+  invalid_phone: 400,
+  invalid_email: 400,
+  invalid_language: 400,
+  invalid_rating: 400,
+  consent_required: 400,
+};
+
+/** Any data-layer failure becomes one safe error — never an echo. */
+class BackendUnavailable extends Error {}
+
+/**
+ * Egyptian mobile normalization: accepts the local form (01[0,1,2,5] + 8
+ * digits) and international spellings (+20 / 0020, arbitrary spaces,
+ * dashes and parentheses), and collapses them all to one canonical
+ * E.164 value (+20…). Returns null for anything that is not an Egyptian
+ * mobile number — the only accepted format for feedback contact.
+ */
+export const normalizeEgyptianPhone = (phone) => {
+  if (typeof phone !== 'string') return null;
+  // Control characters never belong in a phone number: normalization strips
+  // separators (spaces, dashes, parentheses) but a tab or newline inside the
+  // value is garbage input, not formatting.
+  if (/[\u0000-\u001f\u007f]/.test(phone)) return null;
+  const digits = phone.replace(/\D/g, '');
+  // Local: 0 + 1X + 8 digits. International: 20 + 1X + 8 digits (a
+  // leading 00 is the common international call prefix, already digits).
+  const national =
+    digits.length === 11 && digits.startsWith('0') ? digits.slice(1)
+    : digits.length === 12 && digits.startsWith('20') ? digits.slice(2)
+    : digits.length === 14 && digits.startsWith('0020') ? digits.slice(4)
+    : null;
+  if (national === null) return null;
+  if (!/^1[0125][0-9]{8}$/.test(national)) return null;
+  return `+20${national}`;
+};
+
+/** Free text is stored control-character-free: C0 controls (including tab
+ *  and newline inside a one-line form field) never reach the database. */
+export const stripControlCharacters = (text) =>
+  typeof text === 'string' ? text.replace(/[\u0000-\u001f\u007f]/g, '') : text;
+
+/**
+ * Pure submission validation: the exact server-side gate for the public
+ * form. Returns `{ ok: true, value }` with the cleaned canonical fields, or
+ * `{ ok: false, code }` with one safe machine verdict.
+ */
+export const validateFeedbackSubmission = (body) => {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, code: 'invalid_json' };
+  }
+  for (const key of Object.keys(body)) {
+    if (!FEEDBACK_SUBMISSION_FIELDS.has(key)) return { ok: false, code: 'unknown_field' };
+  }
+
+  const token = body.submission_token;
+  if (typeof token !== 'string' || !TOKEN_PATTERN.test(token)) {
+    return { ok: false, code: 'invalid_token' };
+  }
+
+  const name = stripControlCharacters(body.patient_name)?.trim() ?? '';
+  if (typeof body.patient_name !== 'string' || name.length < 2 || name.length > MAX_NAME_LENGTH) {
+    return { ok: false, code: 'invalid_name' };
+  }
+
+  const phone = normalizeEgyptianPhone(body.patient_phone);
+  if (phone === null) return { ok: false, code: 'invalid_phone' };
+
+  let email = null;
+  if (body.patient_email !== undefined && body.patient_email !== null && body.patient_email !== '') {
+    if (typeof body.patient_email !== 'string') return { ok: false, code: 'invalid_email' };
+    email = stripControlCharacters(body.patient_email).trim();
+    if (email.length > MAX_EMAIL_LENGTH || !EMAIL_PATTERN.test(email)) {
+      return { ok: false, code: 'invalid_email' };
+    }
+  }
+
+  if (body.language !== 'ar' && body.language !== 'en') {
+    return { ok: false, code: 'invalid_language' };
+  }
+
+  const rating = body.overall_rating;
+  if (typeof rating !== 'number' || !Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return { ok: false, code: 'invalid_rating' };
+  }
+
+  // Consent is a hard boolean gate — strings, null, and absence all fail.
+  if (body.consented !== true) return { ok: false, code: 'consent_required' };
+
+  return {
+    ok: true,
+    value: {
+      submission_token: token,
+      patient_name: name,
+      patient_phone: phone,
+      patient_email: email,
+      language: body.language,
+      overall_rating: rating,
+    },
+  };
+};
+
+/** PostgREST RPC wrapper: every non-200 becomes one safe error. */
+const restRpc = async (fetchImpl, url, anonKey, rpcName, body) => {
+  let response;
+  try {
+    response = await fetchImpl(`${url.replace(/\/+$/, '')}/rest/v1/rpc/${rpcName}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${anonKey}`,
+        apikey: anonKey,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new BackendUnavailable();
+  }
+  const text = await response.text().catch(() => '');
+  let parsed;
+  try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
+  if (!response.ok) {
+    if (response.status === 400 && parsed && typeof parsed === 'object' && typeof parsed.message === 'string') {
+      return parsed; // RPC business verdict (e.g. { ok: false, code } via raise)
+    }
+    throw new BackendUnavailable();
+  }
+  return parsed;
+};
+
+export const makeHandler = (deps = {}) => {
+  const env = deps.env ?? {};
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const { SUPABASE_URL, SUPABASE_ANON_KEY } = env;
+
+  return async function handler(req) {
+    if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
+    if (req.method !== 'POST') return errorJson('method_not_allowed', 405);
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return errorJson('backend_not_configured', 503);
+
+    let raw;
+    try {
+      raw = await req.text();
+    } catch {
+      return errorJson('invalid_json', 400);
+    }
+    // The limit is BYTES, not characters: a mostly-multibyte body of 16k
+    // code units can carry far more than 16 KB.
+    if (new TextEncoder().encode(raw).length > MAX_BODY_JSON_BYTES) {
+      return errorJson('body_too_large', 413);
+    }
+
+    let body;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return errorJson('invalid_json', 400);
+    }
+
+    const validated = validateFeedbackSubmission(body);
+    if (!validated.ok) return errorJson(validated.code, 400);
+
+    const v = validated.value;
+    let verdict;
+    try {
+      verdict = await restRpc(fetchImpl, SUPABASE_URL, SUPABASE_ANON_KEY, 'submit_feedback', {
+        p_submission_token: v.submission_token,
+        p_patient_name: v.patient_name,
+        p_patient_phone: v.patient_phone,
+        p_patient_email: v.patient_email,
+        p_language: v.language,
+        p_overall_rating: v.overall_rating,
+        p_consented: true,
+      });
+    } catch {
+      return errorJson('unavailable', 503);
+    }
+
+    if (
+      verdict && typeof verdict === 'object' && verdict.ok === true
+      && typeof verdict.feedback_code === 'string'
+      && FEEDBACK_CODE_PATTERN.test(verdict.feedback_code)
+    ) {
+      return json({
+        ok: true,
+        code: null,
+        data: {
+          feedback_code: verdict.feedback_code,
+          duplicate: verdict.duplicate === true,
+        },
+      });
+    }
+
+    const code = verdict && typeof verdict === 'object' ? verdict.code : null;
+    const message = verdict && typeof verdict === 'object' ? verdict.message : null;
+    // A raised database CHECK (e.g. the contact plausibility trigger)
+    // arrives as PostgREST { code: <errclass>, message: <raise message> } —
+    // the raise message is the safe verdict code.
+    const verdictCode = [code, message].find(
+      (candidate) => typeof candidate === 'string' && FEEDBACK_VERDICT_STATUSES[candidate],
+    );
+    if (typeof verdictCode === 'string') {
+      return errorJson(verdictCode, FEEDBACK_VERDICT_STATUSES[verdictCode]);
+    }
+    // Any unmodeled RPC answer is a refusal, not a success.
+    return errorJson('invalid_submission', 400);
+  };
+};

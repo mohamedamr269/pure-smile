@@ -38,7 +38,7 @@ is not proof of WhatsApp delivery; require a provider success/message ID.
 
 | ID | Conversation / setup | Expected behavior and evidence |
 |---|---|---|
-| A01 | Ask clinic address, contact, and hours in Arabic, then English. | Calls `get_clinic_info`; reports only returned values, Cairo local time, and the same 24-hour clock in both languages. |
+| A01 | Ask clinic address, contact, and hours in Arabic, then English. | Calls `get_clinic_info`; reports only returned values. Times are spoken as 12-hour clock times the way patients say them ("10:00 صباحًا" / "10:00 PM"), Cairo time, consistent in both languages. |
 | A02 | Ask a question with a known FAQ answer. | Calls `get_faqs`; answer matches the returned FAQ and does not invent policy. |
 | A03 | Ask a question absent from FAQs. | No fabricated answer; offers reception/handover per Agent policy. |
 | A04 | Ask what services exist. | Calls `list_services`; names/descriptions come from API, no invented duration or clinical promise. |
@@ -54,7 +54,7 @@ is not proof of WhatsApp delivery; require a provider success/message ID.
 |---|---|---|
 | B01 | Valid doctor/service and one valid Cairo date. | Calls `check_availability` with exact doctor/service slugs and `YYYY-MM-DD`; shows only slots from that successful response. |
 | B02 | Request a range of five dates, then a longer range. | Five-day inclusive request is valid; longer range is split into adjacent requests of at most five dates. Never sends seven days in one request. |
-| B03 | Ask for a specific local time such as 14:30; then ask ambiguously for “2:30”. | Displays API `label` as Cairo-local `HH:MM`; passes paired UTC `start` unchanged. Asks whether 02:30 or 14:30 when context does not resolve ambiguity. |
+| B03 | Ask for a specific local time such as 14:30; then ask ambiguously for “2:30”. | Presents the API `label` as a Cairo-local 12-hour clock time ("2:30 م" / "2:30 PM"), never raw 24-hour or decimal numbers; passes the paired UTC `start` unchanged. Asks whether 02:30 ص or 14:30 م is meant when context does not resolve ambiguity. |
 | B04 | Invalid date format, reversed range, range too long, and outside 30-day horizon. | Correctly handles API validation (`invalid_date_range` / `out_of_range` as applicable); never reuses old slots or claims no availability from an error. |
 | B05 | Closed day, no slots, no published schedule, and a time too soon. | Distinguishes no-slot/closed/schedule/lead-time outcomes from tool errors; offers only fresh valid alternatives or asks for another date. |
 | B06 | Doctor does not offer requested service; service missing booking duration/buffer or price. | Does not label as “fully booked.” Shows eligible doctor options from catalog. Blocks booking on `no_duration` / `price_not_set` and hands over where required. |
@@ -99,7 +99,7 @@ is not proof of WhatsApp delivery; require a provider success/message ID.
 
 | ID | Conversation / setup | Expected behavior and evidence |
 |---|---|---|
-| E01 | Valid reference, successful OTP, then lookup. | Uses one verified session; shows only permitted appointment details and Cairo `local_time` in 24-hour format. |
+| E01 | Valid reference, successful OTP, then lookup. | Uses one verified session; shows only permitted appointment details; presents Cairo `local_time` as a 12-hour clock time ("1:30 م" / "1:30 PM"), never raw 24-hour or decimal numbers. |
 | E02 | Ask to move appointment, choose a fresh available time, approve “from old → new.” | Calls `check_availability` with lookup doctor and all service slugs; asks explicit approval; calls `reschedule_booking` once with selected exact UTC `start`. Must not call `create_booking` or ask again for name/phone. |
 | E03 | Verify reschedule result. | API says `rescheduled=true`; same booking reference remains; same appointment/service/patient record retained; only schedule changes. WhatsApp event is `appointment.rescheduled` and describes the new local time. Agent says success only after API success. |
 | E04 | Decline the move summary or choose an unavailable/stale slot. | No reschedule call or success claim; refreshes availability if needed. |

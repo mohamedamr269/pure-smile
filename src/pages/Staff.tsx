@@ -1770,7 +1770,7 @@ export default function Staff() {
                       return <div className="grid lg:grid-cols-2 gap-4">
                         {[[bilingual(language, 'المواعيد القادمة', 'Upcoming appointments'), upcoming], [bilingual(language, 'المواعيد السابقة', 'Past appointments'), past]].map(([title, rows]) => <div key={String(title)} className="border border-neutral-200 rounded-xl p-4">
                           <h5 className="font-semibold text-sm mb-2">{title as string}</h5>
-                          {(rows as AppointmentRow[]).length ? <ul className="space-y-2">{(rows as AppointmentRow[]).map((appointment) => <li key={appointment.id} className="text-xs text-neutral-700 border-t border-neutral-100 pt-2"><strong>{appointment.appointment_date} · {appointment.appointment_time}</strong><div>{appointment.doctor} · {appointment.service} · {appointment.status}</div></li>)}</ul> : <p className="text-xs text-neutral-400">{bilingual(language, 'لا توجد مواعيد.', 'No appointments.')}</p>}
+                          {(rows as AppointmentRow[]).length ? <ul className="space-y-2">{(rows as AppointmentRow[]).map((appointment) => <li key={appointment.id} className="text-xs text-neutral-700 border-t border-neutral-100 pt-2"><strong>{appointment.appointment_date} · {formatSlotLabel(appointment.appointment_time, language)}</strong><div>{appointment.doctor} · {appointment.service} · {appointment.status}</div></li>)}</ul> : <p className="text-xs text-neutral-400">{bilingual(language, 'لا توجد مواعيد.', 'No appointments.')}</p>}
                         </div>)}
                       </div>;
                     })()}

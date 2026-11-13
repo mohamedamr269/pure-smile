@@ -15,6 +15,10 @@ dist-ssr
 !.vscode/extensions.json
 .idea
 .DS_Store
+
+# Acceptance-suite evidence (never commit: contains redacted but still
+# sensitive run traces)
+tests/acceptance/evidence/
 *.suo
 *.ntvs*
 *.njsproj
