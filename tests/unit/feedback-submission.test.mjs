@@ -52,13 +52,18 @@ const submitFeedbackRoutes = (verdict) => [
   ['/rpc/submit_feedback', () => ({ status: 200, body: verdict })],
 ];
 
-/** A complete, valid submission; each rejection test bends one field. */
+/** A complete, valid submission; each rejection test bends one field.
+ *  The visit date is deliberately far in the past so it stays valid
+ *  regardless of when the suite runs (issue #159). */
 const validBody = () => ({
   submission_token: 'tok-0123456789abcdef',
   patient_name: 'محمد أحمد',
   patient_phone: '01001234567',
   patient_email: '',
   language: 'ar',
+  service_slug: 'teeth-cleaning',
+  doctor_slug: 'dr-hany',
+  visit_date: '2026-01-15',
   overall_rating: 5,
   consented: true,
 });
@@ -252,6 +257,9 @@ describe('feedback submission boundary (Node 22, mocked HTTP)', () => {
       p_patient_phone: '+201001234567', // canonical E.164
       p_patient_email: 'patient@example.com',
       p_language: 'ar',
+      p_service_slug: 'teeth-cleaning',
+      p_doctor_slug: 'dr-hany',
+      p_visit_date: '2026-01-15',
       p_overall_rating: 5,
       p_consented: true,
     });
@@ -314,6 +322,124 @@ describe('feedback submission boundary (Node 22, mocked HTTP)', () => {
       assert.ok(status >= 400, JSON.stringify(verdict));
       assert.notEqual(body.ok, true);
       assert.equal(fetchImpl.calls.length, 1);
+    }
+  });
+});
+
+describe('visit details validation (issue #159, mocked HTTP)', () => {
+  // A submission with an injected "today" so the future-date rule is
+  // deterministic no matter when the suite runs.
+  const postWithToday = async (fetchImpl, body, todayCairo) => {
+    const handler = makeHandler({ env: ENV, fetchImpl, todayCairo });
+    const res = await handler(
+      new Request(BASE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    );
+    const responseBody = await res.json().catch(() => null);
+    return { status: res.status, body: responseBody };
+  };
+
+  const bodyForToday = () => ({ ...validBody(), visit_date: '2026-11-10' });
+
+  test('the storage RPC receives the visit details unchanged', async () => {
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    const { status } = await postWithToday(fetchImpl, validBody(), '2026-11-13');
+    assert.equal(status, 200);
+    assert.equal(fetchImpl.calls.length, 1);
+    assert.equal(fetchImpl.calls[0].body.p_service_slug, 'teeth-cleaning');
+    assert.equal(fetchImpl.calls[0].body.p_doctor_slug, 'dr-hany');
+    assert.equal(fetchImpl.calls[0].body.p_visit_date, '2026-01-15');
+  });
+
+  test('a missing, empty, or malformed service slug is rejected with invalid_service', async () => {
+    for (const service_slug of [undefined, '', '   ', 'teeth cleaning', 'a'.repeat(121), { id: 1 }]) {
+      const fetchImpl = mockFetch([]);
+      const body = bodyForToday();
+      if (service_slug === undefined) delete body.service_slug;
+      else body.service_slug = service_slug;
+      const { status, body: resBody } = await postWithToday(fetchImpl, body, '2026-11-13');
+      assert.equal(status, 400, JSON.stringify(service_slug));
+      assert.equal(resBody.code, 'invalid_service');
+      assert.equal(fetchImpl.calls.length, 0, 'no database call for a bad service');
+    }
+  });
+
+  test('a missing, empty, or malformed doctor slug is rejected with invalid_doctor', async () => {
+    for (const doctor_slug of [undefined, '', '   ', 'dr hany', 'd'.repeat(121), []]) {
+      const fetchImpl = mockFetch([]);
+      const body = bodyForToday();
+      if (doctor_slug === undefined) delete body.doctor_slug;
+      else body.doctor_slug = doctor_slug;
+      const { status, body: resBody } = await postWithToday(fetchImpl, body, '2026-11-13');
+      assert.equal(status, 400, JSON.stringify(doctor_slug));
+      assert.equal(resBody.code, 'invalid_doctor');
+      assert.equal(fetchImpl.calls.length, 0, 'no database call for a bad doctor');
+    }
+  });
+
+  test('a visit date in the future (Cairo calendar) is rejected with invalid_visit_date', async () => {
+    for (const visit_date of ['2026-11-14', '2027-01-01']) {
+      const fetchImpl = mockFetch([]);
+      const { status, body } = await postWithToday(fetchImpl, { ...bodyForToday(), visit_date }, '2026-11-13');
+      assert.equal(status, 400, visit_date);
+      assert.equal(body.code, 'invalid_visit_date');
+      assert.equal(fetchImpl.calls.length, 0);
+    }
+  });
+
+  test('today itself (Cairo) is accepted; a past date is accepted', async () => {
+    for (const visit_date of ['2026-11-13', '2026-11-12', '2020-02-29']) {
+      const fetchImpl = mockFetch(
+        submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+      );
+      const { status } = await postWithToday(fetchImpl, { ...bodyForToday(), visit_date }, '2026-11-13');
+      assert.equal(status, 200, visit_date);
+    }
+  });
+
+  test('a non-calendar or non-ISO visit date is rejected with invalid_visit_date', async () => {
+    for (const visit_date of [
+      '2026-02-30',            // not a real calendar day
+      '2026-2-3',              // not zero-padded
+      '13/11/2026',            // wrong order/format
+      '2026-11-13T10:00:00Z',  // a timestamp, not a date
+      'yesterday',
+      20261110,                // a number
+      null,
+    ]) {
+      const fetchImpl = mockFetch([]);
+      const { status, body } = await postWithToday(fetchImpl, { ...bodyForToday(), visit_date }, '2026-11-13');
+      assert.equal(status, 400, JSON.stringify(visit_date));
+      assert.equal(body.code, 'invalid_visit_date');
+      assert.equal(fetchImpl.calls.length, 0);
+    }
+  });
+
+  test('control characters in catalog slugs never reach the database', async () => {
+    for (const [field, code] of [['service_slug', 'invalid_service'], ['doctor_slug', 'invalid_doctor']]) {
+      const fetchImpl = mockFetch([]);
+      const { status, body } = await postWithToday(
+        fetchImpl,
+        { ...bodyForToday(), [field]: 'dr-\u0007hany' },
+        '2026-11-13',
+      );
+      assert.equal(status, 400, field);
+      assert.equal(body.code, code);
+      assert.equal(fetchImpl.calls.length, 0);
+    }
+  });
+
+  test('an RPC catalog refusal is surfaced with its safe verdict code', async () => {
+    for (const code of ['invalid_service', 'invalid_doctor', 'doctor_service_mismatch', 'invalid_visit_date']) {
+      const fetchImpl = mockFetch(submitFeedbackRoutes({ ok: false, code }));
+      const { status, body } = await postWithToday(fetchImpl, bodyForToday(), '2026-11-13');
+      assert.equal(status, 400, code);
+      assert.equal(body.code, code);
     }
   });
 });

@@ -134,6 +134,23 @@ and settled decisions below; the glossary holds the complete term list.
   lock collision protocol. Rows store `pending` processing status; the
   analysis-webhook delivery is deliberately NOT part of the tracer, so an
   unconfigured webhook can never block the patient's success.
+- **Issue #159 (feedback visit details)** — every feedback submission now
+  carries its visit context: the patient picks the **service** first, then a
+  **doctor** list filtered to doctors who offer that service
+  (`doctor_services` eligibility, active entries only), then the
+  **visit date** — a Cairo-calendar day defaulting to today that can never
+  be in the future. The form's options come from the public catalog
+  (anon-readable, active-only policies); `service_slug`/`doctor_slug` are
+  the catalog's text keys, FK-referenced with `on delete restrict`, and
+  `visit_date` is a real DATE column. Both gates re-validate: the Edge
+  Function's pure validator checks slug shape and the Cairo future-date
+  rule (injectable `todayCairo` for tests), and the widened
+  `submit_feedback` RPC checks the LIVE catalog — service and doctor must
+  exist and be active and the doctor must offer the service. Unknown and
+  inactive catalog entries share one verdict (`invalid_service` /
+  `invalid_doctor`) so existence never leaks; a doctor who does not offer
+  the service is `doctor_service_mismatch`; a future or malformed day is
+  `invalid_visit_date`.
 - [ADR-0001 â€" Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
