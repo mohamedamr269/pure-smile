@@ -48,6 +48,27 @@ Unchanged guarantees, reverified by tests:
   business-safe reason codes (`webhook_not_configured`, `webhook_failed`,
   `token_failed`, …); the endpoint URL, its auth header, the service-role
   key, and raw provider error text never appear in logs, responses, or events.
-- **Only creation triggers the event.** A new receptionist booking triggers
-  the same event; staff reschedules, status changes, and cancellations remain
-  manual notifications.
+- **Reschedule events carry the self-service link (issue #166).** Both
+  patient- and staff-initiated reschedules deliver the link at **delivery
+  time**, never in the queued payload: the raw token is minted or rotated
+  inside the webhook handler only after a `appointment.rescheduled` event is
+  successfully claimed, and is injected into the delivered JSON — it never
+  appears in the queued `appointment_webhook_events` payload, any table
+  column, a public API response, or logs. When the delivering request
+  presents the appointment's live link token, it is reused without rotation;
+  when delivery is driven by a patient session token or by staff, the old
+  link-token rows are deleted and a fresh hash-only token is minted so the
+  rescheduled event delivers a usable URL. If the visit is no longer
+  confirmed, or the event is cancelled outright, it is delivered without any
+  self-service section; if no link can be built for a confirmed visit, the
+  event is held back instead of being delivered broken. A persistent
+  link-building failure therefore keeps the event queued until its delivery
+  attempts are exhausted (it is then never delivered at all) — deliberate: a
+  schedule update the patient cannot act on is worse than none, and the
+  clinic still sees the change in its staff panel. Accepted trade-off:
+  rotating the token on session/staff-driven delivery invalidates older
+  queued events authorized by the old credential hash; the patient recovers
+  through the verification-code flow (issues #122–#126). A failed rotate is
+  undone: the live hash captured before the delete is restored, so a backend
+  error never leaves the patient without their working link. Status changes
+  and cancellations remain delivered without self-service links.

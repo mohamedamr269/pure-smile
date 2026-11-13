@@ -323,7 +323,7 @@ describeHelper('public clinic API boundary (issue #64, isolated Supabase)', () =
       assert.deepEqual(Object.keys(day), ['date', 'code', 'slots']);
       for (const slot of day.slots) {
         assert.deepEqual(Object.keys(slot), ['start', 'label'], 'slots expose start + label only');
-        assert.match(slot.label, /^(0[0-9]|1[0-9]|2[0-3]):(00|15|30|45)$/);
+        assert.match(slot.label, /^([1-9]|1[0-2]):(00|15|30|45) (AM|PM)$/);
         assert.ok(new Date(slot.start).getTime() >= Date.now() + 2 * 3600_000 - 90_000, '2h lead honored');
       }
     }

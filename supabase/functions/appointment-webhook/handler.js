@@ -31,7 +31,11 @@
 //     reuses the existing token row answer without contacting the webhook
 //     again (the unique `appointment_id` index is the storage-level guard),
 //   * a FAILED delivery drops the undelivered token row so a later retry can
-//     still deliver exactly once.
+//     still deliver exactly once,
+//   * queued change events (issue #34) never carry the raw credential — the
+//     rescheduled event's self-service link (issue #166) is attached only at
+//     delivery time, rotating the hash-only token when the caller does not
+//     already hold the live link token.
 
 export const RECENT_WINDOW_MS = 10 * 60 * 1000;
 
@@ -208,6 +212,7 @@ export function makeHandler(deps = {}) {
         env,
         fetchImpl,
         nowMs,
+        makeToken,
         webhookUrl,
         authHeader,
         authValue: APPOINTMENT_WEBHOOK_AUTH_VALUE,
@@ -312,7 +317,6 @@ export function makeHandler(deps = {}) {
         servicesOf(appointment),
       ]);
 
-      const selfServiceUrl = `${PUBLIC_APP_URL.replace(/\/+$/, '')}/appointment/${token}`;
       const eventId = `appointment.created:${appointment.booking_reference ?? appointment.id}`;
       const event = {
         event_id: eventId,
@@ -338,7 +342,7 @@ export function makeHandler(deps = {}) {
           timezone: 'Africa/Cairo',
         },
         self_service: {
-          url: selfServiceUrl,
+          url: selfServiceUrl(PUBLIC_APP_URL, token),
           reschedule_until: 'visit start (Africa/Cairo)',
           cancel_until: '3 hours before visit start (Africa/Cairo)',
         },
@@ -473,7 +477,30 @@ async function deliverVerificationCode({
 
 /** Deliver database-triggered change snapshots. The trigger records either the
  * patient token hash or the authenticated staff user ID, so knowing an
- * appointment ID alone can never authorize delivery. */
+ * appointment ID alone can never authorize delivery.
+ *
+ * Issue #166: every delivered `appointment.rescheduled` event also carries the
+ * `self_service` block (secure URL + reschedule/cancel cutoffs), exactly like
+ * the creation event. The raw credential never reaches the QUEUED payload
+ * (it persists in a table), so the link is attached here, at delivery time:
+ *   * when the request itself carries the appointment's live link token (a
+ *     link-driven patient change), the in-hand token builds the URL — nothing
+ *     is rotated or rewritten;
+ *   * otherwise (session-driven patient change, staff-driven change) no raw
+ *     link exists server-side, so delivery rotates the appointment's token:
+ *     delete the old row, mint a fresh hash-only row, and deliver the new
+ *     raw token inside the event only. The freshly delivered link always
+ *     works for the appointment's current schedule; the clinic's message is
+ *     the patient's way back in. A minted token whose events all failed to
+ *     deliver is dropped (creation doctrine) so a later retry can mint once.
+ * A visit that is no longer confirmed (it was cancelled after the reschedule
+ * was queued) is delivered without the link — there is nothing left to
+ * manage — and no token is rotated. */
+/** A queued event that must be delivered with a working self-service link
+ *  (issue #166): a reschedule of a still-confirmed visit. */
+const isConfirmedReschedule = (payload) =>
+  payload?.event === 'appointment.rescheduled' && payload?.status === 'confirmed';
+
 async function deliverChangeEvents({
   appointmentId,
   patientToken,
@@ -481,6 +508,7 @@ async function deliverChangeEvents({
   env,
   fetchImpl,
   nowMs,
+  makeToken,
   webhookUrl,
   authHeader,
   authValue,
@@ -517,7 +545,7 @@ async function deliverChangeEvents({
   }
 
   const query = new URLSearchParams({
-    select: 'id,payload,attempts',
+    select: 'id,appointment_id,payload,attempts',
     status: 'in.(pending,failed)',
     attempts: 'lt.5',
     order: 'created_at.asc',
@@ -541,8 +569,35 @@ async function deliverChangeEvents({
   }
 
   if (!Array.isArray(events)) return json({ sent: false, reason: 'event_lookup_failed' });
+
+  // Which appointments need a deliverable self-service link for their queued
+  // rescheduled events (issue #166), and what link each one gets. Built once
+  // per appointment BEFORE delivery so a batch never rotates the same visit
+  // twice (every rescheduled event of the batch carries the same live link).
+  const selfServiceByAppointment = new Map();
+  const mintedByAppointment = new Map(); // appointment_id -> token_hash (drop candidate)
+  for (const eventRow of events) {
+    if (typeof eventRow?.id !== 'string' || !eventRow.payload || typeof eventRow.payload !== 'object') continue;
+    if (!isConfirmedReschedule(eventRow.payload)) continue;
+    const apptId = typeof eventRow.appointment_id === 'string' ? eventRow.appointment_id : null;
+    if (apptId === null || selfServiceByAppointment.has(apptId)) continue;
+    const link = await buildRescheduleSelfService({
+      appointmentId: apptId,
+      patientToken,
+      env,
+      fetchImpl,
+      makeToken,
+      serviceHeaders,
+    });
+    selfServiceByAppointment.set(apptId, link);
+    if (link?.mintedHash) mintedByAppointment.set(apptId, link.mintedHash);
+  }
+
   let delivered = 0;
   let failed = 0;
+  // Rescheduled events delivered per appointment: any success keeps a minted
+  // token live (the clinic already holds that link); a full failure drops it.
+  const deliveredReschedulesByAppointment = new Map();
 
   for (const eventRow of events) {
     if (typeof eventRow?.id !== 'string' || !eventRow.payload || typeof eventRow.payload !== 'object') continue;
@@ -566,17 +621,49 @@ async function deliverChangeEvents({
       continue;
     }
 
+    // Issue #166: the queued payload never carries the raw credential; the
+    // link is attached only in the transient copy that is POSTed out.
+    let payloadToSend = eventRow.payload;
+    let linkRequired = false;
+    if (isConfirmedReschedule(eventRow.payload)) {
+      const selfService = selfServiceByAppointment.get(eventRow.appointment_id);
+      if (selfService?.url) {
+        payloadToSend = {
+          ...eventRow.payload,
+          self_service: {
+            url: selfService.url,
+            reschedule_until: 'visit start (Africa/Cairo)',
+            cancel_until: '3 hours before visit start (Africa/Cairo)',
+          },
+        };
+      } else if (!selfService?.notConfirmed) {
+        // A confirmed reschedule without a working link would strand the
+        // patient exactly the way issue #166 forbids: hold the event back
+        // (it stays queued, attempts permitting) instead of posting a
+        // schedule update the patient can never act on.
+        linkRequired = true;
+      }
+      // selfService.notConfirmed: the visit was cancelled after the change
+      // was queued — deliver the snapshot as-is, without a management link.
+    }
+
     let sent = false;
     try {
-      const headers = { 'content-type': 'application/json', 'Idempotency-Key': eventRow.payload.event_id };
-      if (authHeader) headers[authHeader] = authValue.trim();
-      const response = await fetchImpl(webhookUrl.toString(), {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(eventRow.payload),
-        signal: AbortSignal.timeout(webhookTimeoutMs),
-      });
-      sent = response.ok;
+      if (linkRequired) {
+        // Held back above: leave the queued event for a later delivery
+        // attempt rather than posting a linkless confirmed reschedule.
+        sent = false;
+      } else {
+        const headers = { 'content-type': 'application/json', 'Idempotency-Key': eventRow.payload.event_id };
+        if (authHeader) headers[authHeader] = authValue.trim();
+        const response = await fetchImpl(webhookUrl.toString(), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payloadToSend),
+          signal: AbortSignal.timeout(webhookTimeoutMs),
+        });
+        sent = response.ok;
+      }
     } catch {
       sent = false;
     }
@@ -595,12 +682,162 @@ async function deliverChangeEvents({
       // failed; Idempotency-Key lets the receiving workflow suppress it.
     }
 
+    if (eventRow.payload.event === 'appointment.rescheduled') {
+      deliveredReschedulesByAppointment.set(
+        eventRow.appointment_id,
+        (deliveredReschedulesByAppointment.get(eventRow.appointment_id) ?? 0) + (sent ? 1 : 0),
+      );
+    }
     if (sent) delivered += 1;
     else failed += 1;
   }
 
+  // Creation doctrine, applied to rotated tokens: a minted token whose
+  // rescheduled events were all held back or refused is dropped so a later
+  // retry can mint once. Anything delivered keeps it — the delivered link
+  // must stay live for the patient it was sent to.
+  for (const [apptId, tokenHash] of mintedByAppointment) {
+    if ((deliveredReschedulesByAppointment.get(apptId) ?? 0) === 0) {
+      await dropToken(fetchImpl, env.SUPABASE_URL, serviceHeaders, tokenHash);
+    }
+  }
+
   return json({ sent: failed === 0, delivered, failed });
 }
+
+/** Build the `self_service` link for one appointment's rescheduled events
+ *  (issue #166). Returns `{ url, mintedHash? }` when a working link was
+ *  built, `{ notConfirmed: true }` when the visit is no longer confirmed (a
+ *  reschedule queued before a later cancellation — the event still delivers,
+ *  but there is nothing left to manage and no link is handed out), or `null`
+ *  when a confirmed visit could not get a usable link (backend failure — the
+ *  event is held back rather than delivered linkless). The raw token exists
+ *  only inside the returned URL and, when minted, inside the delivered
+ *  event — the database keeps the hash only. */
+async function buildRescheduleSelfService({
+  appointmentId,
+  patientToken,
+  env,
+  fetchImpl,
+  makeToken,
+  serviceHeaders,
+}) {
+  // The visit must still be confirmed: a reschedule queued before a later
+  // cancellation must never hand out a working link to a cancelled visit.
+  let confirmed = false;
+  try {
+    const response = await fetchImpl(
+      `${env.SUPABASE_URL}/rest/v1/appointments?id=eq.${encodeURIComponent(appointmentId)}&select=id,status`,
+      { headers: serviceHeaders },
+    );
+    if (response.ok) {
+      const rows = await response.json();
+      confirmed = Array.isArray(rows) && rows[0]?.status === 'confirmed';
+    }
+  } catch {
+    confirmed = false;
+  }
+  if (!confirmed) return { notConfirmed: true };
+
+  // Link-driven patient change: the in-hand token IS the live link token
+  // (its hash authorized the change), so the URL needs no rotation.
+  if (typeof patientToken === 'string' && patientToken.length >= 20 && patientToken.length <= 4096) {
+    const tokenHash = await sha256Hex(patientToken);
+    try {
+      const response = await fetchImpl(
+        `${env.SUPABASE_URL}/rest/v1/appointment_access_tokens?appointment_id=eq.${encodeURIComponent(appointmentId)}&select=token_hash&limit=1`,
+        { headers: serviceHeaders },
+      );
+      if (response.ok) {
+        const rows = await response.json();
+        if (Array.isArray(rows) && rows[0]?.token_hash === tokenHash) {
+          return { url: selfServiceUrl(env.PUBLIC_APP_URL, patientToken) };
+        }
+      }
+    } catch {
+      // Fall through to rotation; a failed lookup must not leak a URL we
+      // cannot prove is still the patient's live link.
+    }
+  }
+
+  // Session-driven or staff-driven change: no raw link exists server-side
+  // (only the hash persists), so delivery rotates the token. The fresh raw
+  // token goes into the delivered event only; a concurrent mint that won the
+  // unique race leaves nothing to delete, so retry a bounded number of times
+  // before answering without a link.
+  //
+  // The rotation deletes the patient's working link first, so a FAILED rotate
+  // must be undone: the live hash(es) are captured before the delete and
+  // restored whenever the mint cannot complete (backend error, thrown
+  // request). A 409 from a concurrent delivery is NOT undone — that mint's
+  // own delivery will hand out its token, and it is now the live credential.
+  let previousHashes = [];
+  try {
+    const response = await fetchImpl(
+      `${env.SUPABASE_URL}/rest/v1/appointment_access_tokens?appointment_id=eq.${encodeURIComponent(appointmentId)}&select=token_hash`,
+      { headers: serviceHeaders },
+    );
+    if (response.ok) {
+      const rows = await response.json();
+      previousHashes = Array.isArray(rows)
+        ? rows.map((row) => row?.token_hash).filter((hash) => typeof hash === 'string')
+        : [];
+    }
+  } catch {
+    previousHashes = [];
+  }
+  const undoRotation = async () => {
+    if (previousHashes.length === 0) return;
+    try {
+      await fetchImpl(
+        `${env.SUPABASE_URL}/rest/v1/appointment_access_tokens?appointment_id=eq.${encodeURIComponent(appointmentId)}`,
+        { method: 'DELETE', headers: serviceHeaders },
+      );
+      for (const tokenHash of previousHashes) {
+        await fetchImpl(`${env.SUPABASE_URL}/rest/v1/appointment_access_tokens`, {
+          method: 'POST',
+          headers: { ...serviceHeaders, 'content-type': 'application/json', Prefer: 'return=minimal' },
+          body: JSON.stringify({ token_hash: tokenHash, appointment_id: appointmentId }),
+        });
+      }
+    } catch {
+      // Best-effort undo; a leftover rotation is still fail-safe for the
+      // booking itself (the patient recovers via the verification-code flow).
+    }
+  };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await fetchImpl(
+        `${env.SUPABASE_URL}/rest/v1/appointment_access_tokens?appointment_id=eq.${encodeURIComponent(appointmentId)}`,
+        { method: 'DELETE', headers: serviceHeaders },
+      );
+      const token = makeToken();
+      const tokenHash = await sha256Hex(token);
+      const insert = await fetchImpl(`${env.SUPABASE_URL}/rest/v1/appointment_access_tokens`, {
+        method: 'POST',
+        headers: { ...serviceHeaders, 'content-type': 'application/json', Prefer: 'return=minimal' },
+        body: JSON.stringify({ token_hash: tokenHash, appointment_id: appointmentId }),
+      });
+      if (insert.ok) {
+        return { url: selfServiceUrl(env.PUBLIC_APP_URL, token), mintedHash: tokenHash };
+      }
+      if (insert.status !== 409) {
+        await undoRotation();
+        return null;
+      }
+      // A concurrent delivery minted between the delete and this insert:
+      // retry the rotate once more; the unique index stays the arbiter.
+    } catch {
+      await undoRotation();
+      return null;
+    }
+  }
+  return null;
+}
+
+/** The patient-facing self-service URL shape (same as the creation event). */
+const selfServiceUrl = (publicAppUrl, token) =>
+  `${String(publicAppUrl ?? '').replace(/\/+$/, '')}/appointment/${token}`;
 
 /** Delete the still-undelivered token row (best-effort, fail-safe). */
 const dropToken = async (fetchImpl, supabaseUrl, serviceHeaders, tokenHash) => {

@@ -315,8 +315,8 @@ curl -sS "$BASE/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&f
         "date": "2026-11-04",
         "code": null,
         "slots": [
-          { "start": "2026-11-04T08:15:00Z", "label": "10:15" },
-          { "start": "2026-11-04T08:30:00Z", "label": "10:30" }
+          { "start": "2026-11-04T08:15:00Z", "label": "10:15 AM" },
+          { "start": "2026-11-04T08:30:00Z", "label": "10:30 AM" }
         ]
       },
       {
@@ -328,6 +328,11 @@ curl -sS "$BASE/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&f
   }
 }
 ```
+
+Each slot's `label` is the Cairo-local 12-hour display value the website
+renders (`h:mm AM/PM`, explicit AM/PM marker). Pass the paired UTC `start`
+unchanged to the booking and reschedule endpoints — `label` is display
+only and never a booking argument.
 
 Day `code` values (day-level only): `null` (slots listed), `closed`
 (full-day schedule exception), `no_slots`, `out_of_range`.

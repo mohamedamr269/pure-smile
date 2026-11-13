@@ -557,10 +557,12 @@ export function addCairoDays(days: number): string {
 
 // All appointment times are DISPLAYED as Cairo-local 12-hour clock times —
 // the way patients actually say them ("1:00 م", "2:30 PM") — because the
-// clinic does not speak in 24-hour times. The availability API and the
-// booking logic keep speaking unambiguous 24-hour "HH:MM" under the hood;
-// only this presentation seam converts, so data comparisons never see
-// ambiguous 12-hour strings. Legacy rows may still carry 'HH12:MI AM' text.
+// clinic does not speak in 24-hour times. Since issue #166 the availability
+// API returns this same 12-hour `h:mm AM/PM` label alongside the UTC `start`
+// (which stays the only value booking/reschedule accept); legacy rows may
+// still carry 24-hour 'HH:MM' or padded 'HH12:MI AM' text. This presentation
+// seam accepts every shape and re-renders it in the requested language, so
+// data comparisons keep seeing unambiguous values.
 export function formatSlotLabel(label: string, language: 'ar' | 'en' = 'en'): string {
   const match = label.trim().match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
   if (!match) return label;

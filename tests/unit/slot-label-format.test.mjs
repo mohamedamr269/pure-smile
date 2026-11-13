@@ -4,11 +4,12 @@
 // `formatSlotLabel` (src/lib/onlineBooking.ts) is the single seam every
 // patient/staff surface uses to display appointment times. The committed
 // display contract is a Cairo-local 12-hour clock time — the way patients
-// say times ("1:00 م" in Arabic, "1:00 PM" in English) — while the
-// availability API and legacy rows may still carry 24-hour 'HH:MM' or
-// 'HH12:MI AM' text stamped by the server. These tests pin that contract
-// so a future display change fails here first instead of silently breaking
-// the rendered-slot integration suite.
+// say times ("1:00 م" in Arabic, "1:00 PM" in English). Since issue #166 the
+// availability API itself returns that same 12-hour `h:mm AM/PM` label;
+// legacy rows may still carry 24-hour 'HH:MM' or padded 'HH12:MI AM' text,
+// so every historical shape stays displayable. These tests pin that
+// contract so a future display change fails here first instead of silently
+// breaking the rendered-slot integration suite.
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
@@ -57,6 +58,14 @@ describe('formatSlotLabel: rendered slots are Cairo-local 12-hour times', () => 
     assert.equal(formatSlotLabel('05:30 PM', 'en'), '5:30 PM');
     assert.equal(formatSlotLabel('12:15 PM', 'ar'), '12:15 م', '12 PM stays noon');
     assert.equal(formatSlotLabel('12:00 AM', 'en'), '12:00 AM', '12 AM stays midnight');
+  });
+
+  test('the availability API shape since issue #166 (h:mm AM/PM) is displayable in both languages', () => {
+    assert.equal(formatSlotLabel('3:30 PM', 'en'), '3:30 PM', 'English display is already in this shape');
+    assert.equal(formatSlotLabel('9:05 AM', 'en'), '9:05 AM');
+    assert.equal(formatSlotLabel('12:00 PM', 'en'), '12:00 PM', 'noon is preserved');
+    assert.equal(formatSlotLabel('3:30 PM', 'ar'), '3:30 م', 'Arabic swaps only the marker');
+    assert.equal(formatSlotLabel('11:45 AM', 'ar'), '11:45 ص');
   });
 
   test('the language argument selects the marker, not the arithmetic', () => {

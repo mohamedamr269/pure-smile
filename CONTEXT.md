@@ -243,7 +243,12 @@ and settled decisions below; the glossary holds the complete term list.
   unchanged; delivery stays fail-safe, bounded, and idempotent (the single
   live `appointment_access_tokens` row per appointment prevents duplicate
   events on replays and concurrent requests, and a failed POST drops the
-  undelivered token so a retry can still deliver once).
+  undelivered token so a retry can still deliver once). Since issue #166,
+  `appointment.rescheduled` events also deliver a working `self_service.url`
+  plus the reschedule/cancel cutoffs: the link is built only at delivery
+  time (never queued with the raw credential) and, when the delivery is
+  session- or staff-driven, the appointment's link token is rotated to a
+  fresh hash-only row so the delivered URL remains usable.
 - **Issues #122–#126 (verification-code self-service recovery)** â€”
   [ADR-0009](docs/adr/0009-phone-verification-self-service-recovery.md):
   phone-possession verification is adopted for **self-service recovery
@@ -276,6 +281,7 @@ and settled decisions below; the glossary holds the complete term list.
 - **Issue #64 (public clinic discovery & availability API)** â€” [ADR-0006](docs/adr/0006-public-clinic-discovery-api.md): one read-only Edge Function (`public-clinic-api`) serves versioned `/v1` routes for doctors, services, clinic info, FAQs, and availability. Catalog and availability reads use the anon key so RLS stays the access authority, and each response is narrowed further to handler-side field allowlists, so ids, timestamps, patient or appointment data can never cross the boundary. Availability reuses `available_slots` unchanged (Cairo clock, published schedule, duration + buffer, 2-hour lead, 30-day horizon); method and route shape are rejected before the rate limiter so malformed paths never consume budget, while every accepted route request â€” including invalid query inputs â€” spends one rate-limit unit before query validation or data processing, and limiting is a Postgres fixed-window limiter (per-client via salted gateway `x-forwarded-for`, plus a global key) invoked with the function's own service-role credential â€” its EXECUTE privilege is granted to `service_role` only, so anonymous callers can never drive the counters directly â€” that fails closed with 503 if unreachable.
 - **Issue #68 (administrator clinic settings API)** â€” [ADR-0007](docs/adr/0007-administrator-api-audience.md): the administrator-only `admin-clinic-api` Edge Function gates `GET/PATCH /v1/admin/clinic-settings` behind TWO independent credentials â€” the caller's Supabase access token re-verified server-side by SECURITY DEFINER RPCs, and the dedicated `ADMIN_API_AUDIENCE` Edge Function secret presented in the `x-admin-audience` header and compared in constant time â€” so a leaked access token alone can never change the clinic's public configuration. Updates are strictly field-allowlisted (unknown fields and out-of-bounds values refused, nothing partially applied), recorded in an append-only `clinic_settings_audit` table with the acting administrator and before/after values, and surfaced through the public discovery seam only when the row is published.
 - **Issue #69 (administrator doctor, service & schedule API)** â€” the same `admin-clinic-api` function and the same two credentials now cover doctors (`/v1/admin/doctors[/{slug}]`), services (`/v1/admin/services[/{slug}]`), eligibility (`/v1/admin/doctor-servicesâ€¦`), and schedule administration (`/v1/admin/schedule/{doctor}/weekly-hoursâ€¦` and `â€¦/exceptionsâ€¦`). Everything runs through SECURITY DEFINER verdict RPCs on the `{ok, code}` pattern that re-verify `is_clinic_administrator()` server-side â€” the HTTP allowlist is defense in depth, never the access authority. Doctor/service puts are field-allowlisted with the slug as immutable identity; service duration/buffer re-validate on every write (`null` stays explicitly unbookable); weekly hours and exceptions use doctor-local `HH:MM` windows that feed the SAME `available_slots` computation patient booking uses. Because that generator emits one row per stored window, `admin_add_weekly_hours` refuses any same-doctor/same-weekday window that overlaps another under half-open intervals (`409 overlapping_window`, checked transactionally under the doctor row `FOR UPDATE` lock so concurrent additions cannot race; adjacency is allowed and exact duplicates keep `409 duplicate`) â€” keeping published slot starts unique without touching the availability SQL. Eligibility deletes are idempotent (removed-nothing answers `deleted: false`, not audited again) while exception deletes deny absent rows; all mutations record the acting administrator in the new append-only `clinic_admin_audit` table (admin-only select RLS, same doctrine as `clinic_settings_audit`).
+- **Issue #166 (12-hour availability labels + reschedule webhook self-service links)**: the public availability RPC `available_slots` now returns `label` as a Cairo-local 12-hour display string (`h:mm AM/PM`, e.g. `3:30 PM`, minutes always two digits) while `start` stays the exact UTC instant; the label is display-only and never a booking input (the browser still books by the exact `start`). The staff-only `staff_available_slots` keeps its existing format. On the webhook side, `appointment.rescheduled` events now deliver a working `self_service.url` plus the same reschedule/cancel cutoff strings as the creation event: the link is built only at delivery time inside the webhook handler (never persisted in `appointment_webhook_events`, any table, an API response, or logs); a link-token-driven delivery reuses the token in hand, a session- or staff-driven delivery rotates to a fresh hash-only row so the delivered URL works, and a no-longer-confirmed visit is delivered without the section while a confirmed visit that cannot get a link is held back. See [ADR-0008](docs/adr/0008-booking-webhook-delivery.md).
 
 ## Code map
 
@@ -385,7 +391,12 @@ and settled decisions below; the glossary holds the complete term list.
   surface (issues #122â#126): request/confirm flow, indistinguishable
   envelopes, attempt lockout and request caps, hash-only code storage,
   credential equivalence and cutoff independence under the link token and
-  session token, session expiry and single-appointment scoping.
+  session token, session expiry and single-appointment scoping;
+  `appointment-reschedule-webhook.test.mjs` (issue #166) drives the deployed
+  appointment-webhook delivery against a loopback sink to assert 12-hour
+  availability labels with exact UTC starts, the delivered reschedule
+  self-service link under both credentials, and the raw credential's absence
+  from every queued payload.
 - `tests/unit/` â€” Node 22 unit tests for the booking webhook handler
   (including the `verification.requested` delivery shape), the
   notification delivery boundary, the workflow definition, the public

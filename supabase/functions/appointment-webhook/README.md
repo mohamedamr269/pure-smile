@@ -98,9 +98,16 @@ The webhook keeps the existing creation contract and adds two event types:
 - `appointment.created` — a newly confirmed booking. `status` is `confirmed`;
   includes the one-time secure `self_service.url` as before.
 - `appointment.rescheduled` — emitted when a patient or staff member changes
-  the appointment start. Includes `previous_schedule` and the new `schedule`.
+  the appointment start. Includes `previous_schedule` and the new `schedule`,
+  plus a `self_service` section (same shape as the creation event) delivered
+  at delivery time: if the delivering request presents the appointment's live
+  link token it is reused; a session- or staff-driven delivery rotates the
+  token (old rows deleted, a fresh hash-only row minted) so the event always
+  carries a URL the patient can actually use. The raw token is never written
+  into the queued payload — see the security section below.
 - `appointment.cancelled` — emitted when a patient or staff member cancels the
-  appointment. Includes the appointment's last schedule and `status: cancelled`.
+  appointment. Includes the appointment's last schedule and `status: cancelled`;
+  no `self_service` section.
 
 Every event includes `event_id`, `event`, and `type`. The receiving workflow
 should branch on `event` (or `type`) and deduplicate by `Idempotency-Key` /
@@ -116,6 +123,36 @@ that performed the change; a booking reference or appointment ID alone cannot
 authorize a delivery. Events use compare-and-set claiming and retain their
 delivery status/attempt count. The receiver should deduplicate because a
 network timeout can happen after it accepts a message.
+
+### Reschedule self-service links (issue #166)
+
+The queued `appointment.rescheduled` payload never contains the
+self-service credential — not even as a hash. The link is built and injected
+only inside `deliverChangeEvents`, at delivery time:
+
+- The delivering request must present the appointment's live link token or a
+  live session token (or be the same authenticated staff user); a booking
+  reference alone still cannot authorize delivery.
+- A link-token-driven delivery reuses the token in hand without rotating it.
+- A session- or staff-driven delivery rotates the credential first: the
+  appointment's link-token rows are deleted and one fresh hash-only row is
+  minted, so the delivered event carries a URL that still works after the
+  change. The newly minted token lives only in the delivered JSON; if the
+  rescheduled event cannot be delivered at all, the fresh token row is
+  dropped so no dead link is left behind.
+- A visit that is no longer confirmed is delivered without any
+  `self_service` section, and no token is rotated.
+- A confirmed visit whose link cannot be built (for example a token minting
+  conflict) is held back rather than delivered without a working link. A
+  persistent failure keeps the event queued until its delivery attempts are
+  exhausted (it is then never delivered at all) — deliberate: a schedule
+  update the patient cannot act on is worse than none.
+- A failed rotate is undone: the live token hash captured before the delete
+  is restored, so a backend error never leaves the patient without their
+  working link.
+- `self_service.reschedule_until` / `cancel_until` mirror the creation
+  event: rescheduling until visit start, cancelling until 3 hours before
+  visit start (Africa/Cairo).
 
 ## Browser access (CORS / preflight)
 

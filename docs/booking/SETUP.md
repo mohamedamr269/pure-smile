@@ -128,9 +128,13 @@ event; only its SHA-256 hash is stored server-side. Cancelling the
 appointment invalidates the link.
 
 Delivery is fire-and-forget: neither the browser nor the booking APIs
-lets a slow or failed delivery delay, undo, or fake a booking result. Staff
-appointments (reschedule/confirm/cancel in the panel) trigger **no**
-automatic webhook — employees notify patients manually by phone/WhatsApp.
+lets a slow or failed delivery delay, undo, or fake a booking result.
+Reschedules and cancellations (patient or staff) are delivered as
+`appointment.rescheduled` / `appointment.cancelled` change events after the
+operation succeeds, and since issue #166 a patient- or staff-initiated
+reschedule event also carries a usable `self_service.url` plus the
+reschedule/cancel cutoffs — the raw token is built at delivery time only and
+is never stored or exposed anywhere else.
 
 ## 4. Privacy and access model
 

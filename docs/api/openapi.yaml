@@ -203,6 +203,10 @@ paths:
         schedule exceptions, each selected service's duration and buffer
         (one contiguous interval per visit), 15-minute starts, 2-hour lead
         time, and the 30-day horizon. The range may span at most 7 dates.
+        Each slot's `label` is a display value in the same 12-hour
+        Cairo-local form the booking site shows (`3:30 PM`, explicit
+        AM/PM); the paired `start` stays the exact UTC instant and is the
+        only value a booking or reschedule call accepts.
       parameters:
         - name: doctor
           in: query
@@ -2524,8 +2528,10 @@ components:
                 example: '2026-11-05T08:15:00Z'
               label:
                 type: string
-                description: Africa/Cairo wall-clock label (HH24:MI).
-                example: '10:15'
+                description: Africa/Cairo wall-clock label in 12-hour form
+                  (h:mm AM/PM), the same shape the booking site renders.
+                  Display only — booking and reschedule take `start`.
+                example: '3:30 PM'
     AvailabilityResponse:
       type: object
       required: [ok, code, data]
