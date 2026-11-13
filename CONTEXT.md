@@ -151,6 +151,22 @@ and settled decisions below; the glossary holds the complete term list.
   `invalid_doctor`) so existence never leaks; a doctor who does not offer
   the service is `doctor_service_mismatch`; a future or malformed day is
   `invalid_visit_date`.
+- **Issue #160 (feedback base answers)** — every submission also carries
+  the SIX REQUIRED BASE QUESTIONS keyed by stable question IDs in the
+  `answers` jsonb column: `staff_satisfaction` (five levels),
+  `waiting_time` / `cleanliness` (four levels each), `doctor_clear_helpful`
+  (four options), `recommend` (five levels), and `contact_requested`
+  (boolean). Stored values are the fixed English identifiers of the parent
+  spec's agreed vocabulary, independent of display language — the handler
+  exports `FEEDBACK_BASE_QUESTIONS` as the single vocabulary source and
+  refuses any other key inside `answers` (`invalid_answers`); a missing or
+  off-vocabulary answer is a per-question field code
+  (`invalid_<question_id>`) both at the Edge Function and in the storage
+  RPC. `contact_requested` is mirrored into its own boolean column for the
+  dashboard's contact-request metrics. The optional comments step stores
+  into `free_text` (trim + control-character strip, hard 1000-character cap
+  in the validator, the RPC, and a CHECK constraint) with a live counter
+  on the page; empty means null, never ''.
 - [ADR-0001 â€" Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff

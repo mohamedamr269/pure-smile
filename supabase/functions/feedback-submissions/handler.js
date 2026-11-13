@@ -54,6 +54,8 @@ export const FEEDBACK_SUBMISSION_FIELDS = new Set([
   'service_slug',
   'doctor_slug',
   'visit_date',
+  'answers',
+  'free_text',
   'overall_rating',
   'consented',
 ]);
@@ -72,6 +74,26 @@ export const SLUG_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 /** A visit date is a plain Cairo-calendar day, not a timestamp. */
 export const VISIT_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+/** The base questions every patient answers (issue #160), keyed by stable
+ *  question IDs. Each maps to its closed value vocabulary — fixed English
+ *  identifiers, independent of the display language — except
+ *  `contact_requested`, which is a boolean. `FEEDBACK_BASE_QUESTIONS` is
+ *  the single source of truth for the handler, the RPC validation, and the
+ *  page's option lists. */
+export const FEEDBACK_BASE_QUESTIONS = Object.freeze({
+  staff_satisfaction: Object.freeze([
+    'very_satisfied', 'satisfied', 'neutral', 'dissatisfied', 'very_dissatisfied',
+  ]),
+  waiting_time: Object.freeze(['excellent', 'good', 'average', 'poor']),
+  cleanliness: Object.freeze(['excellent', 'good', 'average', 'poor']),
+  doctor_clear_helpful: Object.freeze(['yes_absolutely', 'somewhat', 'no', 'not_applicable']),
+  recommend: Object.freeze(['definitely', 'probably', 'not_sure', 'probably_not', 'definitely_not']),
+  contact_requested: 'boolean',
+});
+
+/** The optional additional-comments step (issue #160): hard character cap. */
+export const MAX_FREE_TEXT_LENGTH = 1000;
 
 export const EMAIL_PATTERN = /^(?:[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)(?:\.(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?))+$/i;
 
@@ -109,6 +131,14 @@ export const FEEDBACK_VERDICT_STATUSES = {
   invalid_doctor: 400,
   doctor_service_mismatch: 400,
   invalid_visit_date: 400,
+  invalid_answers: 400,
+  invalid_free_text: 400,
+  invalid_staff_satisfaction: 400,
+  invalid_waiting_time: 400,
+  invalid_cleanliness: 400,
+  invalid_doctor_clear_helpful: 400,
+  invalid_recommend: 400,
+  invalid_contact_requested: 400,
   invalid_rating: 400,
   consent_required: 400,
 };
@@ -177,6 +207,32 @@ const normalizeCatalogSlug = (value) => {
 };
 
 /**
+ * The base answers (issue #160): exactly the six stable question IDs, all
+ * required, each inside its closed value vocabulary. Returns
+ * `{ ok: true, value }` or `{ ok: false, code }` with a per-question field
+ * code (`invalid_<question_id>`) or the structural `invalid_answers`.
+ */
+export const validateFeedbackAnswers = (answers) => {
+  if (answers === null || typeof answers !== 'object' || Array.isArray(answers)) {
+    return { ok: false, code: 'invalid_answers' };
+  }
+  const known = new Set(Object.keys(FEEDBACK_BASE_QUESTIONS));
+  for (const key of Object.keys(answers)) {
+    if (!known.has(key)) return { ok: false, code: 'invalid_answers' };
+  }
+  const value = {};
+  for (const [question, vocabulary] of Object.entries(FEEDBACK_BASE_QUESTIONS)) {
+    const answer = answers[question];
+    const valid = vocabulary === 'boolean'
+      ? typeof answer === 'boolean'
+      : Object.values(vocabulary).includes(answer);
+    if (!valid) return { ok: false, code: `invalid_${question}` };
+    value[question] = answer;
+  }
+  return { ok: true, value };
+};
+
+/**
  * Pure submission validation: the exact server-side gate for the public
  * form. Returns `{ ok: true, value }` with the cleaned canonical fields, or
  * `{ ok: false, code }` with one safe machine verdict. `todayCairo`
@@ -235,6 +291,22 @@ export const validateFeedbackSubmission = (body, { todayCairo = cairoDateString(
     return { ok: false, code: 'invalid_visit_date' };
   }
 
+  const answersVerdict = validateFeedbackAnswers(body.answers);
+  if (!answersVerdict.ok) return { ok: false, code: answersVerdict.code };
+
+  // The optional comments step (issue #160): trimmed, control-character-
+  // free, hard-capped; empty means no comment (null, never '').
+  let freeText = null;
+  if (body.free_text !== undefined && body.free_text !== null && body.free_text !== '') {
+    if (typeof body.free_text !== 'string') return { ok: false, code: 'invalid_free_text' };
+    freeText = stripControlCharacters(body.free_text).trim();
+    if (freeText === '') {
+      freeText = null;
+    } else if (freeText.length > MAX_FREE_TEXT_LENGTH) {
+      return { ok: false, code: 'invalid_free_text' };
+    }
+  }
+
   const rating = body.overall_rating;
   if (typeof rating !== 'number' || !Number.isInteger(rating) || rating < 1 || rating > 5) {
     return { ok: false, code: 'invalid_rating' };
@@ -254,6 +326,8 @@ export const validateFeedbackSubmission = (body, { todayCairo = cairoDateString(
       service_slug: serviceSlug,
       doctor_slug: doctorSlug,
       visit_date: body.visit_date,
+      answers: answersVerdict.value,
+      free_text: freeText,
       overall_rating: rating,
     },
   };
@@ -337,6 +411,8 @@ export const makeHandler = (deps = {}) => {
         p_service_slug: v.service_slug,
         p_doctor_slug: v.doctor_slug,
         p_visit_date: v.visit_date,
+        p_answers: v.answers,
+        p_free_text: v.free_text,
         p_overall_rating: v.overall_rating,
         p_consented: true,
       });
