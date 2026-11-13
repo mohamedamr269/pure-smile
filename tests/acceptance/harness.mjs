@@ -49,6 +49,11 @@ export function loadConfig(env = process.env) {
     n8nApiUrl: (env.N8N_API_URL || '').replace(/\/$/, ''),
     n8nApiKey: env.N8N_API_KEY || '',
     stagingAgentWorkflowId: env.STAGING_AGENT_WORKFLOW_ID || '',
+    // MCP-protocol correlation (no n8n API key needed — uses the existing
+    // MCP server token from the same package).
+    mcpUrl: (env.N8N_MCP_URL || '').replace(/\/$/, ''),
+    mcpToken: env.N8N_MCP_TOKEN || '',
+    stagingMcpWorkflowId: env.STAGING_MCP_WORKFLOW_ID || '',
     testRecipientPhone: env.TEST_RECIPIENT_PHONE || '',
     whatsappWebhookUrl: env.STAGING_WHATSAPP_WEBHOOK_URL || '',
     whatsappWebhookSecret: env.STAGING_WHATSAPP_WEBHOOK_SECRET || '',
@@ -127,11 +132,152 @@ export async function chatTurn(cfg, sessionId, chatInput) {
 }
 
 // ---------------------------------------------------------------------------
-// n8n correlation — maps a chat session to Agent execution IDs and tool order
+// n8n MCP-protocol client — lets the harness correlate executions using the
+// MCP server token (no n8n API key / plan upgrade needed).
+// ---------------------------------------------------------------------------
+
+let mcpSession = null; // { id }
+
+function mcpHeaders(cfg, sessionId) {
+  const h = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+    authorization: `Bearer ${cfg.mcpToken}`,
+  };
+  if (sessionId) h['mcp-session-id'] = sessionId;
+  return h;
+}
+
+function parseMcpBody(text, contentType) {
+  if (contentType?.includes('text/event-stream')) {
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('data:')) continue;
+      try {
+        const j = JSON.parse(line.slice(5).trim());
+        if (j.result || j.error) return j;
+      } catch { /* keep scanning */ }
+    }
+    return null;
+  }
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// One paced JSON-RPC call over the n8n MCP streamable-HTTP endpoint.
+// Pacing + one long retry protect against the endpoint's HTTP 429 limit.
+async function mcpCall(cfg, tool, args, attempt = 0) {
+  if (!cfg.mcpUrl || !cfg.mcpToken) throw new Error('MCP credentials not configured');
+  const send = async (payload) => {
+    const res = await fetch(cfg.mcpUrl, {
+      method: 'POST',
+      headers: mcpHeaders(cfg, mcpSession?.id),
+      body: JSON.stringify(payload),
+    });
+    return { res, text: await res.text() };
+  };
+  if (!mcpSession) {
+    const { res, text } = await send({
+      jsonrpc: '2.0', id: 0, method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'pure-smile-acceptance', version: '1.0' } },
+    });
+    const init = parseMcpBody(text, res.headers.get('content-type'));
+    if (res.status === 429 && attempt < 3) { await sleep(45000); return mcpCall(cfg, tool, args, attempt + 1); }
+    if (!init?.result) throw new Error(`MCP initialize failed: HTTP ${res.status}`);
+    mcpSession = { id: res.headers.get('mcp-session-id') };
+    await send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  }
+  const id = Date.now();
+  const { res, text } = await send({
+    jsonrpc: '2.0', id, method: 'tools/call',
+    params: { name: tool, arguments: args ?? {} },
+  });
+  if (res.status === 429 && attempt < 3) { await sleep(45000); return mcpCall(cfg, tool, args, attempt + 1); }
+  if (!res.ok) throw new Error(`MCP ${tool} failed: HTTP ${res.status}`);
+  const j = parseMcpBody(text, res.headers.get('content-type'));
+  if (j?.error) throw new Error(`MCP ${tool} error: ${j.error.message ?? JSON.stringify(j.error)}`);
+  // Session may have expired server-side; reinitialize once.
+  if (j?.result === undefined && /session/i.test(text) && attempt < 2) {
+    mcpSession = null;
+    return mcpCall(cfg, tool, args, attempt + 1);
+  }
+  const content = j?.result?.content ?? [];
+  const textPart = content.find((c) => c.type === 'text')?.text ?? '';
+  try { return JSON.parse(textPart); } catch { return textPart; }
+}
+
+// ---------------------------------------------------------------------------
+// n8n correlation — maps a chat session to Agent execution IDs, the ordered
+// MCP tool calls it triggered, and per-call statuses. Uses the REST API when
+// N8N_API_KEY is set, otherwise the MCP protocol with the server token.
 // ---------------------------------------------------------------------------
 
 export async function correlateExecutions(cfg, sessionId, sinceIso) {
-  if (!cfg.n8nApiUrl || !cfg.n8nApiKey || !cfg.stagingAgentWorkflowId) return null;
+  if (cfg.n8nApiKey && cfg.n8nApiUrl && cfg.stagingAgentWorkflowId) {
+    return correlateViaRest(cfg, sessionId, sinceIso);
+  }
+  if (cfg.mcpToken && cfg.mcpUrl && cfg.stagingMcpWorkflowId) {
+    return correlateViaMcp(cfg, sessionId, sinceIso);
+  }
+  return null;
+}
+
+async function correlateViaMcp(cfg, sessionId, sinceIso) {
+  const startedAfter = new Date(new Date(sinceIso).getTime() - 2000).toISOString();
+  const toolCalls = [];
+  const agentExecutions = [];
+  // MCP workflow: one execution per tool call; the trigger item records the
+  // caller's sessionId — match by it.
+  const listed = await mcpCall(cfg, 'search_workflow_executions', {
+    workflowId: cfg.stagingMcpWorkflowId, startedAfter, limit: 50,
+  });
+  const executions = listed?.data ?? [];
+  for (const e of executions) {
+    let detail;
+    try {
+      detail = await mcpCall(cfg, 'get_workflow_execution', {
+        workflowId: cfg.stagingMcpWorkflowId, executionId: e.id, includeData: true,
+        nodeNames: ['MCP Server Trigger'], truncateData: 2,
+      });
+    } catch (err) {
+      toolCalls.push({ executionId: e.id, error: String(err.message ?? err) });
+      continue;
+    }
+    await sleep(1100); // pace MCP endpoint (429 protection)
+    const trig = detail?.data?.resultData?.runData?.['MCP Server Trigger']?.[0];
+    const call = trig?.data?.main?.[0]?.[0]?.json?.mcpToolCall ?? null;
+    if (!call) continue;
+    if (call.arguments?.sessionId && call.arguments.sessionId !== sessionId) continue;
+    toolCalls.push({
+      executionId: e.id,
+      startedAt: e.startedAt,
+      status: e.status,
+      tool: call.toolName,
+      arguments: redactDeep(call.arguments ?? {}),
+    });
+  }
+  toolCalls.sort((a, b) => String(a.startedAt).localeCompare(String(b.startedAt)));
+  // Agent workflow executions in the window (matched loosely by time; the
+  // exact session mapping is done client-side when trigger data is fetched).
+  if (cfg.stagingAgentWorkflowId) {
+    try {
+      const agents = await mcpCall(cfg, 'search_workflow_executions', {
+        workflowId: cfg.stagingAgentWorkflowId, startedAfter, limit: 20,
+      });
+      for (const e of agents?.data ?? []) agentExecutions.push({ id: e.id, status: e.status, startedAt: e.startedAt });
+    } catch (err) {
+      agentExecutions.push({ error: String(err.message ?? err) });
+    }
+  }
+  return {
+    via: 'n8n MCP protocol (server token)',
+    agentExecutions,
+    toolCalls,
+    toolOrder: toolCalls.map((t) => t.tool ?? `error:${t.executionId}`),
+  };
+}
+
+async function correlateViaRest(cfg, sessionId, sinceIso) {
   const url = new URL(`${cfg.n8nApiUrl}/api/v1/executions`);
   url.searchParams.set('workflowId', cfg.stagingAgentWorkflowId);
   url.searchParams.set('limit', '40');
@@ -144,13 +290,13 @@ export async function correlateExecutions(cfg, sessionId, sinceIso) {
     if (started < new Date(sinceIso).getTime() - 2000) continue;
     matches.push({ id: exec.id, status: exec.status, startedAt: exec.startedAt });
   }
-  return matches;
+  return { via: 'n8n REST API (API key)', agentExecutions: matches, toolCalls: [], toolOrder: [] };
 }
 
 function accept(apiKey) { return { 'X-N8N-API-KEY': apiKey, accept: 'application/json' }; }
 
-// Fetch full execution data for one execution and extract the Agent node's
-// tool-call order plus MCP Client error state, redacted.
+// Fetch full execution data for one Agent execution via REST (only when an
+// API key is configured) and extract the Agent node's tool-call order.
 export async function fetchExecutionTrace(cfg, executionId, agentNodeName = 'Customer Support AI Agent1') {
   if (!cfg.n8nApiUrl || !cfg.n8nApiKey || !cfg.stagingAgentWorkflowId) return null;
   const url = `${cfg.n8nApiUrl}/api/v1/executions/${executionId}`;

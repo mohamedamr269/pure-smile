@@ -63,17 +63,18 @@ for (const c of selected) {
     const startedForCorrelation = new Date().toISOString();
     const result = await c.run(ctx);
     let correlation = null;
-    if (!c.prereq && cfg.n8nApiKey) {
+    if (!c.prereq && (cfg.n8nApiKey || cfg.mcpToken)) {
       const execs = await correlateExecutions(cfg, sessionId, caseStarted);
-      if (execs?.length) {
-        correlation = { executions: execs, trace: await fetchExecutionTrace(cfg, execs[0].id).catch(() => null) };
-      } else if (execs) {
-        correlation = { executions: [] };
+      if (execs) {
+        correlation = execs;
+        if (cfg.n8nApiKey && execs.agentExecutions?.length) {
+          correlation.agentTrace = await fetchExecutionTrace(cfg, execs.agentExecutions[0].id).catch(() => null);
+        }
       } else {
-        correlation = { error: 'correlation prerequisites missing (N8N_API_URL / STAGING_AGENT_WORKFLOW_ID)' };
+        correlation = { error: 'correlation prerequisites missing (N8N_API_KEY or N8N_MCP_TOKEN + workflow IDs)' };
       }
     } else {
-      correlation = { error: 'n8n API key not configured — Agent/MCP/API layer correlation skipped' };
+      correlation = { error: 'n8n API key / MCP token not configured — Agent/MCP/API layer correlation skipped' };
     }
     record = {
       runId: run.runId,
@@ -104,6 +105,15 @@ for (const c of selected) {
       correlation: null,
     };
   }
+  // Guard against false passes: a PASS with no agent reply at all is an
+  // environment failure (e.g. HTTP 500 / credits exhausted), not a pass.
+  if (record.outcome === 'PASS' && !record.blockedReason &&
+      record.chatTurns.length > 0 && record.chatTurns.every((t) => t.reply == null || t.reply === '')) {
+    record.outcome = 'FAIL';
+    record.expected = `${record.expected} (and the agent must actually reply)`;
+    record.actual = { ...(record.actual ?? {}), emptyReply: true, statuses: record.chatTurns.map((t) => t.status) };
+    record.failingLayer = 'environment';
+  }
   results.push(record);
   await store.recordCase(record);
   console.log(`[${record.outcome.padEnd(7)}] ${c.id} — ${c.title}`);
@@ -125,7 +135,8 @@ const report = {
   results: results.map(({ chatTurns, correlation, ...rest }) => ({
     ...rest,
     turnCount: chatTurns.length,
-    correlatedExecutionIds: correlation?.executions?.map((e) => e.id) ?? null,
+    correlatedExecutionIds: correlation?.agentExecutions?.map((e) => e.id) ?? null,
+    correlatedToolOrder: correlation?.toolOrder ?? null,
   })),
 };
 await store.writeReport(report);
