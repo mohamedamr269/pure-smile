@@ -75,3 +75,17 @@ The server-authoritative record of one message the clinic owes a patient for one
 
 **Notification claim**:
 The atomic worker step that takes ownership of a due, deliverable message so exactly one delivery program can send it. A failed delivery de-schedules a retry (the attempt count and next retry time live on the row) until attempts are exhausted; a crashed worker's claim expires and the row becomes claimable again.
+
+## Feedback (issue #157; parent #156)
+
+**Feedback submission**:
+A patient's rating of a visit, submitted anonymously through the public feedback page — contact details (name, Egyptian mobile, optional email), required consent, and an overall 1–5 star rating. No sign-in; stored server-side with processing status `pending`.
+
+**Feedback code**:
+The readable reference of a feedback submission (`FB-` + Cairo year + eight characters from the unambiguous alphabet, issue #26 pattern). Allocated server-side for every insert path, unique and immutable at the storage layer; the patient copies it from the confirmation so the clinic can look the submission up later.
+
+**Submission token**:
+The client-generated idempotency key of a feedback submission. Stored SHA-256 hash-only with a unique index: a double-click or network retry with the same token inserts exactly one row and replays the committed answer. It grants no read or manage access — only staff can see submissions.
+
+**Processing status**:
+The delivery lifecycle of a feedback submission: `pending` at insertion, `sent`/`failed` once the analysis webhook delivery resolves, `analyzed` once results are written back (parent spec #156; the tracer stores `pending` only).

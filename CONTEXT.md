@@ -115,7 +115,26 @@ and settled decisions below; the glossary holds the complete term list.
   stay administrator-only server-side (`admin_clinic_analytics` re-created
   in `20261108010000_admin_analytics_charts.sql` with the preserved output
   keys and the fail-closed role check first).
-- [ADR-0001 â€” Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
+- **Issue #157 (feedback tracer: public bilingual submission)** — the first
+  slice of the feedback feature (parent #156): a public, unauthenticated
+  `/feedback` page where a patient submits name, Egyptian mobile (local or
+  international spelling, normalized server-side to E.164 `+20…`), optional
+  email, required consent, and an overall 1–5 star rating (labeled,
+  keyboard-operable radios). Submissions go through the
+  `feedback-submissions` Edge Function — strict unknown-field rejection,
+  control-character stripping, length limits, and consent as a hard gate —
+  into `feedback_submissions` via the SECURITY DEFINER `submit_feedback`
+  RPC (granted to anon; the table's RLS is deny-all so anonymous callers
+  can never read rows). Each submission carries a client-generated
+  **submission token** stored hash-only: a retry with the same token
+  inserts exactly one row and replays the committed answer. The readable
+  **feedback code** (`FB-` + Cairo year + eight unambiguous characters)
+  follows the issue #26 reference pattern — server-allocated by a BEFORE
+  INSERT trigger, unique + format CHECK + immutability trigger, advisory-
+  lock collision protocol. Rows store `pending` processing status; the
+  analysis-webhook delivery is deliberately NOT part of the tracer, so an
+  unconfigured webhook can never block the patient's success.
+- [ADR-0001 â€" Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
   booking displays its booking ID (random UUID, readable reference since
@@ -295,7 +314,24 @@ and settled decisions below; the glossary holds the complete term list.
   administrator-only (issues #49 and #52).
 - `src/lib/clinicAnalyticsExport.ts` â€” deterministic export generation for PDF
   and spreadsheet reporting.
-- `supabase/demo/setup-demo-clinic.mjs` â€” guarded operator provisioning of
+- `src/lib/feedback.ts` — typed seam to the feedback-submissions Edge
+  Function (issue #157): client-generated idempotency token, submission
+  marshal, demo-mode guard.
+- `src/pages/Feedback.tsx` — public bilingual (ar RTL / en LTR) feedback
+  page: contact + consent + keyboard-accessible 1–5 star rating, then the
+  copyable feedback-code confirmation; language persistence rides the
+  site-wide `LanguageProvider` (`clinic-language`).
+- `supabase/functions/feedback-submissions/` — the public feedback
+  submission boundary (issue #157): allowlist validation, Egyptian mobile
+  normalization, control-character stripping, consent gate; `handler.js`
+  shared core (Node 22 unit-tested), `index.ts` the Deno entry.
+- `tests/unit/feedback-submission.test.mjs` — the handler validation seam
+  (rejections, normalization, one-RPC-call contract, idempotent replay
+  mapping, safe failures).
+- `tests/integration/feedback-submission.test.mjs` — deployed-surface
+  proof (isolated stack): code format/uniqueness, one-row-per-token
+  idempotency, anon RLS denial.
+- `supabase/demo/setup-demo-clinic.mjs` â€" guarded operator provisioning of
   the showcase clinic, including the two showcase role accounts.
 - `supabase/migrations/` â€” server-authoritative schema, RPCs, RLS, grants;
   includes the verification-recovery storage (issues #122â#126,
