@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -10,8 +10,11 @@ import {
 } from 'lucide-react';
 import { useLanguage, bilingual, type Language } from '../lib/language-context';
 import {
+  cairoToday,
+  fetchFeedbackCatalog,
   newSubmissionToken,
   submitFeedback,
+  type FeedbackCatalog,
   type FeedbackOutcome,
 } from '../lib/feedback';
 
@@ -25,6 +28,24 @@ const feedbackErrorMessage = (code: string, language: Language): string => {
       return bilingual(language, 'يرجى إدخال رقم موبايل مصري صحيح، مثل 01001234567 أو +201001234567.', 'Please enter a valid Egyptian mobile number, e.g. 01001234567 or +201001234567.');
     case 'invalid_email':
       return bilingual(language, 'البريد الإلكتروني غير صحيح.', 'The e-mail address is not valid.');
+    case 'invalid_language':
+      return bilingual(language, 'يرجى اختيار لغة النموذج.', 'Please choose the form language.');
+    case 'invalid_service':
+      return bilingual(language, 'يرجى اختيار الخدمة التي تلقيتها.', 'Please choose the service you received.');
+    case 'invalid_doctor':
+      return bilingual(language, 'يرجى اختيار الطبيب.', 'Please choose the doctor.');
+    case 'doctor_service_mismatch':
+      return bilingual(
+        language,
+        'الطبيب المختار لا يقدم هذه الخدمة. اختر طبيبًا من القائمة.',
+        'The chosen doctor does not offer this service. Please pick a doctor from the list.',
+      );
+    case 'invalid_visit_date':
+      return bilingual(
+        language,
+        'يرجى تحديد تاريخ زيارة صحيح (اليوم أو أي يوم سابق، وليس في المستقبل).',
+        'Please pick a valid visit date (today or earlier, never in the future).',
+      );
     case 'invalid_rating':
       return bilingual(language, 'يرجى اختيار تقييم من نجمة إلى خمس نجوم.', 'Please choose a rating from one to five stars.');
     case 'consent_required':
@@ -49,6 +70,12 @@ export default function Feedback() {
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
+  // Visit details (issue #159): service first, then a doctor list filtered
+  // to doctors who offer that service, then the Cairo-calendar visit day.
+  const [catalog, setCatalog] = useState<FeedbackCatalog | null>(null);
+  const [serviceSlug, setServiceSlug] = useState('');
+  const [doctorSlug, setDoctorSlug] = useState('');
+  const [visitDate, setVisitDate] = useState(cairoToday());
   const [rating, setRating] = useState(0);
   const [consented, setConsented] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -59,10 +86,31 @@ export default function Feedback() {
   // is idempotent (the same token never creates a second row).
   const [submissionToken, setSubmissionToken] = useState(() => newSubmissionToken());
 
+  useEffect(() => {
+    let cancelled = false;
+    fetchFeedbackCatalog().then((result) => {
+      if (!cancelled) setCatalog(result);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Doctors who offer the selected service (empty until a service is
+  // picked; the server refuses a doctor/service mismatch anyway).
+  const offeredDoctors = (catalog?.doctors ?? []).filter(
+    (doctor) => catalog?.eligibility.some(
+      (link) => link.doctor_slug === doctor.slug && link.service_slug === serviceSlug,
+    ),
+  );
+
   const resetForm = () => {
     setName('');
     setPhone('');
     setEmail('');
+    setServiceSlug('');
+    setDoctorSlug('');
+    setVisitDate(cairoToday());
     setRating(0);
     setConsented(false);
     setError('');
@@ -76,6 +124,18 @@ export default function Feedback() {
     event.preventDefault();
     setError('');
 
+    if (!serviceSlug) {
+      setError(feedbackErrorMessage('invalid_service', language));
+      return;
+    }
+    if (!doctorSlug) {
+      setError(feedbackErrorMessage('invalid_doctor', language));
+      return;
+    }
+    if (!visitDate || visitDate > cairoToday()) {
+      setError(feedbackErrorMessage('invalid_visit_date', language));
+      return;
+    }
     if (rating < 1) {
       setError(feedbackErrorMessage('invalid_rating', language));
       return;
@@ -94,6 +154,9 @@ export default function Feedback() {
         phone,
         email: email.trim() ? email.trim() : undefined,
         language,
+        serviceSlug,
+        doctorSlug,
+        visitDate,
         rating,
         consented: true,
       });
@@ -245,6 +308,83 @@ export default function Feedback() {
                 className="input-field text-left rtl:text-right"
                 placeholder="name@example.com"
               />
+            </div>
+
+            {/* Visit details (issue #159): service first, then only the
+                doctors who offer it, then the visit day (never future). */}
+            <div>
+              <label htmlFor="feedback-service" className="block text-sm font-medium text-neutral-700 mb-2">
+                {bilingual(language, 'الخدمة التي تلقيتها', 'The service you received')} <span className="text-red-500">*</span>
+              </label>
+              <select
+                id="feedback-service"
+                required
+                value={serviceSlug}
+                onChange={(e) => {
+                  setServiceSlug(e.target.value);
+                  // The chosen doctor may not offer the new service: clear
+                  // the stale pick so the patient reselects.
+                  setDoctorSlug('');
+                }}
+                className="input-field"
+              >
+                <option value="">
+                  {bilingual(language, 'اختر الخدمة', 'Choose a service')}
+                </option>
+                {(catalog?.services ?? []).map((service) => (
+                  <option key={service.slug} value={service.slug}>
+                    {bilingual(language, service.name_ar, service.name_en)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="feedback-doctor" className="block text-sm font-medium text-neutral-700 mb-2">
+                {bilingual(language, 'الطبيب', 'Doctor')} <span className="text-red-500">*</span>
+              </label>
+              <select
+                id="feedback-doctor"
+                required
+                value={doctorSlug}
+                onChange={(e) => setDoctorSlug(e.target.value)}
+                className="input-field"
+                disabled={!serviceSlug || offeredDoctors.length === 0}
+              >
+                <option value="">
+                  {serviceSlug && offeredDoctors.length === 0
+                    ? bilingual(language, 'لا يوجد أطباء لهذه الخدمة', 'No doctors offer this service')
+                    : bilingual(language, 'اختر الطبيب', 'Choose a doctor')}
+                </option>
+                {offeredDoctors.map((doctor) => (
+                  <option key={doctor.slug} value={doctor.slug}>
+                    {bilingual(language, doctor.name_ar, doctor.name_en)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="feedback-visit-date" className="block text-sm font-medium text-neutral-700 mb-2">
+                {bilingual(language, 'تاريخ الزيارة', 'Visit date')} <span className="text-red-500">*</span>
+              </label>
+              <input
+                id="feedback-visit-date"
+                type="date"
+                required
+                dir="ltr"
+                value={visitDate}
+                max={cairoToday()}
+                onChange={(e) => setVisitDate(e.target.value)}
+                className="input-field text-left rtl:text-right"
+              />
+              <p className="mt-2 text-xs text-neutral-500">
+                {bilingual(
+                  language,
+                  'يوم زيارتك الفعلي: اليوم أو أي يوم سابق، وليس في المستقبل.',
+                  'The day your visit actually happened: today or earlier, never in the future.',
+                )}
+              </p>
             </div>
 
             <fieldset>

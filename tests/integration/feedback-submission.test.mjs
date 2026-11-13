@@ -47,6 +47,15 @@ const RUN_TAG = crypto.randomBytes(6).toString('hex');
 const FUNCTION_BASE = `${URL}/functions/v1/feedback-submissions`;
 const FEEDBACK_CODE_PATTERN = /^FB-\d{4}-[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$/;
 
+// Visit-details catalog rows seeded by this suite (issue #159); removed in
+// after(). Slugs carry the run tag so concurrent runs never collide.
+const SEED = {
+  service: `fbt-${RUN_TAG}-cleaning`,
+  serviceInactive: `fbt-${RUN_TAG}-inactive`,
+  serviceOther: `fbt-${RUN_TAG}-other`,
+  doctor: `fbt-${RUN_TAG}-dr`,
+};
+
 const newToken = () => `it-${RUN_TAG}-${crypto.randomBytes(12).toString('hex')}`;
 
 const validBody = () => ({
@@ -55,6 +64,9 @@ const validBody = () => ({
   patient_phone: '01001234567',
   patient_email: '',
   language: 'ar',
+  service_slug: SEED.service,
+  doctor_slug: SEED.doctor,
+  visit_date: '2026-01-15',
   overall_rating: 4,
   consented: true,
 });
@@ -81,6 +93,37 @@ const tokenHash = (token) => crypto.createHash('sha256').update(token).digest('h
 describeHelper('feedback submission surface (issue #157, isolated Supabase)', () => {
   before(async () => {
     service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    // Seed the visit-details catalog (issue #159): one active service the
+    // doctor offers, one active service it does NOT offer, one inactive
+    // service. The doctor must exist and be active.
+    const seedService = (slug, isActive) => service.from('services').upsert({
+      slug,
+      name_ar: 'خدمة اختبار',
+      name_en: 'Test service',
+      is_active: isActive,
+    });
+    for (const [slug, isActive] of [
+      [SEED.service, true],
+      [SEED.serviceInactive, false],
+      [SEED.serviceOther, true],
+    ]) {
+      const up = await seedService(slug, isActive);
+      assert.ifError(up.error);
+    }
+    const doctor = await service.from('doctors').upsert({
+      slug: SEED.doctor,
+      name_ar: 'دكتور تجربة',
+      name_en: 'Test doctor',
+      specialty_ar: 'تخصص تجربة',
+      specialty_en: 'Test specialty',
+      is_active: true,
+    });
+    assert.ifError(doctor.error);
+    const eligibility = await service.from('doctor_services').upsert({
+      doctor_slug: SEED.doctor,
+      service_slug: SEED.service,
+    });
+    assert.ifError(eligibility.error);
   });
 
   after(async () => {
@@ -89,6 +132,19 @@ describeHelper('feedback submission surface (issue #157, isolated Supabase)', ()
       const del = await service.from('feedback_submissions')
         .delete()
         .eq('submission_token_hash', tokenHash(token));
+      assert.ifError(del.error);
+    }
+    // Catalog cleanup is row-addressed and reversed (eligibility first,
+    // because the doctor rows carry the FK).
+    const eligibility = await service.from('doctor_services')
+      .delete()
+      .eq('doctor_slug', SEED.doctor)
+      .eq('service_slug', SEED.service);
+    assert.ifError(eligibility.error);
+    const doctor = await service.from('doctors').delete().eq('slug', SEED.doctor);
+    assert.ifError(doctor.error);
+    for (const slug of [SEED.service, SEED.serviceInactive, SEED.serviceOther]) {
+      const del = await service.from('services').delete().eq('slug', slug);
       assert.ifError(del.error);
     }
   });
@@ -170,12 +226,76 @@ describeHelper('feedback submission surface (issue #157, isolated Supabase)', ()
       p_patient_phone: '+201001234567',
       p_patient_email: null,
       p_language: 'ar',
+      p_service_slug: SEED.service,
+      p_doctor_slug: SEED.doctor,
+      p_visit_date: '2026-01-15',
       p_overall_rating: 5,
       p_consented: false, // no consent -> refused, nothing stored
     });
     assert.ifError(verdict.error);
     assert.equal(verdict.data.ok, false);
     assert.equal(verdict.data.code, 'consent_required');
+  });
+
+  test('visit details are stored on the submission row (issue #159)', async () => {
+    const token = newToken();
+    suiteTokens.push(token);
+    const res = await submit({ ...validBody(), submission_token: token });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+
+    const row = await service.from('feedback_submissions')
+      .select('service_slug,doctor_slug,visit_date')
+      .eq('submission_token_hash', tokenHash(token))
+      .maybeSingle();
+    assert.ifError(row.error);
+    assert.ok(row.data, 'exactly one stored row');
+    assert.equal(row.data.service_slug, SEED.service);
+    assert.equal(row.data.doctor_slug, SEED.doctor);
+    assert.equal(row.data.visit_date, '2026-01-15');
+  });
+
+  test('an inactive service is refused with invalid_service (issue #159)', async () => {
+    const res = await submit({ ...validBody(), service_slug: SEED.serviceInactive });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.code, 'invalid_service');
+  });
+
+  test('an unknown service is refused with invalid_service — existence never leaks', async () => {
+    const res = await submit({ ...validBody(), service_slug: `fbt-${RUN_TAG}-missing` });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.code, 'invalid_service');
+    assert.notEqual(res.body.code, 'invalid_doctor');
+  });
+
+  test('an inactive doctor is refused with invalid_doctor (issue #159)', async () => {
+    // Deactivate the doctor, submit, then restore — the seeded rows are
+    // restored to their before() state for the remaining tests.
+    const off = await service.from('doctors').update({ is_active: false }).eq('slug', SEED.doctor);
+    assert.ifError(off.error);
+    try {
+      const res = await submit(validBody());
+      assert.equal(res.status, 400);
+      assert.equal(res.body.code, 'invalid_doctor');
+    } finally {
+      const on = await service.from('doctors').update({ is_active: true }).eq('slug', SEED.doctor);
+      assert.ifError(on.error);
+    }
+  });
+
+  test('a doctor who does not offer the service is refused with doctor_service_mismatch (issue #159)', async () => {
+    const res = await submit({ ...validBody(), service_slug: SEED.serviceOther });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.code, 'doctor_service_mismatch');
+  });
+
+  test('a visit date in the future is refused with invalid_visit_date (issue #159)', async () => {
+    const todayCairo = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date());
+    const future = new Date(`${todayCairo}T12:00:00Z`);
+    future.setUTCDate(future.getUTCDate() + 3);
+    const futureDate = future.toISOString().slice(0, 10);
+    const res = await submit({ ...validBody(), visit_date: futureDate });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.code, 'invalid_visit_date');
   });
 });
 

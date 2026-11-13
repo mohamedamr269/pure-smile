@@ -11,7 +11,10 @@
 //     fields: submission_token (client-generated idempotency key),
 //     patient_name, patient_phone (Egyptian mobile, local or international,
 //     normalized to E.164 server-side), patient_email (optional),
-//     language ('ar'|'en'), overall_rating (1-5), consented (must be true).
+//     language ('ar'|'en'), service_slug + doctor_slug + visit_date
+//     (issue #159 visit details: catalog slugs, a Cairo-calendar date that
+//     cannot be in the future), overall_rating (1-5), consented (must be
+//     true).
 //
 // Safety posture:
 //   * Strict unknown-field rejection: anything beyond the allowlist is a
@@ -48,6 +51,9 @@ export const FEEDBACK_SUBMISSION_FIELDS = new Set([
   'patient_phone',
   'patient_email',
   'language',
+  'service_slug',
+  'doctor_slug',
+  'visit_date',
   'overall_rating',
   'consented',
 ]);
@@ -58,6 +64,14 @@ export const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,200}$/;
 
 export const MAX_NAME_LENGTH = 200;
 export const MAX_EMAIL_LENGTH = 200;
+
+/** Catalog slugs (services, doctors) are the existing catalog's text keys:
+ *  bounded, URL-safe identifier characters only. */
+export const MAX_SLUG_LENGTH = 120;
+export const SLUG_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+/** A visit date is a plain Cairo-calendar day, not a timestamp. */
+export const VISIT_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 export const EMAIL_PATTERN = /^(?:[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)(?:\.(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?))+$/i;
 
@@ -91,6 +105,10 @@ export const FEEDBACK_VERDICT_STATUSES = {
   invalid_phone: 400,
   invalid_email: 400,
   invalid_language: 400,
+  invalid_service: 400,
+  invalid_doctor: 400,
+  doctor_service_mismatch: 400,
+  invalid_visit_date: 400,
   invalid_rating: 400,
   consent_required: 400,
 };
@@ -129,12 +147,43 @@ export const normalizeEgyptianPhone = (phone) => {
 export const stripControlCharacters = (text) =>
   typeof text === 'string' ? text.replace(/[\u0000-\u001f\u007f]/g, '') : text;
 
+/** Today's date on the clinic's Cairo calendar, as `YYYY-MM-DD` (en-CA
+ *  formats in ISO order). The visit date may never be in the future
+ *  relative to this. */
+export const cairoDateString = (date = new Date()) =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(date);
+
+/** `YYYY-MM-DD` is only valid if it is a real calendar day (the Date
+ *  round-trip catches e.g. 2026-02-30, which rolls over to March). */
+export const isCalendarDate = (value) => {
+  if (typeof value !== 'string' || !VISIT_DATE_PATTERN.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year
+    && date.getUTCMonth() === month - 1
+    && date.getUTCDate() === day;
+};
+
+/** A catalog slug is a bounded, URL-safe identifier after control
+ *  characters are stripped and whitespace is trimmed. Unlike free text, a
+ *  control character inside an identifier is garbage input, not formatting:
+ *  it is rejected rather than silently repaired. */
+const normalizeCatalogSlug = (value) => {
+  if (typeof value !== 'string') return null;
+  if (/[\u0000-\u001f\u007f]/.test(value)) return null;
+  const slug = value.trim();
+  if (slug.length < 1 || slug.length > MAX_SLUG_LENGTH || !SLUG_PATTERN.test(slug)) return null;
+  return slug;
+};
+
 /**
  * Pure submission validation: the exact server-side gate for the public
  * form. Returns `{ ok: true, value }` with the cleaned canonical fields, or
- * `{ ok: false, code }` with one safe machine verdict.
+ * `{ ok: false, code }` with one safe machine verdict. `todayCairo`
+ * (optional, `YYYY-MM-DD`) anchors the visit-date rule deterministically;
+ * it defaults to the real Cairo calendar today.
  */
-export const validateFeedbackSubmission = (body) => {
+export const validateFeedbackSubmission = (body, { todayCairo = cairoDateString() } = {}) => {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     return { ok: false, code: 'invalid_json' };
   }
@@ -168,6 +217,24 @@ export const validateFeedbackSubmission = (body) => {
     return { ok: false, code: 'invalid_language' };
   }
 
+  const serviceSlug = normalizeCatalogSlug(body.service_slug);
+  if (serviceSlug === null) return { ok: false, code: 'invalid_service' };
+
+  const doctorSlug = normalizeCatalogSlug(body.doctor_slug);
+  if (doctorSlug === null) return { ok: false, code: 'invalid_doctor' };
+
+  // The visit already happened: a plain calendar day, never in the future
+  // on the clinic's Cairo calendar (issue #159). Format, calendar reality,
+  // and ordering are all checked here — shape errors and future dates share
+  // one verdict so the form shows exactly one localized message.
+  if (
+    typeof body.visit_date !== 'string'
+    || !isCalendarDate(body.visit_date)
+    || body.visit_date > todayCairo
+  ) {
+    return { ok: false, code: 'invalid_visit_date' };
+  }
+
   const rating = body.overall_rating;
   if (typeof rating !== 'number' || !Number.isInteger(rating) || rating < 1 || rating > 5) {
     return { ok: false, code: 'invalid_rating' };
@@ -184,6 +251,9 @@ export const validateFeedbackSubmission = (body) => {
       patient_phone: phone,
       patient_email: email,
       language: body.language,
+      service_slug: serviceSlug,
+      doctor_slug: doctorSlug,
+      visit_date: body.visit_date,
       overall_rating: rating,
     },
   };
@@ -221,6 +291,9 @@ export const makeHandler = (deps = {}) => {
   const env = deps.env ?? {};
   const fetchImpl = deps.fetchImpl ?? fetch;
   const { SUPABASE_URL, SUPABASE_ANON_KEY } = env;
+  // The Cairo calendar "today" anchors the visit-date rule; tests inject a
+  // fixed value so the future-date rejection is deterministic.
+  const todayCairo = deps.todayCairo;
 
   return async function handler(req) {
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
@@ -246,7 +319,10 @@ export const makeHandler = (deps = {}) => {
       return errorJson('invalid_json', 400);
     }
 
-    const validated = validateFeedbackSubmission(body);
+    const validated = validateFeedbackSubmission(
+      body,
+      todayCairo === undefined ? {} : { todayCairo },
+    );
     if (!validated.ok) return errorJson(validated.code, 400);
 
     const v = validated.value;
@@ -258,6 +334,9 @@ export const makeHandler = (deps = {}) => {
         p_patient_phone: v.patient_phone,
         p_patient_email: v.patient_email,
         p_language: v.language,
+        p_service_slug: v.service_slug,
+        p_doctor_slug: v.doctor_slug,
+        p_visit_date: v.visit_date,
         p_overall_rating: v.overall_rating,
         p_consented: true,
       });

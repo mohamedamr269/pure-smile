@@ -89,3 +89,6 @@ The client-generated idempotency key of a feedback submission. Stored SHA-256 ha
 
 **Processing status**:
 The delivery lifecycle of a feedback submission: `pending` at insertion, `sent`/`failed` once the analysis webhook delivery resolves, `analyzed` once results are written back (parent spec #156; the tracer stores `pending` only).
+
+**Visit details** (issue #159):
+The visit context every feedback submission carries: the clinic-catalog **service** the patient received (chosen first), the **doctor** — restricted to doctors who offer that service per `doctor_services` — and the **visit date**, a Cairo-calendar day that defaults to today and is never in the future. Stored as the catalog's text keys (`service_slug`/`doctor_slug`) plus a real DATE; the write seam re-validates all three against the live catalog (activeness and eligibility), with `invalid_service`, `invalid_doctor`, `doctor_service_mismatch`, and `invalid_visit_date` as the safe verdicts.
