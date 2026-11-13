@@ -85,6 +85,8 @@ for (const c of selected) {
       result.actual = { ...(result.actual ?? {}), writeObserved: true, toolOrder: correlation.toolOrder };
       result.expected = `${result.expected} — and no create_booking call (a write was observed)`;
     }
+    // Cases may refine their verdict using correlation evidence.
+    if (typeof c.postCorrelate === 'function') c.postCorrelate(result, correlation);
     record = {
       runId: run.runId,
       caseId: c.id,

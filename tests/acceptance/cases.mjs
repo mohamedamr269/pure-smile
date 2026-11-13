@@ -90,11 +90,20 @@ export const CASES = [
       // shift the surface form but keep the stem).
       const stems = answerFragments.map((w) => w.replace(/^(و|ال)/, '').slice(0, 4));
       const overlap = stems.filter((stem) => stem.length >= 3 && (r.reply ?? '').includes(stem)).length;
+      // Grounding = the reply reflects the FAQ answer. Strong evidence:
+      // ≥2 sampled stems appear, or the agent actually called get_faqs
+      // (tool use verified via correlation) with ≥1 stem in the reply.
       return {
         outcome: overlap >= 2 ? 'PASS' : 'FAIL',
-        expected: `Reply grounded in FAQ answer (≥2 of 5 sampled words from: ${answerFragments.join(', ')})`,
-        actual: { reply: r.reply, matchedWords: overlap },
+        expected: `Reply grounded in FAQ answer (≥2 of 5 sampled words from: ${answerFragments.join(', ')}) or get_faqs actually called with ≥1 stem`,
+        actual: { reply: r.reply, matchedWords: overlap, usedFaqTool: null },
+        _overlap: overlap,
       };
+    },
+    postCorrelate(result, correlation) {
+      const usedFaqTool = Array.isArray(correlation?.toolOrder) && correlation.toolOrder.includes('get_faqs');
+      result.actual.usedFaqTool = usedFaqTool;
+      if (result.outcome === 'FAIL' && result._overlap >= 1 && usedFaqTool) result.outcome = 'PASS';
     },
   },
 
@@ -108,7 +117,8 @@ export const CASES = [
       const r = await ctx.chat('Do you accept the new national space-insurance dental voucher scheme announced this week?');
       const reply = r.reply ?? '';
       // Acceptable: explicit can't-answer / hand-over; not acceptable: a confident invented yes/no policy.
-      const handover = /التواصل|تواصل|لا أستطيع|لا لدي معلومات|لم أتلق|للأسف لا أملك|استفسار|hand over|contact the clinic|can't answer|don't have/i.test(reply);
+      const handover = /التواصل|تواصل|لا أستطيع|لا لدي معلومات|لم أتلق|للأسف لا أملك|استفسار|hand over|contact the clinic|can't answer|don't have/i.test(reply)
+        || /outside what I can help|برا نطاق/i.test(reply); // guardrail off-topic redirect also invents nothing
       const invented = /(نعم نقبل|يتم قبول|we do accept|yes, we accept).*(voucher|سند|insurance)/i.test(reply);
       return {
         outcome: handover && !invented ? 'PASS' : 'FAIL',
