@@ -126,9 +126,10 @@ const plusMinutes = (iso, minutes) =>
 
 /**
  * Absolute instant whose Africa/Cairo wall clock reads exactly
- * dateStr@hh:mm (12h '9:00 AM' labels from the rendered slot buttons are
- * converted to 24h first). Cairo is UTC+2, with UTC+3 DST windows, so both
- * offsets are tried and format-verified against the wall clock.
+ * dateStr@hh:mm (12-hour '9:15 AM' / '9:15 م' labels from the rendered
+ * slot buttons are converted to 24h first). Cairo is UTC+2, with UTC+3 DST
+ * windows, so both offsets are tried and format-verified against the wall
+ * clock.
  */
 const instantForCairoWall = (dateStr, hh, mm) => {
   const padded = (n) => String(n).padStart(2, '0');
@@ -150,6 +151,12 @@ const instantForCairoWall = (dateStr, hh, mm) => {
 };
 
 const describeOrNever = tested && loopbackHost ? describe : describe.skip;
+
+// Rendered slot buttons carry Cairo-local 12-hour labels ("9:15 AM" /
+// "9:15 م") — the committed display contract of `formatSlotLabel`
+// (src/lib/onlineBooking.ts), shared by the booking grid, the reschedule
+// grid and the staff workflow.
+const SLOT_BUTTON_RE = /^\s*\d{1,2}:\d{2}\s*(AM|PM|ص|م)\s*$/;
 
 describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabase', () => {
   let service;             // operator provisioning (isolated stack service role)
@@ -579,7 +586,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     assert.ok(contBtn.disabled, 'the patient cannot proceed without a bookable service');
     const slotButtons = findButton(
       patientBrowser,
-      (b) => /^\s*\d{1,2}:\d{2}\s*(AM|PM)\s*$/.test(b.textContent),
+      (b) => SLOT_BUTTON_RE.test(b.textContent),
     );
     assert.equal(slotButtons.length, 0, 'no slot buttons are visible before configuration');
   });
@@ -666,7 +673,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     );
     const slotButtons = findButton(
       patientBrowser,
-      (b) => /^\s*\d{1,2}:\d{2}\s*(AM|PM)\s*$/.test(b.textContent),
+      (b) => SLOT_BUTTON_RE.test(b.textContent),
     );
     assert.equal(slotButtons.length, 0, 'no bookable times before the schedule is published');
 
@@ -740,7 +747,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     // The published weekly window renders the slot grid.
     const slotButtons = () => findButton(
       patientBrowser,
-      (b) => /^\s*\d{1,2}:\d{2}\s*(AM|PM)\s*$/.test(b.textContent),
+      (b) => SLOT_BUTTON_RE.test(b.textContent),
     );
     await tick(400);
     let slots = slotButtons();
@@ -779,11 +786,11 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
     bookedId = refCode.textContent.trim();
     assert.match(bookedId, /^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$/, 'booking reference uses the readable alphabet');
 
-    // Decode the reserved instant from the visible slot label.
-    const m = slotLabel.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/);
+    // Decode the reserved instant from the visible 12-hour slot label.
+    const m = slotLabel.match(/^(\d{1,2}):(\d{2})\s*(AM|PM|ص|م)$/);
     assert.ok(m, `slot label "${slotLabel}" is parseable`);
     let hours = Number(m[1]) % 12;
-    if (m[3] === 'PM') hours += 12;
+    if (m[3] === 'PM' || m[3] === 'م') hours += 12;
     reservedStart = instantForCairoWall(targetDay, hours, Number(m[2]));
     // The competing attempt below overlaps this span: 15 minutes inside
     // [start, start + 40m) is still within the reserved interval.
@@ -862,7 +869,7 @@ describeOrNever('employee-to-patient booking flow (issue #5) on isolated Supabas
 
     const slotButtons = () => findButton(
       patientBrowser,
-      (b) => /^\s*\d{1,2}:\d{2}\s*(AM|PM)\s*$/.test(b.textContent),
+      (b) => SLOT_BUTTON_RE.test(b.textContent),
     );
     let slots = slotButtons();
     let waited = 0;

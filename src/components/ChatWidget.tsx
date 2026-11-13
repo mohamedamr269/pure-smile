@@ -64,7 +64,7 @@ const ENTRY_OPTION_BASE_CLASS =
 const botResponses: Record<string, string> = {
   booking: "I'd be happy to help you book an appointment! You can reserve a slot right here on our booking page. Just tap the button below to get started.",
   services: 'Please see the Services page for the current clinic service list, or use the booking page to choose an available service.',
-  hours: 'Clinic hours are Saturday through Thursday, 10:00–22:00 Cairo time. Fridays are by appointment.',
+  hours: 'Clinic hours are Saturday to Thursday, 10:00 AM to 10:00 PM Cairo time. Fridays are by appointment.',
   hello: "Hello! How can I help you with your dental care today?",
   hi: "Hi there! What can I do for you today? You can ask me about our services, book an appointment, or check our opening hours.",
   price: "Our pricing varies by treatment. For specific pricing, I'd recommend booking a consultation where our doctors can assess your needs and give you a personalized quote. Would you like to book?",

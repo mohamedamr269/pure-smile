@@ -555,10 +555,13 @@ export function addCairoDays(days: number): string {
   return dt.toISOString().split('T')[0];
 }
 
-// All appointment times are displayed as Cairo-local 24-hour HH:MM, matching
-// the availability API and avoiding AM/PM ambiguity in either language.
-export function formatSlotLabel(label: string, _language?: 'ar' | 'en'): string {
-  void _language; // 24-hour HH:MM reads identically in both languages
+// All appointment times are DISPLAYED as Cairo-local 12-hour clock times —
+// the way patients actually say them ("1:00 م", "2:30 PM") — because the
+// clinic does not speak in 24-hour times. The availability API and the
+// booking logic keep speaking unambiguous 24-hour "HH:MM" under the hood;
+// only this presentation seam converts, so data comparisons never see
+// ambiguous 12-hour strings. Legacy rows may still carry 'HH12:MI AM' text.
+export function formatSlotLabel(label: string, language: 'ar' | 'en' = 'en'): string {
   const match = label.trim().match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
   if (!match) return label;
   let hour = Number(match[1]);
@@ -567,7 +570,9 @@ export function formatSlotLabel(label: string, _language?: 'ar' | 'en'): string 
   if (minute > 59 || hour > (period ? 12 : 23) || (period && hour === 0)) return label;
   if (period === 'AM' && hour === 12) hour = 0;
   if (period === 'PM' && hour !== 12) hour += 12;
-  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  const suffix = hour < 12 ? (language === 'ar' ? 'ص' : 'AM') : (language === 'ar' ? 'م' : 'PM');
+  const hour12 = hour % 12 === 0 ? 12 : hour % 12;
+  return `${hour12}:${String(minute).padStart(2, '0')} ${suffix}`;
 }
 
 export function formatInstantLabel(iso: string, language: 'ar' | 'en'): string {
@@ -579,13 +584,18 @@ export function formatInstantLabel(iso: string, language: 'ar' | 'en'): string {
     month: 'long',
     year: 'numeric',
   }).format(d);
-  const time = new Intl.DateTimeFormat('en-GB', {
+  // 12-hour Cairo-local time ("1:00 م" / "1:00 PM"), matching formatSlotLabel.
+  const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: 'Africa/Cairo',
-    hour: '2-digit',
+    hour: 'numeric',
     minute: '2-digit',
-    hourCycle: 'h23',
-  }).format(d);
-  return `${date}, ${time}`;
+    hour12: true,
+  }).formatToParts(d);
+  const hour = parts.find((p) => p.type === 'hour')?.value ?? '';
+  const minute = parts.find((p) => p.type === 'minute')?.value ?? '';
+  const dayPeriod = (parts.find((p) => p.type === 'dayPeriod')?.value ?? '').toUpperCase();
+  const suffix = dayPeriod === 'AM' ? (language === 'ar' ? 'ص' : 'AM') : (language === 'ar' ? 'م' : 'PM');
+  return `${date}, ${hour}:${minute} ${suffix}`;
 }
 
 // --- Saved appointment prices (issue #86) ------------------------------------

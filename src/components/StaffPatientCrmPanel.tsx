@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2, Save } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language-context';
-import { savedPriceEgpLabel } from '../lib/onlineBooking';
+import { formatSlotLabel, savedPriceEgpLabel } from '../lib/onlineBooking';
 import {
   addPatientAdminNote,
   addPatientContactLog,
@@ -120,7 +120,7 @@ export default function StaffPatientCrmPanel({ patientId }: { patientId: string 
       {rows.length === 0 ? <p className="text-xs text-neutral-400">{bilingual(language, 'لا توجد مواعيد.', 'No appointments.')}</p> : (
         <ul className="space-y-2">
           {rows.map((appointment) => <li key={appointment.id} className="text-xs text-neutral-700 border-t border-neutral-100 pt-2">
-            <strong>{appointment.appointment_date} · {appointment.appointment_time}</strong>
+            <strong>{appointment.appointment_date} · {formatSlotLabel(appointment.appointment_time, language)}</strong>
             <div>{language === 'ar' ? appointment.doctor_name_ar : appointment.doctor_name_en} · {appointment.status}</div>
             <div>{appointment.services.map((service) => language === 'ar' ? service.name_ar : service.name_en).join(bilingual(language, '، ', ', '))}</div>
             {/* Issue #86: the saved booking-time amounts only. The dedicated
