@@ -67,6 +67,15 @@ const validBody = () => ({
   service_slug: SEED.service,
   doctor_slug: SEED.doctor,
   visit_date: '2026-01-15',
+  answers: {
+    staff_satisfaction: 'satisfied',
+    waiting_time: 'average',
+    cleanliness: 'good',
+    doctor_clear_helpful: 'yes_absolutely',
+    recommend: 'definitely',
+    contact_requested: false,
+  },
+  free_text: '',
   overall_rating: 4,
   consented: true,
 });
@@ -229,6 +238,15 @@ describeHelper('feedback submission surface (issue #157, isolated Supabase)', ()
       p_service_slug: SEED.service,
       p_doctor_slug: SEED.doctor,
       p_visit_date: '2026-01-15',
+      p_answers: {
+        staff_satisfaction: 'satisfied',
+        waiting_time: 'good',
+        cleanliness: 'excellent',
+        doctor_clear_helpful: 'somewhat',
+        recommend: 'probably',
+        contact_requested: false,
+      },
+      p_free_text: null,
       p_overall_rating: 5,
       p_consented: false, // no consent -> refused, nothing stored
     });
@@ -296,6 +314,114 @@ describeHelper('feedback submission surface (issue #157, isolated Supabase)', ()
     const res = await submit({ ...validBody(), visit_date: futureDate });
     assert.equal(res.status, 400);
     assert.equal(res.body.code, 'invalid_visit_date');
+  });
+
+  test('base answers, contact-request flag, and free text are stored (issue #160)', async () => {
+    const token = newToken();
+    suiteTokens.push(token);
+    const answers = {
+      staff_satisfaction: 'very_dissatisfied',
+      waiting_time: 'poor',
+      cleanliness: 'average',
+      doctor_clear_helpful: 'no',
+      recommend: 'probably_not',
+      contact_requested: true,
+    };
+    const res = await submit({
+      ...validBody(),
+      submission_token: token,
+      answers,
+      free_text: '  التعامل يحتاج تحسين\u0007  ',
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+
+    const row = await service.from('feedback_submissions')
+      .select('answers,contact_requested,free_text')
+      .eq('submission_token_hash', tokenHash(token))
+      .maybeSingle();
+    assert.ifError(row.error);
+    assert.ok(row.data, 'exactly one stored row');
+    assert.deepEqual(row.data.answers, answers);
+    assert.equal(row.data.contact_requested, true, 'the flag is mirrored into its own column');
+    assert.equal(row.data.free_text, 'التعامل يحتاج تحسين', 'trimmed, control-character-free');
+  });
+
+  test('the storage RPC refuses a missing or off-vocabulary base answer (issue #160)', async () => {
+    const anon = createClient(URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const base = {
+      staff_satisfaction: 'satisfied',
+      waiting_time: 'good',
+      cleanliness: 'excellent',
+      doctor_clear_helpful: 'somewhat',
+      recommend: 'probably',
+      contact_requested: false,
+    };
+    // A missing answer is a per-question field error, straight at the DB.
+    const missing = { ...base };
+    delete missing.recommend;
+    const missingVerdict = await anon.rpc('submit_feedback', {
+      p_submission_token: newToken(),
+      p_patient_name: 'مريض تجربة',
+      p_patient_phone: '+201001234567',
+      p_patient_email: null,
+      p_language: 'ar',
+      p_service_slug: SEED.service,
+      p_doctor_slug: SEED.doctor,
+      p_visit_date: '2026-01-15',
+      p_answers: missing,
+      p_free_text: null,
+      p_overall_rating: 4,
+      p_consented: true,
+    });
+    assert.ifError(missingVerdict.error);
+    assert.equal(missingVerdict.data.ok, false);
+    assert.equal(missingVerdict.data.code, 'invalid_recommend');
+
+    // An off-vocabulary value never passes either.
+    const offVocab = { ...base, waiting_time: 'excellent service' };
+    const offVocabVerdict = await anon.rpc('submit_feedback', {
+      p_submission_token: newToken(),
+      p_patient_name: 'مريض تجربة',
+      p_patient_phone: '+201001234567',
+      p_patient_email: null,
+      p_language: 'ar',
+      p_service_slug: SEED.service,
+      p_doctor_slug: SEED.doctor,
+      p_visit_date: '2026-01-15',
+      p_answers: offVocab,
+      p_free_text: null,
+      p_overall_rating: 4,
+      p_consented: true,
+    });
+    assert.ifError(offVocabVerdict.error);
+    assert.equal(offVocabVerdict.data.ok, false);
+    assert.equal(offVocabVerdict.data.code, 'invalid_waiting_time');
+
+    // An unknown question key inside answers is a structural refusal.
+    const unknownKey = { ...base, liked_most: 'the doctor' };
+    const unknownVerdict = await anon.rpc('submit_feedback', {
+      p_submission_token: newToken(),
+      p_patient_name: 'مريض تجربة',
+      p_patient_phone: '+201001234567',
+      p_patient_email: null,
+      p_language: 'ar',
+      p_service_slug: SEED.service,
+      p_doctor_slug: SEED.doctor,
+      p_visit_date: '2026-01-15',
+      p_answers: unknownKey,
+      p_free_text: null,
+      p_overall_rating: 4,
+      p_consented: true,
+    });
+    assert.ifError(unknownVerdict.error);
+    assert.equal(unknownVerdict.data.ok, false);
+    assert.equal(unknownVerdict.data.code, 'invalid_answers');
+  });
+
+  test('an over-long free text is refused by the deployed boundary (issue #160)', async () => {
+    const res = await submit({ ...validBody(), free_text: 'أ'.repeat(1001) });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.code, 'invalid_free_text');
   });
 });
 

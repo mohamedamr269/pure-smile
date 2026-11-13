@@ -64,6 +64,15 @@ const validBody = () => ({
   service_slug: 'teeth-cleaning',
   doctor_slug: 'dr-hany',
   visit_date: '2026-01-15',
+  answers: {
+    staff_satisfaction: 'satisfied',
+    waiting_time: 'average',
+    cleanliness: 'good',
+    doctor_clear_helpful: 'yes_absolutely',
+    recommend: 'definitely',
+    contact_requested: false,
+  },
+  free_text: '',
   overall_rating: 5,
   consented: true,
 });
@@ -260,6 +269,15 @@ describe('feedback submission boundary (Node 22, mocked HTTP)', () => {
       p_service_slug: 'teeth-cleaning',
       p_doctor_slug: 'dr-hany',
       p_visit_date: '2026-01-15',
+      p_answers: {
+        staff_satisfaction: 'satisfied',
+        waiting_time: 'average',
+        cleanliness: 'good',
+        doctor_clear_helpful: 'yes_absolutely',
+        recommend: 'definitely',
+        contact_requested: false,
+      },
+      p_free_text: null,
       p_overall_rating: 5,
       p_consented: true,
     });
@@ -438,6 +456,150 @@ describe('visit details validation (issue #159, mocked HTTP)', () => {
     for (const code of ['invalid_service', 'invalid_doctor', 'doctor_service_mismatch', 'invalid_visit_date']) {
       const fetchImpl = mockFetch(submitFeedbackRoutes({ ok: false, code }));
       const { status, body } = await postWithToday(fetchImpl, bodyForToday(), '2026-11-13');
+      assert.equal(status, 400, code);
+      assert.equal(body.code, code);
+    }
+  });
+});
+
+describe('base questions and free text (issue #160, mocked HTTP)', () => {
+  const validAnswers = () => ({
+    staff_satisfaction: 'satisfied',
+    waiting_time: 'average',
+    cleanliness: 'good',
+    doctor_clear_helpful: 'yes_absolutely',
+    recommend: 'definitely',
+    contact_requested: false,
+  });
+
+  test('the storage RPC receives the cleaned answers and the trimmed free text', async () => {
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    const { status } = await postFeedback(fetchImpl, {
+      ...validBody(),
+      answers: { ...validAnswers(), contact_requested: true },
+      free_text: '  خدمة ممتازة\u0007 بشكل عام  ',
+    });
+    assert.equal(status, 200);
+    assert.equal(fetchImpl.calls.length, 1);
+    assert.deepEqual(fetchImpl.calls[0].body.p_answers, {
+      staff_satisfaction: 'satisfied',
+      waiting_time: 'average',
+      cleanliness: 'good',
+      doctor_clear_helpful: 'yes_absolutely',
+      recommend: 'definitely',
+      contact_requested: true,
+    });
+    assert.equal(fetchImpl.calls[0].body.p_free_text, 'خدمة ممتازة بشكل عام'); // trimmed, control char gone
+  });
+
+  test('an empty or absent free text is passed as null — the comments step is optional', async () => {
+    for (const free_text of [undefined, '', '   ']) {
+      const fetchImpl = mockFetch(
+        submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+      );
+      const body = validBody();
+      if (free_text === undefined) delete body.free_text;
+      else body.free_text = free_text;
+      const { status } = await postFeedback(fetchImpl, body);
+      assert.equal(status, 200, JSON.stringify(free_text));
+      assert.equal(fetchImpl.calls[0].body.p_free_text, null);
+    }
+  });
+
+  test('every base question is required: a missing or empty answer is a per-question field error', async () => {
+    for (const question of Object.keys(validAnswers())) {
+      for (const value of [undefined, null, '']) {
+        const fetchImpl = mockFetch([]);
+        const answers = { ...validAnswers() };
+        if (value === undefined) delete answers[question];
+        else answers[question] = value;
+        const { status, body } = await postFeedback(fetchImpl, { ...validBody(), answers });
+        assert.equal(status, 400, `${question} = ${JSON.stringify(value)}`);
+        assert.equal(body.code, `invalid_${question}`);
+        assert.equal(fetchImpl.calls.length, 0, 'no database call for a missing answer');
+      }
+    }
+  });
+
+  test('an answer outside the agreed value vocabulary is a per-question field error', async () => {
+    const badValues = {
+      staff_satisfaction: ['excellent', 'good', 5, true, 'VERY_SATISFIED'],
+      waiting_time: ['very_satisfied', 'poor boy', 3, null],
+      cleanliness: ['satisfied', 4, {}],
+      doctor_clear_helpful: ['yes', 'definitely', 7],
+      recommend: ['yes_absolutely', 'maybe', '2'],
+      contact_requested: ['yes', 'no', 1, 'true', null],
+    };
+    for (const [question, values] of Object.entries(badValues)) {
+      for (const value of values) {
+        const fetchImpl = mockFetch([]);
+        const { status, body } = await postFeedback(fetchImpl, {
+          ...validBody(),
+          answers: { ...validAnswers(), [question]: value },
+        });
+        assert.equal(status, 400, `${question} = ${JSON.stringify(value)}`);
+        assert.equal(body.code, `invalid_${question}`);
+        assert.equal(fetchImpl.calls.length, 0);
+      }
+    }
+  });
+
+  test('an unknown question key inside answers is rejected — nothing unmodeled passes', async () => {
+    for (const extra of [
+      { liked_most: 'the doctor' },
+      { overall_rating: 5 },
+      { free_text: 'sneaky' },
+    ]) {
+      const fetchImpl = mockFetch([]);
+      const { status, body } = await postFeedback(fetchImpl, {
+        ...validBody(),
+        answers: { ...validAnswers(), ...extra },
+      });
+      assert.equal(status, 400, JSON.stringify(extra));
+      assert.equal(body.code, 'invalid_answers');
+      assert.equal(fetchImpl.calls.length, 0);
+    }
+  });
+
+  test('a non-object answers field is rejected', async () => {
+    for (const answers of [null, 'satisfied', 42, [], true]) {
+      const fetchImpl = mockFetch([]);
+      const { status, body } = await postFeedback(fetchImpl, { ...validBody(), answers });
+      assert.equal(status, 400, JSON.stringify(answers));
+      assert.equal(body.code, 'invalid_answers');
+      assert.equal(fetchImpl.calls.length, 0);
+    }
+  });
+
+  test('the free text is capped at 1000 characters', async () => {
+    const fetchImpl = mockFetch([]);
+    const { status, body } = await postFeedback(fetchImpl, {
+      ...validBody(),
+      free_text: 'أ'.repeat(1001),
+    });
+    assert.equal(status, 400);
+    assert.equal(body.code, 'invalid_free_text');
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
+  test('control characters never survive in the free text', async () => {
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    const { status } = await postFeedback(fetchImpl, {
+      ...validBody(),
+      free_text: 'line\u0007broken\u001ftext',
+    });
+    assert.equal(status, 200);
+    assert.equal(fetchImpl.calls[0].body.p_free_text, 'linebrokentext');
+  });
+
+  test('an RPC answers/free-text refusal is surfaced with its safe verdict code', async () => {
+    for (const code of ['invalid_answers', 'invalid_free_text', 'invalid_staff_satisfaction', 'invalid_recommend']) {
+      const fetchImpl = mockFetch(submitFeedbackRoutes({ ok: false, code }));
+      const { status, body } = await postFeedback(fetchImpl, validBody());
       assert.equal(status, 400, code);
       assert.equal(body.code, code);
     }

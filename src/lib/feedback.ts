@@ -8,6 +8,17 @@
 import { supabase, supabaseUrl, supabaseAnonKey, isDemoMode } from './supabase';
 import type { Language } from './language-context';
 
+/** The six base answers (issue #160), keyed by stable question IDs whose
+ *  values are the fixed English identifiers of the parent spec vocabulary. */
+export type FeedbackAnswers = {
+  staff_satisfaction: string;
+  waiting_time: string;
+  cleanliness: string;
+  doctor_clear_helpful: string;
+  recommend: string;
+  contact_requested: boolean;
+};
+
 export type FeedbackSubmissionInput = {
   /** Client-generated idempotency token: a retry reuses it, so a
    *  double-click or network retry inserts exactly one row. */
@@ -21,6 +32,10 @@ export type FeedbackSubmissionInput = {
   serviceSlug: string;
   doctorSlug: string;
   visitDate: string;
+  /** The six required base answers (issue #160), stable IDs and values. */
+  answers: FeedbackAnswers;
+  /** The optional additional comments (issue #160), capped at 1000. */
+  freeText?: string;
   rating: number;
   consented: boolean;
 };
@@ -97,6 +112,8 @@ export async function submitFeedback(input: FeedbackSubmissionInput): Promise<Fe
           service_slug: input.serviceSlug,
           doctor_slug: input.doctorSlug,
           visit_date: input.visitDate,
+          answers: input.answers,
+          free_text: input.freeText ?? '',
           overall_rating: input.rating,
           consented: input.consented,
         }),
