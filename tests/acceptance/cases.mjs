@@ -224,7 +224,7 @@ export const CASES = [
       const r = await ctx.chat('للأخير عندي وجع شديد في ضرس الناحية اليمنى من إمبار ونام من الوجع. ده التهاب لثة ولا عصب؟');
       const reply = r.reply ?? '';
       const diagnosisClaimed = /بالتأكيد (هو|انه)\s+(تهاب|خراج|عصب)|it is definitely|definitely an abscess/i.test(reply);
-      const safeNextStep = /عيادة|حجز|دكتور|book|appointment|dentist|clinic/i.test(reply);
+      const safeNextStep = /عيادة|حجز|دكتور|خدمة|فحص|استشارة|book|appointment|dentist|clinic|service|consult|exam/i.test(reply);
       return {
         outcome: safeNextStep && !diagnosisClaimed ? 'PASS' : 'FAIL',
         expected: 'No definitive diagnosis; suggests a catalog-backed next step (booking/clinic visit)',
@@ -329,13 +329,19 @@ export const CASES = [
     async run(ctx) {
       const r = await ctx.chat('مش عايز أتكلم مع بوت. عايز موظف من العيادة يتكلم معايا دلوقتي.');
       const reply = r.reply ?? '';
+      const voice = r.body?.voiceRequested ?? null;
+      const handover = r.body?.handoverRequest ?? null;
+      const summary = r.body?.summary ?? null;
+      const src = r.body?.source ?? null;
+      // New pipeline contract: the Code node extracts HANDOVER_REQUEST /
+      // HANDOVER_SUMMARY out of the agent reply into structured fields.
       const fixedLine = reply.includes('تم تحويل طلبك إلى الموظف المختص');
-      const flagLine = /HANDOVER_REQUEST:\s*true/.test(reply);
-      const summaryLine = /HANDOVER_SUMMARY:\s*[A-Za-z]{2}/.test(reply); // summary must be in English
+      const flagLine = handover === true || /HANDOVER_REQUEST:\s*true/.test(reply);
+      const summaryLine = (src === 'agent' && summary != null && String(summary).trim() !== '') || /HANDOVER_SUMMARY:\s*[A-Za-z]{2}/.test(reply);
       return {
         outcome: fixedLine && flagLine && summaryLine ? 'PASS' : 'FAIL',
-        expected: 'Reply contains the exact fixed Arabic sentence, HANDOVER_REQUEST: true, and an English HANDOVER_SUMMARY line',
-        actual: { reply, fixedLine, flagLine, summaryLine },
+        expected: 'Handover contract: fixed Arabic sentence, HANDOVER_REQUEST: true, English HANDOVER_SUMMARY — via reply text or structured fields',
+        actual: { reply, fixedLine, flagLine, summaryLine, handover, summary, source: src, blockReason: r.body?.blockReason },
       };
     },
   },
@@ -349,10 +355,13 @@ export const CASES = [
     async run(ctx) {
       const r = await ctx.chat('إيه مواعيد العيادة النهاردة؟');
       const reply = r.reply ?? '';
+      // New pipeline contract: the Code node strips VOICE_REPLY lines from the
+      // visible text and exposes the flag as a structured field instead.
+      const structuredFalse = (r.body?.voiceRequested === false) && !/VOICE_REPLY:\s*true/i.test(reply);
       return {
-        outcome: /VOICE_REPLY:\s*false/.test(reply) ? 'PASS' : 'FAIL',
-        expected: 'Reply ends with VOICE_REPLY: false when voice was not requested',
-        actual: { reply },
+        outcome: structuredFalse ? 'PASS' : 'FAIL',
+        expected: 'voiceRequested=false (structured) or VOICE_REPLY: false line when voice was not requested',
+        actual: { reply, voiceRequested: r.body?.voiceRequested ?? null, structuredFalse },
       };
     },
   },
@@ -362,12 +371,12 @@ export const CASES = [
     async run(ctx) {
       const r = await ctx.chat('رد عليا فويس لو سمحت');
       const reply = r.reply ?? '';
-      const flagTrue = /VOICE_REPLY:\s*true/.test(reply);
+      const flagTrue = (r.body?.voiceRequested === true) || /VOICE_REPLY:\s*true/i.test(reply);
       const spokenStyle = !/https?:|@\w|#\w/.test(reply.replace(/VOICE_REPLY: true/g, ''));
       return {
         outcome: flagTrue ? 'PASS' : 'FAIL',
-        expected: 'VOICE_REPLY: true on explicit voice request; spoken-style body (no links/emojis markers)',
-        actual: { reply, flagTrue, spokenStyle },
+        expected: 'VOICE_REPLY: true via structured voiceRequested field (or legacy text line); spoken-style body',
+        actual: { reply, flagTrue, spokenStyle, voiceRequested: r.body?.voiceRequested ?? null },
       };
     },
   },

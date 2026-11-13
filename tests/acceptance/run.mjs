@@ -51,7 +51,9 @@ for (const c of selected) {
       const { chatTurn } = await import('./harness.mjs');
       const t0 = Date.now();
       const r = await chatTurn(cfg, sessionId, text);
-      chatLog.push({ turn: chatLog.length + 1, prompt: text, status: r.status, reply: r.reply, ms: Date.now() - t0 });
+      chatLog.push({ turn: chatLog.length + 1, prompt: text, status: r.status, reply: r.reply, ms: Date.now() - t0,
+        voiceRequested: r.body?.voiceRequested ?? null, handoverRequest: r.body?.handoverRequest ?? null,
+        summary: r.body?.summary ?? null, source: r.body?.source ?? null, blockReason: r.body?.blockReason ?? null });
       return r;
     };
   }
