@@ -566,9 +566,10 @@ describe('base questions and free text (issue #160, mocked HTTP)', () => {
 
   test('an unknown question key inside answers is rejected — nothing unmodeled passes', async () => {
     for (const extra of [
-      { liked_most: 'the doctor' },
+      { liked_least: 'the waiting room' },
       { overall_rating: 5 },
       { free_text: 'sneaky' },
+      { improvement_areas: ['staff'] }, // an inactive branch's key (rating 5)
     ]) {
       const fetchImpl = mockFetch([]);
       const { status, body } = await postFeedback(fetchImpl, {
@@ -752,5 +753,253 @@ describe('spam hardening: per-IP rate limit and honeypot (issue #158, mocked HTT
     await postFeedback(fetchImpl, validBody(), env, withIp);
     assert.equal(fetchImpl.calls[0].body.p_limit, 3);
     assert.equal(fetchImpl.calls[0].body.p_window_seconds, 120);
+  });
+});
+
+describe('conditional rating branches (issue #161, mocked HTTP)', () => {
+  const baseAnswers = () => ({
+    staff_satisfaction: 'satisfied',
+    waiting_time: 'average',
+    cleanliness: 'good',
+    doctor_clear_helpful: 'yes_absolutely',
+    recommend: 'definitely',
+    contact_requested: false,
+  });
+
+  test('rating 4-5: the optional liked_most free text is cleaned and stored', async () => {
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    const { status } = await postFeedback(fetchImpl, {
+      ...validBody(),
+      overall_rating: 5,
+      answers: { ...baseAnswers(), liked_most: '  الدكتور كان ممتاز\u0007 معايا  ' },
+    }, ENV, HUMAN_HEADERS());
+    assert.equal(status, 200);
+    const stored = fetchImpl.calls[1].body.p_answers;
+    assert.equal(stored.liked_most, 'الدكتور كان ممتاز معايا'); // trimmed, control char gone
+    assert.equal(stored.improvement_areas, undefined, 'no neutral-branch key');
+    assert.equal(stored.problem_categories, undefined, 'no negative-branch key');
+  });
+
+  test('rating 4-5: liked_most is optional and absent means absent', async () => {
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    const { status } = await postFeedback(fetchImpl, { ...validBody(), overall_rating: 4 }, ENV, HUMAN_HEADERS());
+    assert.equal(status, 200);
+    assert.equal(fetchImpl.calls[1].body.p_answers.liked_most, undefined);
+  });
+
+  test('inactive-branch answers are refused — nothing unmodeled is stored (issue #161)', async () => {
+    const cases = [
+      // A rating-5 sender cannot smuggle neutral- or negative-branch keys.
+      { rating: 5, key: 'improvement_areas', value: ['waiting_time'] },
+      { rating: 4, key: 'improvement_text', value: 'please improve' },
+      { rating: 5, key: 'problem_categories', value: ['staff'] },
+      { rating: 4, key: 'involved_party', value: 'doctor' },
+      { rating: 5, key: 'problem_description', value: 'a long enough description' },
+      // A rating-3 sender cannot carry positive- or negative-branch keys.
+      { rating: 3, key: 'liked_most', value: 'the doctor' },
+      { rating: 3, key: 'involved_party', value: 'reception' },
+      // A rating-1 sender cannot carry positive- or neutral-branch keys.
+      { rating: 1, key: 'liked_most', value: 'nothing' },
+      { rating: 2, key: 'improvement_areas', value: ['pricing'] },
+    ];
+    for (const { rating, key, value } of cases) {
+      const fetchImpl = mockFetch([]);
+      const { status, body } = await postFeedback(fetchImpl, {
+        ...validBody(),
+        overall_rating: rating,
+        answers: { ...baseAnswers(), [key]: value },
+      }, ENV, HUMAN_HEADERS());
+      assert.equal(status, 400, `${rating} with ${key}`);
+      assert.equal(body.code, 'invalid_answers', `${rating} with ${key}`);
+      assert.equal(fetchImpl.calls.length, 0, `no database call for ${key} at rating ${rating}`);
+    }
+  });
+
+  test('rating 3: improvement areas are a required multi-select from the fixed vocabulary', async () => {
+    for (const improvement_areas of [undefined, [], null, 'waiting_time', ['excellent'], ['waiting_time', 'waiting_time'], { a: 1 }]) {
+      const fetchImpl = mockFetch([]);
+      const answers = { ...baseAnswers() };
+      if (improvement_areas === undefined) delete answers.improvement_areas;
+      else answers.improvement_areas = improvement_areas;
+      const { status, body } = await postFeedback(fetchImpl, {
+        ...validBody(),
+        overall_rating: 3,
+        answers,
+      }, ENV, HUMAN_HEADERS());
+      assert.equal(status, 400, JSON.stringify(improvement_areas));
+      assert.equal(body.code, 'invalid_improvement_areas');
+      assert.equal(fetchImpl.calls.length, 0);
+    }
+    // A real multi-select passes and keeps its identifiers.
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    const { status } = await postFeedback(fetchImpl, {
+      ...validBody(),
+      overall_rating: 3,
+      answers: { ...baseAnswers(), improvement_areas: ['waiting_time', 'pricing'] },
+    }, ENV, HUMAN_HEADERS());
+    assert.equal(status, 200);
+    assert.deepEqual(fetchImpl.calls[1].body.p_answers.improvement_areas, ['waiting_time', 'pricing']);
+  });
+
+  test('rating 3: the improvement text is optional, cleaned, and capped', async () => {
+    // Present and cleaned.
+    const kept = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    const keptRes = await postFeedback(kept, {
+      ...validBody(),
+      overall_rating: 3,
+      answers: { ...baseAnswers(), improvement_areas: ['staff'], improvement_text: '  زمن الانتظار\u0007 طويل  ' },
+    }, ENV, HUMAN_HEADERS());
+    assert.equal(keptRes.status, 200);
+    assert.equal(kept.calls[1].body.p_answers.improvement_text, 'زمن الانتظار طويل');
+
+    // Over the cap.
+    const capped = mockFetch([]);
+    const cappedRes = await postFeedback(capped, {
+      ...validBody(),
+      overall_rating: 3,
+      answers: { ...baseAnswers(), improvement_areas: ['staff'], improvement_text: 'أ'.repeat(1001) },
+    }, ENV, HUMAN_HEADERS());
+    assert.equal(cappedRes.status, 400);
+    assert.equal(cappedRes.body.code, 'invalid_improvement_text');
+  });
+
+  test('rating 1-2: problem categories, involved party, and a 20-character description are required', async () => {
+    const negative = { ...baseAnswers(), problem_categories: ['staff'], involved_party: 'doctor', problem_description: 'الدكتور لم يشرح خطة العلاج بالتفصيل المطلوب أبدا' };
+    // Requiredness: each key missing in turn.
+    for (const key of ['problem_categories', 'involved_party', 'problem_description']) {
+      const fetchImpl = mockFetch([]);
+      const answers = { ...negative };
+      delete answers[key];
+      const { status, body } = await postFeedback(fetchImpl, {
+        ...validBody(),
+        overall_rating: 1,
+        answers,
+      }, ENV, HUMAN_HEADERS());
+      assert.equal(status, 400, `missing ${key}`);
+      assert.equal(body.code, `invalid_${key}`);
+      assert.equal(fetchImpl.calls.length, 0);
+    }
+    // The happy path stores everything.
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    const { status } = await postFeedback(fetchImpl, {
+      ...validBody(),
+      overall_rating: 2,
+      answers: negative,
+    }, ENV, HUMAN_HEADERS());
+    assert.equal(status, 200);
+    const stored = fetchImpl.calls[1].body.p_answers;
+    assert.deepEqual(stored.problem_categories, ['staff']);
+    assert.equal(stored.involved_party, 'doctor');
+    assert.equal(stored.problem_description, 'الدكتور لم يشرح خطة العلاج بالتفصيل المطلوب أبدا');
+    assert.equal(stored.involved_name, undefined, 'the doctor party carries no separate name');
+  });
+
+  test('rating 1-2: the problem description enforces its 20-character minimum after cleanup', async () => {
+    for (const problem_description of ['too short', 'قصير جدًا', 'a'.repeat(19)]) {
+      const fetchImpl = mockFetch([]);
+      const { status, body } = await postFeedback(fetchImpl, {
+        ...validBody(),
+        overall_rating: 2,
+        answers: {
+          ...baseAnswers(),
+          problem_categories: ['other'],
+          involved_party: 'reception',
+          problem_description,
+        },
+      }, ENV, HUMAN_HEADERS());
+      assert.equal(status, 400, JSON.stringify(problem_description));
+      assert.equal(body.code, 'invalid_problem_description');
+      assert.equal(fetchImpl.calls.length, 0);
+    }
+    // Exactly 20 characters passes (the boundary).
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    const { status } = await postFeedback(fetchImpl, {
+      ...validBody(),
+      overall_rating: 2,
+      answers: {
+        ...baseAnswers(),
+        problem_categories: ['other'],
+        involved_party: 'other',
+        problem_description: 'a'.repeat(20),
+      },
+    }, ENV, HUMAN_HEADERS());
+    assert.equal(status, 200);
+    assert.equal(fetchImpl.calls[1].body.p_answers.problem_description, 'a'.repeat(20));
+  });
+
+  test('rating 1-2: the involved party is a single value from its closed vocabulary', async () => {
+    for (const involved_party of [undefined, '', 'manager', ['doctor'], 3, null]) {
+      const fetchImpl = mockFetch([]);
+      const answers = {
+        ...baseAnswers(),
+        problem_categories: ['facilities'],
+        problem_description: 'a description long enough to pass',
+      };
+      if (involved_party === undefined) delete answers.involved_party;
+      else answers.involved_party = involved_party;
+      const { status, body } = await postFeedback(fetchImpl, {
+        ...validBody(),
+        overall_rating: 2,
+        answers,
+      }, ENV, HUMAN_HEADERS());
+      assert.equal(status, 400, JSON.stringify(involved_party));
+      assert.equal(body.code, 'invalid_involved_party');
+      assert.equal(fetchImpl.calls.length, 0);
+    }
+  });
+
+  test('rating 1-2: the staff/reception name-or-role field is optional, cleaned, and capped', async () => {
+    const kept = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    const keptRes = await postFeedback(kept, {
+      ...validBody(),
+      overall_rating: 1,
+      answers: {
+        ...baseAnswers(),
+        problem_categories: ['staff'],
+        involved_party: 'reception',
+        involved_name: '  موظفة الاستقبال\u0007 سارة  ',
+        problem_description: 'الاستقبال تأخر في الرد على المكالمات أكثر من اللازم',
+      },
+    }, ENV, HUMAN_HEADERS());
+    assert.equal(keptRes.status, 200);
+    assert.equal(kept.calls[1].body.p_answers.involved_name, 'موظفة الاستقبال سارة');
+
+    const capped = mockFetch([]);
+    const cappedRes = await postFeedback(capped, {
+      ...validBody(),
+      overall_rating: 1,
+      answers: {
+        ...baseAnswers(),
+        problem_categories: ['staff'],
+        involved_party: 'staff',
+        involved_name: 'أ'.repeat(1001),
+        problem_description: 'a description long enough to pass the minimum',
+      },
+    }, ENV, HUMAN_HEADERS());
+    assert.equal(cappedRes.status, 400);
+    assert.equal(cappedRes.body.code, 'invalid_involved_name');
+  });
+
+  test('an RPC branch refusal is surfaced with its safe verdict code', async () => {
+    for (const code of ['invalid_improvement_areas', 'invalid_problem_description', 'invalid_involved_party']) {
+      const fetchImpl = mockFetch(submitFeedbackRoutes({ ok: false, code }));
+      const { status, body } = await postFeedback(fetchImpl, validBody(), ENV, HUMAN_HEADERS());
+      assert.equal(status, 400, code);
+      assert.equal(body.code, code);
+    }
   });
 });

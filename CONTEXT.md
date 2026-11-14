@@ -167,6 +167,33 @@ and settled decisions below; the glossary holds the complete term list.
   into `free_text` (trim + control-character strip, hard 1000-character cap
   in the validator, the RPC, and a CHECK constraint) with a live counter
   on the page; empty means null, never ''.
+- **Issue #161 (feedback conditional rating branches and review step)** —
+  the `answers` jsonb also carries the ACTIVE RATING BRANCH's answers, one
+  branch per rating: rating 4–5 is the `positive` branch (optional
+  `liked_most` free text); rating 3 is `neutral` (REQUIRED multi-select
+  `improvement_areas` plus optional `improvement_text`); rating 1–2 is
+  `negative` (REQUIRED multi-select `problem_categories`, REQUIRED
+  `involved_party`, optional `involved_name`, and REQUIRED
+  `problem_description` with a 20-character minimum AFTER cleanup). The
+  multi-select vocabulary is one fixed seven-value list
+  (`waiting_time/staff/doctor_communication/facilities/pricing/
+  cleanliness/other`), shared by both branches; involved parties are
+  `doctor/staff/reception/facilities/other`. The handler exports
+  `FEEDBACK_BRANCH_QUESTIONS` (typed `text`/`single`/`multi` specs with
+  `required`/`values`/`minLength`) and `ratingBranch` as the branch
+  vocabulary source; the rating is validated BEFORE the answers, because
+  requiredness and the allowed key set both depend on it. Keys of inactive
+  branches are REFUSED (`invalid_answers`) rather than ignored — the
+  frontend omits them from the payload entirely, so their presence is
+  malformed input, and stored answer objects stay analysis-clean. Branch
+  free texts share the `free_text` cleanup (trim, control-character strip,
+  1000 cap; blank means omitted, never '' — a present-but-blank required
+  text is a refusal, not an omission). The page swaps the branch on rating
+  change and clears the previous branch's answers, pre-fills the involved
+  doctor's name from the selected visit doctor, shows the name-or-role
+  field only for staff/reception, and renders a bilingual review summary
+  of every collected answer before consent; the submit button is disabled
+  while submitting.
 - **Issue #158 (feedback spam hardening)** — the public feedback endpoint
   runs TWO gates before any database call: a per-IP rate limiter reusing the
   existing DB fixed-window RPC `check_public_api_rate_limit` under the

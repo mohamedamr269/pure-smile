@@ -14,6 +14,7 @@ import {
   fetchFeedbackCatalog,
   newSubmissionToken,
   submitFeedback,
+  type FeedbackBranchAnswers,
   type FeedbackCatalog,
   type FeedbackOutcome,
 } from '../lib/feedback';
@@ -103,7 +104,51 @@ const MAX_FREE_TEXT_LENGTH = 1000;
 
 /** The per-question server codes (invalid_<question_id>), used to
  *  highlight the offending question when the boundary names it. */
-const QUESTION_ERROR_CODES = new Set(BASE_QUESTIONS.map((q) => `invalid_${q.id}`));
+const QUESTION_ERROR_CODES = new Set([
+  ...BASE_QUESTIONS.map((q) => `invalid_${q.id}`),
+  // The rating-conditional branch questions (issue #161).
+  'invalid_liked_most',
+  'invalid_improvement_areas',
+  'invalid_improvement_text',
+  'invalid_problem_categories',
+  'invalid_involved_party',
+  'invalid_involved_name',
+  'invalid_problem_description',
+]);
+
+/** The rating-conditional branch questions (issue #161): one branch per
+ *  rating, stable IDs and fixed English identifier values, fully
+ *  translated display text. The page-side twin of the handler's
+ *  FEEDBACK_BRANCH_QUESTIONS. */
+const AREA_OPTIONS = [
+  { value: 'waiting_time', label: (l: Language) => bilingual(l, 'وقت الانتظار', 'Waiting time') },
+  { value: 'staff', label: (l: Language) => bilingual(l, 'طاقم العيادة', 'Staff') },
+  { value: 'doctor_communication', label: (l: Language) => bilingual(l, 'تواصل الطبيب', 'Doctor communication') },
+  { value: 'facilities', label: (l: Language) => bilingual(l, 'تجهيزات العيادة', 'Facilities') },
+  { value: 'pricing', label: (l: Language) => bilingual(l, 'الأسعار', 'Pricing') },
+  { value: 'cleanliness', label: (l: Language) => bilingual(l, 'النظافة', 'Cleanliness') },
+  { value: 'other', label: (l: Language) => bilingual(l, 'أخرى', 'Other') },
+] as const;
+
+const INVOLVED_PARTIES = [
+  { value: 'doctor', label: (l: Language) => bilingual(l, 'الطبيب', 'The doctor') },
+  { value: 'staff', label: (l: Language) => bilingual(l, 'طاقم العيادة', 'A staff member') },
+  { value: 'reception', label: (l: Language) => bilingual(l, 'الاستقبال', 'Reception') },
+  { value: 'facilities', label: (l: Language) => bilingual(l, 'تجهيزات العيادة', 'The facilities') },
+  { value: 'other', label: (l: Language) => bilingual(l, 'أخرى', 'Other') },
+] as const;
+
+const MIN_PROBLEM_DESCRIPTION_LENGTH = 20;
+const MAX_BRANCH_TEXT_LENGTH = 1000;
+
+/** The client-side twin of the server's text cleanup (issue #161): trim
+ *  and strip control characters, so the 20-character minimum is judged on
+ *  exactly what the server will clean and store. */
+const stripBranchText = (raw: string) =>
+  [...raw].filter((ch) => {
+    const code = ch.charCodeAt(0);
+    return code > 31 && code !== 127;
+  }).join('').trim();
 
 const feedbackErrorMessage = (code: string, language: Language): string => {
   switch (code) {
@@ -149,6 +194,18 @@ const feedbackErrorMessage = (code: string, language: Language): string => {
       return bilingual(language, 'يرجى الإجابة عن سؤال التوصية.', 'Please answer the recommendation question.');
     case 'invalid_contact_requested':
       return bilingual(language, 'يرجى تحديد ما إذا كنت ترغب في أن نتصل بك.', 'Please choose whether you would like us to contact you.');
+    case 'invalid_improvement_areas':
+      return bilingual(language, 'يرجى اختيار مجال أو مجالات التحسين.', 'Please choose at least one area to improve.');
+    case 'invalid_problem_categories':
+      return bilingual(language, 'يرجى اختيار فئة أو فئات المشكلة.', 'Please choose at least one problem category.');
+    case 'invalid_involved_party':
+      return bilingual(language, 'يرجى تحديد الطرف المعني بالمشكلة.', 'Please choose who was involved in the problem.');
+    case 'invalid_problem_description':
+      return bilingual(language, `يرجى وصف المشكلة في ${MIN_PROBLEM_DESCRIPTION_LENGTH} حرفًا على الأقل.`, `Please describe the problem in at least ${MIN_PROBLEM_DESCRIPTION_LENGTH} characters.`);
+    case 'invalid_liked_most':
+    case 'invalid_improvement_text':
+    case 'invalid_involved_name':
+      return bilingual(language, 'النص طويل جدًا (الحد ١٠٠٠ حرف).', 'The text is too long (1000 characters max).');
     case 'consent_required':
       return bilingual(language, 'يجب الموافقة على استخدام بياناتك قبل الإرسال.', 'Your consent is required before submitting.');
     case 'unknown_field':
@@ -189,6 +246,16 @@ export default function Feedback() {
     contact_requested: null,
   });
   const [freeText, setFreeText] = useState('');
+  // The rating-conditional branch answers (issue #161): only the active
+  // rating branch's state is ever filled; switching the rating clears the
+  // previous branch's answers entirely.
+  const [likedMost, setLikedMost] = useState('');
+  const [improvementAreas, setImprovementAreas] = useState<string[]>([]);
+  const [improvementText, setImprovementText] = useState('');
+  const [problemCategories, setProblemCategories] = useState<string[]>([]);
+  const [involvedParty, setInvolvedParty] = useState('');
+  const [involvedName, setInvolvedName] = useState('');
+  const [problemDescription, setProblemDescription] = useState('');
   // The question the last failure named (per-question server codes), so
   // the offending select is highlighted instead of only the banner.
   const [missingAnswer, setMissingAnswer] = useState('');
@@ -240,6 +307,13 @@ export default function Feedback() {
       contact_requested: null,
     });
     setFreeText('');
+    setLikedMost('');
+    setImprovementAreas([]);
+    setImprovementText('');
+    setProblemCategories([]);
+    setInvolvedParty('');
+    setInvolvedName('');
+    setProblemDescription('');
     setMissingAnswer('');
     setRating(0);
     setConsented(false);
@@ -260,6 +334,99 @@ export default function Feedback() {
   const contactRequestedBoolean = answers.contact_requested === 'yes'
     ? true
     : answers.contact_requested === 'no' ? false : null;
+
+  // Changing the rating swaps the conditional branch (issue #161) and
+  // clears the previous branch's answers immediately.
+  const changeRating = (value: number) => {
+    if (value === rating) return;
+    setRating(value);
+    setLikedMost('');
+    setImprovementAreas([]);
+    setImprovementText('');
+    setProblemCategories([]);
+    setInvolvedParty('');
+    setInvolvedName('');
+    setProblemDescription('');
+    setMissingAnswer('');
+  };
+
+  // The selected visit doctor's display name (issue #161): the negative
+  // branch's involved-party prefill for `doctor`.
+  const visitDoctor = (catalog?.doctors ?? []).find((doctor) => doctor.slug === doctorSlug);
+  const visitDoctorName = visitDoctor
+    ? bilingual(language, visitDoctor.name_ar, visitDoctor.name_en)
+    : '';
+  const visitService = (catalog?.services ?? []).find((service) => service.slug === serviceSlug);
+  const visitServiceName = visitService
+    ? bilingual(language, visitService.name_ar, visitService.name_en)
+    : '';
+
+  const toggleArea = (list: string[], value: string, setter: (next: string[]) => void) => {
+    setter(list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
+  };
+
+  // The review step (issue #161): every collected answer, rendered in the
+  // selected language right before the consent and submit controls.
+  const reviewRows: Array<{ label: string; value: string }> = [
+    { label: bilingual(language, 'الاسم', 'Name'), value: name.trim() },
+    { label: bilingual(language, 'رقم الموبايل', 'Mobile number'), value: phone.trim() },
+    ...(email.trim() ? [{ label: bilingual(language, 'البريد الإلكتروني', 'E-mail'), value: email.trim() }] : []),
+    { label: bilingual(language, 'الخدمة', 'Service'), value: visitServiceName },
+    { label: bilingual(language, 'الطبيب', 'Doctor'), value: visitDoctorName },
+    { label: bilingual(language, 'تاريخ الزيارة', 'Visit date'), value: visitDate },
+    { label: bilingual(language, 'التقييم العام', 'Overall rating'), value: `${rating} / 5` },
+    ...BASE_QUESTIONS.map((question) => ({
+      label: question.label(language),
+      value: question.options.find((option) => option.value === (answers[question.id] ?? ''))?.label(language)
+        ?? bilingual(language, 'لم يجب بعد', 'Not answered yet'),
+    })),
+    ...(rating >= 4 && likedMost.trim()
+      ? [{ label: bilingual(language, 'ما أكثر ما أعجبك', 'What you liked most'), value: likedMost.trim() }]
+      : []),
+    ...(rating === 3
+      ? [
+          {
+            label: bilingual(language, 'مجالات التحسين', 'Areas to improve'),
+            value: improvementAreas
+              .map((value) => AREA_OPTIONS.find((option) => option.value === value)?.label(language) ?? value)
+              .join(bilingual(language, '، ', ', ')) || bilingual(language, 'لم تختر بعد', 'Not chosen yet'),
+          },
+          ...(improvementText.trim()
+            ? [{ label: bilingual(language, 'توضيح التحسين', 'Improvement detail'), value: improvementText.trim() }]
+            : []),
+        ]
+      : []),
+    ...(rating >= 1 && rating <= 2
+      ? [
+          {
+            label: bilingual(language, 'فئات المشكلة', 'Problem categories'),
+            value: problemCategories
+              .map((value) => AREA_OPTIONS.find((option) => option.value === value)?.label(language) ?? value)
+              .join(bilingual(language, '، ', ', ')) || bilingual(language, 'لم تختر بعد', 'Not chosen yet'),
+          },
+          {
+            label: bilingual(language, 'الطرف المعني', 'Involved party'),
+            value: INVOLVED_PARTIES.find((party) => party.value === involvedParty)?.label(language)
+              ?? bilingual(language, 'لم تختر بعد', 'Not chosen yet'),
+          },
+          ...((involvedParty === 'doctor' && visitDoctorName)
+            || (involvedParty === 'staff' && involvedName.trim())
+            || (involvedParty === 'reception' && involvedName.trim())
+            ? [{
+                label: bilingual(language, 'اسم/دور الطرف المعني', 'Involved person name/role'),
+                value: involvedParty === 'doctor' ? visitDoctorName : involvedName.trim(),
+              }]
+            : []),
+          {
+            label: bilingual(language, 'وصف المشكلة', 'Problem description'),
+            value: problemDescription.trim() || bilingual(language, 'لم تكتب بعد', 'Not written yet'),
+          },
+        ]
+      : []),
+    ...(freeText.trim()
+      ? [{ label: bilingual(language, 'تعليقات إضافية', 'Additional comments'), value: freeText.trim() }]
+      : []),
+  ];
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -299,6 +466,47 @@ export default function Feedback() {
       return;
     }
 
+    // The rating-conditional branch (issue #161): requiredness per active
+    // branch, and inactive-branch answers omitted from the payload.
+    const branchAnswers: Partial<FeedbackBranchAnswers> = {};
+    if (rating >= 4) {
+      if (likedMost.trim()) branchAnswers.liked_most = likedMost;
+    } else if (rating === 3) {
+      if (improvementAreas.length === 0) {
+        setMissingAnswer('improvement_areas');
+        setError(feedbackErrorMessage('invalid_improvement_areas', language));
+        return;
+      }
+      branchAnswers.improvement_areas = improvementAreas;
+      if (improvementText.trim()) branchAnswers.improvement_text = improvementText;
+    } else {
+      if (problemCategories.length === 0) {
+        setMissingAnswer('problem_categories');
+        setError(feedbackErrorMessage('invalid_problem_categories', language));
+        return;
+      }
+      if (!involvedParty) {
+        setMissingAnswer('involved_party');
+        setError(feedbackErrorMessage('invalid_involved_party', language));
+        return;
+      }
+      // The doctor party carries the pre-filled visit doctor's name; the
+      // staff/reception party carries the optional name-or-role field.
+      const involvedNameValue = involvedParty === 'doctor'
+        ? visitDoctorName
+        : involvedName;
+      const description = stripBranchText(problemDescription);
+      if (description.length < MIN_PROBLEM_DESCRIPTION_LENGTH) {
+        setMissingAnswer('problem_description');
+        setError(feedbackErrorMessage('invalid_problem_description', language));
+        return;
+      }
+      branchAnswers.problem_categories = problemCategories;
+      branchAnswers.involved_party = involvedParty;
+      if (involvedNameValue.trim()) branchAnswers.involved_name = involvedNameValue;
+      branchAnswers.problem_description = description;
+    }
+
     // The required-checks loop above guarantees the five string answers;
     // the casts make that guarantee visible to the type checker.
     const baseAnswers = {
@@ -322,7 +530,7 @@ export default function Feedback() {
         serviceSlug,
         doctorSlug,
         visitDate,
-        answers: baseAnswers,
+        answers: { ...baseAnswers, ...branchAnswers },
         freeText: freeText.trim() ? freeText : undefined,
         rating,
         consented: true,
@@ -570,7 +778,7 @@ export default function Feedback() {
                       name="overall-rating"
                       value={value}
                       checked={rating === value}
-                      onChange={() => setRating(value)}
+                      onChange={() => changeRating(value)}
                       className="sr-only peer"
                       aria-label={`${value} ${bilingual(language, 'من', 'of')} 5`}
                     />
@@ -639,6 +847,186 @@ export default function Feedback() {
               );
             })}
 
+            {/* The rating-conditional branch (issue #161): only the active
+                rating branch's questions render, in both languages; a
+                rating change clears the previous branch's answers. */}
+            {rating >= 4 && (
+              <div>
+                <label htmlFor="feedback-liked_most" className="block text-sm font-medium text-neutral-700 mb-2">
+                  {bilingual(language, 'ما أكثر ما أعجبك في زيارتك؟', 'What did you like most about your visit?')}
+                  <span className="text-neutral-400"> ({bilingual(language, 'اختياري', 'optional')})</span>
+                </label>
+                <textarea
+                  id="feedback-liked_most"
+                  rows={3}
+                  maxLength={MAX_BRANCH_TEXT_LENGTH}
+                  value={likedMost}
+                  onChange={(e) => setLikedMost(e.target.value)}
+                  className="input-field resize-y"
+                  placeholder={bilingual(language, 'مثال: تعامل الطبيب ووضوح الشرح', 'e.g. the doctor’s manner and clear explanation')}
+                />
+              </div>
+            )}
+
+            {rating === 3 && (
+              <>
+                <fieldset>
+                  <legend className="block text-sm font-medium text-neutral-700 mb-2">
+                    {bilingual(language, 'ما مجالات التحسين؟ (يمكن اختيار أكثر من مجال)', 'Which areas could improve? (choose any)')} <span className="text-red-500">*</span>
+                  </legend>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="group" aria-describedby="feedback-improvement-areas-hint">
+                    {AREA_OPTIONS.map((option) => (
+                      <label key={option.value} className="flex items-center gap-2 text-sm text-neutral-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={improvementAreas.includes(option.value)}
+                          onChange={() => {
+                            toggleArea(improvementAreas, option.value, setImprovementAreas);
+                            setMissingAnswer('');
+                          }}
+                          className="h-4 w-4 shrink-0 accent-primary-600"
+                        />
+                        {option.label(language)}
+                      </label>
+                    ))}
+                  </div>
+                  {missingAnswer === 'improvement_areas' && (
+                    <p className="mt-2 text-xs text-red-600" role="alert">
+                      {feedbackErrorMessage('invalid_improvement_areas', language)}
+                    </p>
+                  )}
+                </fieldset>
+                <div>
+                  <label htmlFor="feedback-improvement_text" className="block text-sm font-medium text-neutral-700 mb-2">
+                    {bilingual(language, 'هل تريد التوضيح أكثر؟', 'Would you like to elaborate?')}
+                    <span className="text-neutral-400"> ({bilingual(language, 'اختياري', 'optional')})</span>
+                  </label>
+                  <textarea
+                    id="feedback-improvement_text"
+                    rows={3}
+                    maxLength={MAX_BRANCH_TEXT_LENGTH}
+                    value={improvementText}
+                    onChange={(e) => setImprovementText(e.target.value)}
+                    className="input-field resize-y"
+                    placeholder={bilingual(language, 'ما الذي يمكن تحسينه؟', 'What could be better?')}
+                  />
+                </div>
+              </>
+            )}
+
+            {rating >= 1 && rating <= 2 && (
+              <>
+                <fieldset>
+                  <legend className="block text-sm font-medium text-neutral-700 mb-2">
+                    {bilingual(language, 'ما فئات المشكلة؟ (يمكن اختيار أكثر من فئة)', 'What were the problem categories? (choose any)')} <span className="text-red-500">*</span>
+                  </legend>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="group">
+                    {AREA_OPTIONS.map((option) => (
+                      <label key={option.value} className="flex items-center gap-2 text-sm text-neutral-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={problemCategories.includes(option.value)}
+                          onChange={() => {
+                            toggleArea(problemCategories, option.value, setProblemCategories);
+                            setMissingAnswer('');
+                          }}
+                          className="h-4 w-4 shrink-0 accent-primary-600"
+                        />
+                        {option.label(language)}
+                      </label>
+                    ))}
+                  </div>
+                  {missingAnswer === 'problem_categories' && (
+                    <p className="mt-2 text-xs text-red-600" role="alert">
+                      {feedbackErrorMessage('invalid_problem_categories', language)}
+                    </p>
+                  )}
+                </fieldset>
+
+                <div>
+                  <label htmlFor="feedback-involved_party" className="block text-sm font-medium text-neutral-700 mb-2">
+                    {bilingual(language, 'من كان معنيًا بالمشكلة؟', 'Who was involved in the problem?')} <span className="text-red-500">*</span>
+                  </label>
+                  <select
+                    id="feedback-involved_party"
+                    required
+                    value={involvedParty}
+                    onChange={(e) => {
+                      setInvolvedParty(e.target.value);
+                      setMissingAnswer('');
+                    }}
+                    className={`input-field ${missingAnswer === 'involved_party' ? 'border-red-400 focus:border-red-500' : ''}`}
+                    aria-invalid={missingAnswer === 'involved_party' || undefined}
+                  >
+                    <option value="">
+                      {bilingual(language, 'اختر الطرف المعني', 'Choose the involved party')}
+                    </option>
+                    {INVOLVED_PARTIES.map((party) => (
+                      <option key={party.value} value={party.value}>
+                        {party.label(language)}
+                      </option>
+                    ))}
+                  </select>
+                  {involvedParty === 'doctor' && (
+                    <p className="mt-2 text-xs text-neutral-500">
+                      {bilingual(language, `الطبيب المعني: ${visitDoctorName || '—'}`, `Involved doctor: ${visitDoctorName || '—'}`)}
+                    </p>
+                  )}
+                  {(involvedParty === 'staff' || involvedParty === 'reception') && (
+                    <div className="mt-3">
+                      <label htmlFor="feedback-involved_name" className="block text-sm font-medium text-neutral-700 mb-2">
+                        {bilingual(language, 'الاسم أو الدور (إن تذكرته)', 'Name or role (if you remember it)')}
+                        <span className="text-neutral-400"> ({bilingual(language, 'اختياري', 'optional')})</span>
+                      </label>
+                      <input
+                        id="feedback-involved_name"
+                        type="text"
+                        maxLength={MAX_BRANCH_TEXT_LENGTH}
+                        value={involvedName}
+                        onChange={(e) => setInvolvedName(e.target.value)}
+                        className="input-field"
+                        placeholder={bilingual(language, 'مثال: موظفة الاستقبال سارة', 'e.g. Sarah at reception')}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label htmlFor="feedback-problem_description" className="block text-sm font-medium text-neutral-700 mb-2">
+                    {bilingual(language, 'صف المشكلة', 'Describe the problem')} <span className="text-red-500">*</span>
+                  </label>
+                  <textarea
+                    id="feedback-problem_description"
+                    rows={4}
+                    maxLength={MAX_BRANCH_TEXT_LENGTH}
+                    value={problemDescription}
+                    onChange={(e) => {
+                      setProblemDescription(e.target.value);
+                      setMissingAnswer('');
+                    }}
+                    className={`input-field resize-y ${missingAnswer === 'problem_description' ? 'border-red-400 focus:border-red-500' : ''}`}
+                    aria-invalid={missingAnswer === 'problem_description' || undefined}
+                    placeholder={bilingual(language, 'ما الذي حدث بالتحديد؟', 'What exactly happened?')}
+                    required
+                  />
+                  <p className="mt-1 text-xs text-neutral-500" aria-live="polite">
+                    {stripBranchText(problemDescription).length < MIN_PROBLEM_DESCRIPTION_LENGTH
+                      ? bilingual(
+                          language,
+                          `${MIN_PROBLEM_DESCRIPTION_LENGTH - stripBranchText(problemDescription).length} حرفًا على الأقل متبقي.`,
+                          `${MIN_PROBLEM_DESCRIPTION_LENGTH - stripBranchText(problemDescription).length} more characters needed.`,
+                        )
+                      : bilingual(language, 'شكرًا، الوصف كافٍ.', 'Thank you, the description is long enough.')}
+                  </p>
+                  {missingAnswer === 'problem_description' && (
+                    <p className="mt-2 text-xs text-red-600" role="alert">
+                      {feedbackErrorMessage('invalid_problem_description', language)}
+                    </p>
+                  )}
+                </div>
+              </>
+            )}
+
             {/* Optional additional comments (issue #160): 1000-character
                 cap with a live counter. */}
             <div>
@@ -659,6 +1047,22 @@ export default function Feedback() {
                 {freeText.length} / {MAX_FREE_TEXT_LENGTH}
               </p>
             </div>
+
+            {/* The review step (issue #161): every collected answer, in the
+                selected language, before the consent and submit controls. */}
+            <section aria-labelledby="feedback-review-heading" className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 sm:p-5">
+              <h3 id="feedback-review-heading" className="text-sm font-semibold text-neutral-800 mb-3">
+                {bilingual(language, 'راجع إجاباتك قبل الإرسال', 'Review your answers before submitting')}
+              </h3>
+              <dl className="space-y-2">
+                {reviewRows.map((row, index) => (
+                  <div key={`${row.label}-${index}`} className="grid grid-cols-1 sm:grid-cols-3 gap-1 sm:gap-3">
+                    <dt className="text-sm text-neutral-500 sm:text-left rtl:sm:text-right">{row.label}</dt>
+                    <dd className="text-sm text-neutral-800 sm:col-span-2 whitespace-pre-wrap break-words">{row.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
 
             {/* Honeypot (issue #158): invisible to humans, irresistible to
                 bots. Off-screen, no label text, never focusable; a filled

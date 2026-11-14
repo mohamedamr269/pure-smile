@@ -19,6 +19,23 @@ export type FeedbackAnswers = {
   contact_requested: boolean;
 };
 
+/** The rating-conditional branch answers (issue #161): only the ACTIVE
+ *  rating branch's keys are ever present — switching the rating omits the
+ *  previous branch's answers from the payload entirely. */
+export type FeedbackBranchAnswers = {
+  /** Rating 4-5: the optional "what did you like most" free text. */
+  liked_most?: string;
+  /** Rating 3: required multi-select + optional improvement text. */
+  improvement_areas?: string[];
+  improvement_text?: string;
+  /** Rating 1-2: required multi-select, involved party, optional
+   *  name-or-role, and the required 20-character-minimum description. */
+  problem_categories?: string[];
+  involved_party?: string;
+  involved_name?: string;
+  problem_description?: string;
+};
+
 export type FeedbackSubmissionInput = {
   /** Client-generated idempotency token: a retry reuses it, so a
    *  double-click or network retry inserts exactly one row. */
@@ -33,7 +50,7 @@ export type FeedbackSubmissionInput = {
   doctorSlug: string;
   visitDate: string;
   /** The six required base answers (issue #160), stable IDs and values. */
-  answers: FeedbackAnswers;
+  answers: FeedbackAnswers & FeedbackBranchAnswers;
   /** The optional additional comments (issue #160), capped at 1000. */
   freeText?: string;
   rating: number;
