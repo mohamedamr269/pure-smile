@@ -665,7 +665,7 @@ export default function Feedback() {
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
                 className="input-field text-left rtl:text-right"
-                placeholder={bilingual(language, '01001234567 أو +201001234567', '01001234567 or +201001234567')}
+                placeholder={bilingual(language, 'مثال: 0100 123 4567', 'e.g. 0100 123 4567')}
               />
               <p className="mt-2 text-xs text-neutral-500">
                 {bilingual(language, 'رقم موبايل مصري (بالصيغة المحلية أو الدولية).', 'An Egyptian mobile number (local or international format).')}
