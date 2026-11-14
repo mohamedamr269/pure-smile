@@ -21,6 +21,7 @@ const { makeHandler, normalizeEgyptianPhone } = await import(
 const ENV = {
   SUPABASE_URL: 'https://test-project.supabase.co',
   SUPABASE_ANON_KEY: 'test-anon-key',
+  SUPABASE_SERVICE_ROLE_KEY: 'test-service-key',
 };
 const BASE = 'https://edge.public.invalid/feedback-submissions';
 
@@ -49,8 +50,15 @@ const mockFetch = (routes) => {
 };
 
 const submitFeedbackRoutes = (verdict) => [
+  ['/rpc/check_public_api_rate_limit', () => ({ status: 200, body: { allowed: true, limit: 5, remaining: 4 } })],
   ['/rpc/submit_feedback', () => ({ status: 200, body: verdict })],
 ];
+
+/** Gateway headers of an ordinary human submission (issue #158): the
+ *  limiter keys on the forwarded IP, so every acceptance-path test carries
+ *  one. Use a DISTINCT value per acceptance test when the limiter's
+ *  per-IP budget could otherwise interfere. */
+const HUMAN_HEADERS = () => ({ 'x-forwarded-for': `203.0.113.${1 + Math.floor(Math.random() * 200)}` });
 
 /** A complete, valid submission; each rejection test bends one field.
  *  The visit date is deliberately far in the past so it stays valid
@@ -77,17 +85,17 @@ const validBody = () => ({
   consented: true,
 });
 
-const postFeedback = async (fetchImpl, body, env = ENV) => {
+const postFeedback = async (fetchImpl, body, env = ENV, headers = {}) => {
   const handler = makeHandler({ env, fetchImpl });
   const res = await handler(
     new Request(BASE, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body),
     }),
   );
   const responseBody = await res.json().catch(() => null);
-  return { status: res.status, body: responseBody };
+  return { status: res.status, body: responseBody, res };
 };
 
 describe('feedback submission boundary (Node 22, mocked HTTP)', () => {
@@ -247,7 +255,7 @@ describe('feedback submission boundary (Node 22, mocked HTTP)', () => {
       patient_name: '  محمد\u0007 أحمد ',
       patient_phone: '+20 100 123 4567',
       patient_email: 'patient@example.com',
-    });
+    }, ENV, { 'x-forwarded-for': '203.0.113.9' });
     assert.equal(status, 200);
     assert.deepEqual(body, {
       ok: true,
@@ -255,8 +263,14 @@ describe('feedback submission boundary (Node 22, mocked HTTP)', () => {
       data: { feedback_code: 'FB-2026-K7QM2X4P', duplicate: false },
     });
 
-    assert.equal(fetchImpl.calls.length, 1, 'exactly one storage call');
-    const call = fetchImpl.calls[0];
+    assert.equal(fetchImpl.calls.length, 2, 'one limiter call + one storage call');
+    const limiter = fetchImpl.calls[0];
+    assert.ok(limiter.url.includes('/rpc/check_public_api_rate_limit'), limiter.url);
+    assert.equal(limiter.headers.apikey, ENV.SUPABASE_SERVICE_ROLE_KEY, 'the limiter runs under the service role');
+    assert.equal(limiter.body.p_limit, 5, 'default: five submissions');
+    assert.equal(limiter.body.p_window_seconds, 600, 'default: per ten minutes');
+    assert.match(limiter.body.p_client_key, /^[0-9a-f]{64}$/, 'the client key is a pre-hashed SHA-256');
+    const call = fetchImpl.calls[1];
     assert.ok(call.url.includes('/rpc/submit_feedback'), call.url);
     assert.equal(call.headers.authorization, `Bearer ${ENV.SUPABASE_ANON_KEY}`);
     assert.equal(call.headers.apikey, ENV.SUPABASE_ANON_KEY);
@@ -287,16 +301,16 @@ describe('feedback submission boundary (Node 22, mocked HTTP)', () => {
     const fetchImpl = mockFetch(
       submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
     );
-    await postFeedback(fetchImpl, validBody());
-    assert.equal(fetchImpl.calls[0].body.p_patient_email, null);
+    await postFeedback(fetchImpl, validBody(), ENV, HUMAN_HEADERS());
+    assert.equal(fetchImpl.calls[1].body.p_patient_email, null);
   });
 
   test('idempotent retry: the same submission token replays the committed answer', async () => {
     const fetchImpl = mockFetch(
       submitFeedbackRoutes({ ok: true, code: null, duplicate: true, feedback_code: 'FB-2026-K7QM2X4P' }),
     );
-    const first = await postFeedback(fetchImpl, validBody());
-    const retry = await postFeedback(fetchImpl, validBody());
+    const first = await postFeedback(fetchImpl, validBody(), ENV, HUMAN_HEADERS());
+    const retry = await postFeedback(fetchImpl, validBody(), ENV, HUMAN_HEADERS());
     assert.equal(first.status, 200);
     assert.equal(retry.status, 200);
     assert.equal(first.body.data.feedback_code, retry.body.data.feedback_code);
@@ -305,19 +319,22 @@ describe('feedback submission boundary (Node 22, mocked HTTP)', () => {
 
   test('an RPC refusal is surfaced with its safe verdict code and never a success', async () => {
     const fetchImpl = mockFetch(submitFeedbackRoutes({ ok: false, code: 'consent_required' }));
-    const { status, body } = await postFeedback(fetchImpl, validBody());
+    const { status, body } = await postFeedback(fetchImpl, validBody(), ENV, HUMAN_HEADERS());
     assert.equal(status, 400);
     assert.equal(body.code, 'consent_required');
   });
 
   test('a data-layer failure answers 503 unavailable — never a raw error echo', async () => {
     const failingFetch = async () => { throw new Error('connection refused'); };
-    const { status, body } = await postFeedback(failingFetch, validBody());
+    const { status, body } = await postFeedback(failingFetch, validBody(), ENV, HUMAN_HEADERS());
     assert.equal(status, 503);
     assert.equal(body.code, 'unavailable');
 
-    const http500 = mockFetch([['/rpc/submit_feedback', () => ({ status: 500, body: { message: 'boom' } })]]);
-    const res = await postFeedback(http500, validBody());
+    const http500 = mockFetch([
+      ['/rpc/check_public_api_rate_limit', () => ({ status: 200, body: { allowed: true, limit: 5, remaining: 4 } })],
+      ['/rpc/submit_feedback', () => ({ status: 500, body: { message: 'boom' } })],
+    ]);
+    const res = await postFeedback(http500, validBody(), ENV, HUMAN_HEADERS());
     assert.equal(res.status, 503);
     assert.equal(res.body.code, 'unavailable');
   });
@@ -326,9 +343,10 @@ describe('feedback submission boundary (Node 22, mocked HTTP)', () => {
     // The storage trigger raises check_violation with the verdict message;
     // PostgREST wraps it as a 400 carrying that message.
     const fetchImpl = mockFetch([
+      ['/rpc/check_public_api_rate_limit', () => ({ status: 200, body: { allowed: true, limit: 5, remaining: 4 } })],
       ['/rpc/submit_feedback', () => ({ status: 400, body: { code: 'check_violation', message: 'invalid_phone' } })],
     ]);
-    const { status, body } = await postFeedback(fetchImpl, validBody());
+    const { status, body } = await postFeedback(fetchImpl, validBody(), ENV, HUMAN_HEADERS());
     assert.equal(status, 400);
     assert.equal(body.code, 'invalid_phone');
   });
@@ -336,10 +354,10 @@ describe('feedback submission boundary (Node 22, mocked HTTP)', () => {
   test('a malformed RPC answer is a refusal, not a success', async () => {
     for (const verdict of [null, {}, { ok: true }, { ok: true, feedback_code: 'garbage' }]) {
       const fetchImpl = mockFetch(submitFeedbackRoutes(verdict));
-      const { status, body } = await postFeedback(fetchImpl, validBody());
+      const { status, body } = await postFeedback(fetchImpl, validBody(), ENV, HUMAN_HEADERS());
       assert.ok(status >= 400, JSON.stringify(verdict));
       assert.notEqual(body.ok, true);
-      assert.equal(fetchImpl.calls.length, 1);
+      assert.equal(fetchImpl.calls.length, 2, 'limiter + storage, no third call');
     }
   });
 });
@@ -352,7 +370,7 @@ describe('visit details validation (issue #159, mocked HTTP)', () => {
     const res = await handler(
       new Request(BASE, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...HUMAN_HEADERS() },
         body: JSON.stringify(body),
       }),
     );
@@ -368,10 +386,10 @@ describe('visit details validation (issue #159, mocked HTTP)', () => {
     );
     const { status } = await postWithToday(fetchImpl, validBody(), '2026-11-13');
     assert.equal(status, 200);
-    assert.equal(fetchImpl.calls.length, 1);
-    assert.equal(fetchImpl.calls[0].body.p_service_slug, 'teeth-cleaning');
-    assert.equal(fetchImpl.calls[0].body.p_doctor_slug, 'dr-hany');
-    assert.equal(fetchImpl.calls[0].body.p_visit_date, '2026-01-15');
+    assert.equal(fetchImpl.calls.length, 2);
+    assert.equal(fetchImpl.calls[1].body.p_service_slug, 'teeth-cleaning');
+    assert.equal(fetchImpl.calls[1].body.p_doctor_slug, 'dr-hany');
+    assert.equal(fetchImpl.calls[1].body.p_visit_date, '2026-01-15');
   });
 
   test('a missing, empty, or malformed service slug is rejected with invalid_service', async () => {
@@ -480,10 +498,10 @@ describe('base questions and free text (issue #160, mocked HTTP)', () => {
       ...validBody(),
       answers: { ...validAnswers(), contact_requested: true },
       free_text: '  خدمة ممتازة\u0007 بشكل عام  ',
-    });
+    }, ENV, HUMAN_HEADERS());
     assert.equal(status, 200);
-    assert.equal(fetchImpl.calls.length, 1);
-    assert.deepEqual(fetchImpl.calls[0].body.p_answers, {
+    assert.equal(fetchImpl.calls.length, 2);
+    assert.deepEqual(fetchImpl.calls[1].body.p_answers, {
       staff_satisfaction: 'satisfied',
       waiting_time: 'average',
       cleanliness: 'good',
@@ -491,7 +509,7 @@ describe('base questions and free text (issue #160, mocked HTTP)', () => {
       recommend: 'definitely',
       contact_requested: true,
     });
-    assert.equal(fetchImpl.calls[0].body.p_free_text, 'خدمة ممتازة بشكل عام'); // trimmed, control char gone
+    assert.equal(fetchImpl.calls[1].body.p_free_text, 'خدمة ممتازة بشكل عام'); // trimmed, control char gone
   });
 
   test('an empty or absent free text is passed as null — the comments step is optional', async () => {
@@ -502,9 +520,9 @@ describe('base questions and free text (issue #160, mocked HTTP)', () => {
       const body = validBody();
       if (free_text === undefined) delete body.free_text;
       else body.free_text = free_text;
-      const { status } = await postFeedback(fetchImpl, body);
+      const { status } = await postFeedback(fetchImpl, body, ENV, HUMAN_HEADERS());
       assert.equal(status, 200, JSON.stringify(free_text));
-      assert.equal(fetchImpl.calls[0].body.p_free_text, null);
+      assert.equal(fetchImpl.calls[1].body.p_free_text, null);
     }
   });
 
@@ -591,17 +609,148 @@ describe('base questions and free text (issue #160, mocked HTTP)', () => {
     const { status } = await postFeedback(fetchImpl, {
       ...validBody(),
       free_text: 'line\u0007broken\u001ftext',
-    });
+    }, ENV, HUMAN_HEADERS());
     assert.equal(status, 200);
-    assert.equal(fetchImpl.calls[0].body.p_free_text, 'linebrokentext');
+    assert.equal(fetchImpl.calls[1].body.p_free_text, 'linebrokentext');
   });
 
   test('an RPC answers/free-text refusal is surfaced with its safe verdict code', async () => {
     for (const code of ['invalid_answers', 'invalid_free_text', 'invalid_staff_satisfaction', 'invalid_recommend']) {
       const fetchImpl = mockFetch(submitFeedbackRoutes({ ok: false, code }));
-      const { status, body } = await postFeedback(fetchImpl, validBody());
+      const { status, body } = await postFeedback(fetchImpl, validBody(), ENV, HUMAN_HEADERS());
       assert.equal(status, 400, code);
       assert.equal(body.code, code);
     }
+  });
+});
+
+describe('spam hardening: per-IP rate limit and honeypot (issue #158, mocked HTTP)', () => {
+  /** Every accepted submission in these tests carries a gateway IP so the
+   *  limiter's client key is deterministic. */
+  const withIp = { 'x-forwarded-for': '203.0.113.7' };
+
+  test('the honeypot answers a silent success and never calls the database', async () => {
+    for (const website of ['http://spam.example', '   ', 'buy-now']) {
+      const fetchImpl = mockFetch([]);
+      const { status, body } = await postFeedback(
+        fetchImpl,
+        { ...validBody(), website },
+        ENV,
+        withIp,
+      );
+      assert.equal(status, 200, JSON.stringify(website));
+      assert.deepEqual(body, {
+        ok: true,
+        code: null,
+        data: { feedback_code: null, duplicate: false },
+      });
+      assert.equal(fetchImpl.calls.length, 0, 'no limiter and no storage call for a bot');
+    }
+  });
+
+  test('a honeypot hit is classified before rate limiting: even the limiter is not called', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/check_public_api_rate_limit', () => ({ status: 200, body: { allowed: false, limit: 5, remaining: 0 } })],
+    ]);
+    await postFeedback(fetchImpl, { ...validBody(), website: 'spam' }, ENV, withIp);
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
+  test('an empty or absent honeypot field is a normal human submission', async () => {
+    for (const website of [undefined, '', null]) {
+      const fetchImpl = mockFetch(
+        submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+      );
+      const body = validBody();
+      if (website === undefined) delete body.website;
+      else body.website = website;
+      const { status } = await postFeedback(fetchImpl, body, ENV, withIp);
+      assert.equal(status, 200, JSON.stringify(website));
+      assert.equal(fetchImpl.calls.length, 2, 'limiter + storage');
+    }
+  });
+
+  test('a refused limiter verdict is a 429 with retry-after and no storage call', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/check_public_api_rate_limit', () => ({ status: 200, body: { allowed: false, limit: 5, remaining: 0 } })],
+    ]);
+    const { status, body, res } = await postFeedback(fetchImpl, validBody(), ENV, withIp);
+    assert.equal(status, 429);
+    assert.equal(body.code, 'too_many_requests');
+    assert.equal(fetchImpl.calls.length, 1, 'no storage call after the refusal');
+    assert.match(res.headers.get('retry-after') ?? '', /^\d+$/, 'a numeric retry-after header');
+    assert.equal(body.retry_after_seconds > 0, true);
+  });
+
+  test('the limiter client key is the SHA-256 of the forwarded IP and the scope salt', async () => {
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    await postFeedback(fetchImpl, validBody(), ENV, withIp);
+    const limiter = fetchImpl.calls[0];
+    const expected = await (async () => {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('203.0.113.7\nfeedback-submissions'));
+      return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    })();
+    assert.equal(limiter.body.p_client_key, expected);
+    assert.equal(limiter.body.p_limit, 5);
+    assert.equal(limiter.body.p_window_seconds, 600);
+  });
+
+  test('a blank forwarded IP cannot share one unbounded bucket', async () => {
+    for (const headers of [{}, { 'x-forwarded-for': '' }, { 'x-forwarded-for': '   ' }]) {
+      const fetchImpl = mockFetch([]);
+      const { status, body } = await postFeedback(fetchImpl, validBody(), ENV, headers);
+      assert.equal(status, 400, JSON.stringify(headers));
+      assert.equal(body.code, 'invalid_client');
+      assert.equal(fetchImpl.calls.length, 0);
+    }
+  });
+
+  test('a limiter RPC failure is a safe 503 with no storage call', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/check_public_api_rate_limit', () => { throw new Error('limiter down'); }],
+    ]);
+    const { status, body } = await postFeedback(fetchImpl, validBody(), ENV, withIp);
+    assert.equal(status, 503);
+    assert.equal(body.code, 'unavailable');
+    assert.equal(fetchImpl.calls.length, 1, 'the storage seam is never reached');
+  });
+
+  test('a non-ok limiter HTTP status is also a safe 503', async () => {
+    const fetchImpl = mockFetch([
+      ['/rpc/check_public_api_rate_limit', () => ({ status: 500, body: { message: 'boom' } })],
+    ]);
+    const { status, body } = await postFeedback(fetchImpl, validBody(), ENV, withIp);
+    assert.equal(status, 503);
+    assert.equal(body.code, 'unavailable');
+    assert.equal(fetchImpl.calls.length, 1);
+  });
+
+  test('missing SUPABASE_SERVICE_ROLE_KEY is a 503 before any call: the limiter cannot run', async () => {
+    const fetchImpl = mockFetch([]);
+    const { status, body } = await postFeedback(
+      fetchImpl,
+      validBody(),
+      { SUPABASE_URL: ENV.SUPABASE_URL, SUPABASE_ANON_KEY: ENV.SUPABASE_ANON_KEY },
+      withIp,
+    );
+    assert.equal(status, 503);
+    assert.equal(body.code, 'backend_not_configured');
+    assert.equal(fetchImpl.calls.length, 0);
+  });
+
+  test('the rate-limit knobs are env-configurable within safe clamps', async () => {
+    const env = {
+      ...ENV,
+      FEEDBACK_RATE_LIMIT: '3',
+      FEEDBACK_RATE_LIMIT_WINDOW_SECONDS: '120',
+    };
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: 'FB-2026-K7QM2X4P' }),
+    );
+    await postFeedback(fetchImpl, validBody(), env, withIp);
+    assert.equal(fetchImpl.calls[0].body.p_limit, 3);
+    assert.equal(fetchImpl.calls[0].body.p_window_seconds, 120);
   });
 });

@@ -167,6 +167,20 @@ and settled decisions below; the glossary holds the complete term list.
   into `free_text` (trim + control-character strip, hard 1000-character cap
   in the validator, the RPC, and a CHECK constraint) with a live counter
   on the page; empty means null, never ''.
+- **Issue #158 (feedback spam hardening)** — the public feedback endpoint
+  runs TWO gates before any database call: a per-IP rate limiter reusing the
+  existing DB fixed-window RPC `check_public_api_rate_limit` under the
+  service role (five submissions per ten minutes by default, env-tunable
+  via `FEEDBACK_RATE_LIMIT` / `FEEDBACK_RATE_LIMIT_WINDOW_SECONDS`; the
+  client key is the SHA-256 of the gateway's `x-forwarded-for` and the
+  `feedback-submissions` scope salt, so no IP is stored; a refused verdict
+  is 429 `too_many_requests` with `retry-after`, and a limiter failure is a
+  loud 503 rather than an open gate), and a honeypot: the hidden `website`
+  field real users never see, so ANY non-empty value classifies the sender
+  as a bot — answered with the same success shape but a null feedback code,
+  storing nothing and calling nothing, not even the limiter. Requests
+  without a forwarded IP are refused (`invalid_client`) rather than sharing
+  one unbounded bucket.
 - [ADR-0001 â€" Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
