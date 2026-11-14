@@ -425,6 +425,11 @@ verify_jwt = false
 # validation.
 verify_jwt = false
 
+[functions.feedback-analysis-callback]
+# The pipeline uses its own FEEDBACK_ANALYSIS_CALLBACK_SECRET, not a Supabase
+# user JWT. The handler rejects missing/incorrect secrets before database work.
+verify_jwt = false
+
 # [edge_runtime.secrets]
 # secret_key = "env(SECRET_VALUE)"
 
