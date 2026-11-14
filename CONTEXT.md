@@ -24,12 +24,12 @@ and settled decisions below; the glossary holds the complete term list.
   (roster: Booking ID, Patient ID, name, phone, e-mail). A booking ID is
   **not** a public self-service key (issue #32): it commands no read and no
   manage for anonymous callers.
-- **Self-service link** â€” a confirmation-delivered link carrying the SHA-256-hashed
+- **Self-service link** â€” a webhook-delivered link carrying the SHA-256-hashed
   self-service token; the token remains usable for viewing and eligible
   changes: rescheduling until the appointment starts, and patient
   cancellation until **3 hours** before it (issue #33; the superseded single
   24-hour cutoff is retired). Cancellation (public or staff) deletes
-  the token rows, making the link single-use. The delivery channel is the
+  all appointment link-token rows. The delivery channel is the
   clinic's own booking webhook (issue #7, [ADR-0008](docs/adr/0008-booking-webhook-delivery.md));
   the earlier e-mail-only channel is retired.
 - **Verification recovery** â€” a patient who lost the link proves control of
@@ -228,22 +228,17 @@ and settled decisions below; the glossary holds the complete term list.
    and retry/attempt limits stay in the database RPCs. The importable n8n
    workflow ships inactive with placeholders; provider credentials live only
    in n8n's credential store.
-- **Issue #7 (booking webhook delivery)** â€”
+- **Issue #7 (booking webhook delivery)** —
   [ADR-0008](docs/adr/0008-booking-webhook-delivery.md): the confirmation
-  e-mail channel is retired; every confirmed patient booking posts one
-  best-effort `appointment.created` event to the clinic's own webhook
-  endpoint configured through the dedicated `APPOINTMENT_WEBHOOK_URL` plus
-  optional auth-header Edge Function secrets (the clinic owner supplies them
-  later; nothing is committed or shipped in client code, and no n8n workflow
-  is created by this repository). The event carries the booking reference,
-  patient name/phone (+ e-mail only when present), doctor and itemized
-  services with bilingual display names, Cairo-local date/time, and the
-  secure self-service link whose raw token is persisted hash-only exactly as
-  before. Booking success, token security, and the patient cutoffs are
-  unchanged; delivery stays fail-safe, bounded, and idempotent (the single
-  live `appointment_access_tokens` row per appointment prevents duplicate
-  events on replays and concurrent requests, and a failed POST drops the
-  undelivered token so a retry can still deliver once).
+  e-mail channel is retired; confirmed patient bookings post best-effort
+  appointment.created events to the clinic's own webhook. The event carries
+  the booking reference, patient details, doctor/services, Cairo-local
+  schedule and secure link. Successful patient or staff reschedules emit
+  appointment.rescheduled with a fresh secure link and the same
+  reschedule/cancellation cutoffs. Reschedule tokens are encrypted in the
+  outbox until delivery succeeds and stored as hashes for access checks;
+  previously delivered links remain valid. Cancellation deletes all
+  appointment link-token rows. No n8n workflow is created by this repository.
 - **Issues #122–#126 (verification-code self-service recovery)** â€”
   [ADR-0009](docs/adr/0009-phone-verification-self-service-recovery.md):
   phone-possession verification is adopted for **self-service recovery

@@ -315,8 +315,8 @@ curl -sS "$BASE/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&f
         "date": "2026-11-04",
         "code": null,
         "slots": [
-          { "start": "2026-11-04T08:15:00Z", "label": "10:15" },
-          { "start": "2026-11-04T08:30:00Z", "label": "10:30" }
+          { "start": "2026-11-04T08:15:00Z", "label": "10:15 AM" },
+          { "start": "2026-11-04T08:30:00Z", "label": "10:30 AM" }
         ]
       },
       {
@@ -331,6 +331,9 @@ curl -sS "$BASE/v1/availability?doctor=dr-mariam-ahmed&services=teeth-cleaning&f
 
 Day `code` values (day-level only): `null` (slots listed), `closed`
 (full-day schedule exception), `no_slots`, `out_of_range`.
+
+`label` is the display value in Cairo local time (`h:mm AM/PM`); `start` is
+the authoritative UTC instant to pass unchanged to booking or rescheduling.
 
 ### Invalid requests — safe codes, safe status
 

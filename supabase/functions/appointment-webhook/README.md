@@ -9,8 +9,10 @@ WhatsApp workflow builder (e.g. an n8n webhook node). **No workflow is created
 or configured by this repository**: the clinic builds and owns it.
 
 This is a deployment-only integration: the raw self-service token is never
-exposed through the website's public API; it is generated here, stored as a
-SHA-256 hash, and delivered only inside the webhook payload.
+exposed through the website's public API. Initial and reschedule link tokens
+are stored as SHA-256 hashes; reschedule tokens are additionally encrypted
+inside the private webhook outbox until delivery completes, then delivered
+only inside the authenticated clinic webhook payload.
 
 ## Event payload
 
@@ -37,7 +39,7 @@ SHA-256 hash, and delivered only inside the webhook payload.
     "timezone": "Africa/Cairo"
   },
   "self_service": {
-    "url": "https://your-site/appointment/<one-use-token>",
+    "url": "https://your-site/appointment/<secure-token>",
     "reschedule_until": "visit start (Africa/Cairo)",
     "cancel_until": "3 hours before visit start (Africa/Cairo)"
   },
@@ -49,10 +51,10 @@ Notes:
 
 - `patient.email` is present **only when the patient supplied an e-mail**;
   the WhatsApp workflow should key off `patient.phone`.
-- `self_service.url` carries the single-use token. The endpoint is a trusted
+- `self_service.url` carries a secure bearer token. The endpoint is a trusted
   channel (it is server-side and authenticated); the token itself never
-  appears in any API response, database column, or log. Only its SHA-256 hash
-  is persisted.
+  appears in any public API response, plaintext database column, or log. Only
+  its SHA-256 hash is stored in `appointment_access_tokens`.
 
 ## Required configuration (fail-safe)
 
@@ -98,14 +100,21 @@ The webhook keeps the existing creation contract and adds two event types:
 - `appointment.created` — a newly confirmed booking. `status` is `confirmed`;
   includes the one-time secure `self_service.url` as before.
 - `appointment.rescheduled` — emitted when a patient or staff member changes
-  the appointment start. Includes `previous_schedule` and the new `schedule`.
+  the appointment start. Includes `previous_schedule`, the new `schedule`,
+  and `self_service` with a fresh valid URL plus the existing cutoff policy
+  fields. Previously delivered links remain valid; cancellation removes all
+  link-token rows.
 - `appointment.cancelled` — emitted when a patient or staff member cancels the
   appointment. Includes the appointment's last schedule and `status: cancelled`.
 
 Every event includes `event_id`, `event`, and `type`. The receiving workflow
 should branch on `event` (or `type`) and deduplicate by `Idempotency-Key` /
 `event_id`. Change events contain the patient phone, optional email, doctor,
-services and schedule snapshot, but never the patient self-service token.
+services and schedule snapshot. Only reschedule events add the raw secure URL
+to the outbound authenticated webhook payload. The outbox stores its token
+encrypted in a separate column so a retry can reproduce the same URL; it does
+not store the token in plaintext in the event payload. Cancellation events
+contain no self-service URL.
 
 Change snapshots are written transactionally to
 `public.appointment_webhook_events` by the migration
@@ -116,6 +125,10 @@ that performed the change; a booking reference or appointment ID alone cannot
 authorize a delivery. Events use compare-and-set claiming and retain their
 delivery status/attempt count. The receiver should deduplicate because a
 network timeout can happen after it accepts a message.
+
+Reschedule-link encryption uses a purpose-specific key derived from the
+platform service-role key. If rotating that key, allow pending webhook events
+to drain first; already delivered links are unaffected.
 
 ## Browser access (CORS / preflight)
 

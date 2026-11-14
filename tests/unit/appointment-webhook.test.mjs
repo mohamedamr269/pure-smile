@@ -497,6 +497,97 @@ describe('appointment-webhook handler (Node 22, mocked HTTP)', () => {
     assert.ok(call.init.signal, 'the delivery call is cancellable (AbortSignal)');
   });
 
+  test('reschedule events include a retry-stable secure self-service link and cutoff policy', async () => {
+    const patientToken = 'p'.repeat(43);
+    const eventRow = {
+      id: 'event-reschedule-1',
+      appointment_id: APPOINTMENT.id,
+      event_type: 'appointment.rescheduled',
+      payload: {
+        event_id: 'appointment.rescheduled:7KQ2XH3M:event-1',
+        event: 'appointment.rescheduled',
+        type: 'appointment.rescheduled',
+        booking_reference: APPOINTMENT.booking_reference,
+        schedule: { starts_at: '2026-11-06T13:30:00Z', timezone: 'Africa/Cairo' },
+      },
+      attempts: 0,
+      self_service_token_envelope: null,
+    };
+    const tokenRows = [];
+    const webhookEvents = [];
+    const calls = [];
+    let failFirstDelivery = true;
+    let tokenGenerationCount = 0;
+    const fetchImpl = async (url, init = {}) => {
+      const target = String(url);
+      const method = String(init.method ?? 'GET').toUpperCase();
+      calls.push({ target, method, body: init.body });
+      if (target.includes('/rest/v1/appointment_webhook_events?') && method === 'GET') {
+        return new Response(JSON.stringify([eventRow]), { status: 200 });
+      }
+      if (target.includes('/rest/v1/appointment_webhook_events?id=')) {
+        if (method === 'PATCH') {
+          const body = JSON.parse(init.body);
+          if (body.status === 'processing') eventRow.attempts += 1;
+          Object.assign(eventRow, body);
+          return new Response(JSON.stringify([{ id: eventRow.id }]), { status: 200 });
+        }
+      }
+      if (target.includes('/rest/v1/appointment_access_tokens?token_hash=')) {
+        const hash = new URL(target).searchParams.get('token_hash')?.replace(/^eq\./, '');
+        const found = tokenRows.filter((row) => row.token_hash === hash);
+        return new Response(JSON.stringify(found), { status: 200 });
+      }
+      if (target.endsWith('/rest/v1/appointment_access_tokens') && method === 'POST') {
+        tokenRows.push(JSON.parse(init.body));
+        return new Response('{}', { status: 201 });
+      }
+      if (target.startsWith('https://n8n.clinic-test.local')) {
+        webhookEvents.push(JSON.parse(init.body));
+        const status = failFirstDelivery ? 503 : 200;
+        failFirstDelivery = false;
+        return new Response('{}', { status });
+      }
+      throw new Error(`unexpected fetch: ${target}`);
+    };
+    const handler = makeHandler({
+      env: ENV,
+      fetchImpl,
+      nowMs: () => NOW,
+      randomToken: () => `fresh-link-${++tokenGenerationCount}-0123456789abcdef`,
+    });
+    const request = () => postRequest({ delivery: 'changes', appointmentId: APPOINTMENT.id, token: patientToken });
+
+    const first = await handler(request());
+    assert.deepEqual(await first.json(), { sent: false, delivered: 0, failed: 1 });
+    assert.equal(webhookEvents.length, 1, JSON.stringify(calls));
+    const firstEvent = webhookEvents[0];
+    assert.match(firstEvent.self_service.url, /^https:\/\/clinic-test\.local\/appointment\//);
+    assert.equal(firstEvent.self_service.reschedule_until, 'visit start (Africa/Cairo)');
+    assert.equal(firstEvent.self_service.cancel_until, '3 hours before visit start (Africa/Cairo)');
+    assert.equal(firstEvent.schedule.starts_at, '2026-11-06T13:30:00Z');
+    assert.ok(!JSON.stringify(firstEvent).includes(patientToken));
+    assert.ok(eventRow.self_service_token_envelope);
+    assert.ok(!eventRow.self_service_token_envelope.includes('fresh-link-1'));
+    const retryEnvelope = eventRow.self_service_token_envelope;
+    assert.deepEqual(tokenRows, [{
+      token_hash: sha256Hex('fresh-link-1-0123456789abcdef'),
+      appointment_id: APPOINTMENT.id,
+      is_primary: false,
+    }]);
+
+    const second = await handler(request());
+    assert.deepEqual(await second.json(), { sent: true, delivered: 1, failed: 0 });
+    assert.equal(tokenGenerationCount, 1, 'retry decrypts the same token instead of minting a different URL');
+    assert.equal(webhookEvents.length, 2);
+    assert.equal(webhookEvents[1].self_service.url, firstEvent.self_service.url);
+    assert.equal(webhookEvents[1].event_id, firstEvent.event_id);
+    assert.equal(eventRow.self_service_token_envelope, null,
+      'discard encrypted link material once the webhook acknowledges delivery');
+    assert.equal(tokenGenerationCount, 1, 'the saved retry envelope was used before being cleared');
+    assert.ok(retryEnvelope, 'the failed attempt retained its encrypted token for retry');
+  });
+
   test('default webhook timeout constant is bounded (8 seconds)', () => {
     assert.equal(WEBHOOK_TIMEOUT_MS, 8000);
   });

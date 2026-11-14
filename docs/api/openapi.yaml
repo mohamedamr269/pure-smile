@@ -2524,8 +2524,8 @@ components:
                 example: '2026-11-05T08:15:00Z'
               label:
                 type: string
-                description: Africa/Cairo wall-clock label (HH24:MI).
-                example: '10:15'
+                description: Africa/Cairo local display time in 12-hour format with an explicit AM/PM marker. Display only; pass start unchanged to write operations.
+                example: '10:15 AM'
     AvailabilityResponse:
       type: object
       required: [ok, code, data]
