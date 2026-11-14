@@ -194,6 +194,10 @@ export default function Feedback() {
   const [missingAnswer, setMissingAnswer] = useState('');
   const [rating, setRating] = useState(0);
   const [consented, setConsented] = useState(false);
+  // The honeypot (issue #158): an invisible field a real patient never
+  // fills. Rendered off-screen and tabindex-inaccessible; anything typed
+  // into it classifies the sender as a bot and the server stores nothing.
+  const [honeypot, setHoneypot] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [feedbackCode, setFeedbackCode] = useState('');
@@ -239,6 +243,7 @@ export default function Feedback() {
     setMissingAnswer('');
     setRating(0);
     setConsented(false);
+    setHoneypot('');
     setError('');
     setFeedbackCode('');
     setCodeCopied(false);
@@ -321,6 +326,7 @@ export default function Feedback() {
         freeText: freeText.trim() ? freeText : undefined,
         rating,
         consented: true,
+        website: honeypot,
       });
     } catch {
       outcome = { ok: false, code: 'unavailable' };
@@ -652,6 +658,21 @@ export default function Feedback() {
               <p className="mt-1 text-xs text-neutral-500 text-left rtl:text-right" aria-live="polite">
                 {freeText.length} / {MAX_FREE_TEXT_LENGTH}
               </p>
+            </div>
+
+            {/* Honeypot (issue #158): invisible to humans, irresistible to
+                bots. Off-screen, no label text, never focusable; a filled
+                value is answered with a silent success and stores nothing. */}
+            <div aria-hidden="true" className="sr-only">
+              <label htmlFor="feedback-website" tabIndex={-1}>Website</label>
+              <input
+                id="feedback-website"
+                type="text"
+                tabIndex={-1}
+                autoComplete="off"
+                value={honeypot}
+                onChange={(e) => setHoneypot(e.target.value)}
+              />
             </div>
 
             <label htmlFor="feedback-consent" className="flex items-start gap-3 text-sm text-neutral-700 cursor-pointer">

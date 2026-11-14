@@ -38,6 +38,9 @@ export type FeedbackSubmissionInput = {
   freeText?: string;
   rating: number;
   consented: boolean;
+  /** The honeypot (issue #158): a hidden field real users never fill.
+   *  Must stay EMPTY — a filled value classifies the sender as a bot. */
+  website?: string;
 };
 
 export type FeedbackOutcome =
@@ -116,6 +119,7 @@ export async function submitFeedback(input: FeedbackSubmissionInput): Promise<Fe
           free_text: input.freeText ?? '',
           overall_rating: input.rating,
           consented: input.consented,
+          website: input.website ?? '',
         }),
       },
     );

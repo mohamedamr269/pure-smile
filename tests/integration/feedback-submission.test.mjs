@@ -80,11 +80,23 @@ const validBody = () => ({
   consented: true,
 });
 
-/** POST against the deployed function with the anon key, gateway-style. */
-const submit = async (body) => {
+/** POST against the deployed function with the anon key, gateway-style.
+ *  Every call carries a DISTINCT forwarded-for IP (issue #158): the
+ *  deployed per-IP limiter allows five submissions per ten minutes, so
+ *  tests that do not target the limiter must never share a bucket. */
+let forwardedCounter = 0;
+const nextForwardedFor = () => {
+  forwardedCounter += 1;
+  return `198.${parseInt(RUN_TAG.slice(0, 2), 16)}.${Math.floor(forwardedCounter / 256) % 256}.${forwardedCounter % 256}`;
+};
+const submit = async (body, forwardedFor) => {
   const response = await globalThis.fetch(FUNCTION_BASE, {
     method: 'POST',
-    headers: { authorization: `Bearer ${ANON_KEY}`, 'content-type': 'application/json' },
+    headers: {
+      authorization: `Bearer ${ANON_KEY}`,
+      'content-type': 'application/json',
+      'x-forwarded-for': forwardedFor ?? nextForwardedFor(),
+    },
     body: JSON.stringify(body),
   });
   const text = await response.text();
@@ -98,6 +110,14 @@ let service; // service-role client: row counts and this suite's own rows only
 // Tokens whose rows (if any) this suite created; removed in after().
 const suiteTokens = [];
 const tokenHash = (token) => crypto.createHash('sha256').update(token).digest('hex');
+
+/** Total feedback rows through the service role (row-count only). */
+const countRows = async () => {
+  const res = await service.from('feedback_submissions')
+    .select('id', { count: 'exact', head: true });
+  assert.ifError(res.error);
+  return res.count ?? 0;
+};
 
 describeHelper('feedback submission surface (issue #157, isolated Supabase)', () => {
   before(async () => {
@@ -422,6 +442,59 @@ describeHelper('feedback submission surface (issue #157, isolated Supabase)', ()
     const res = await submit({ ...validBody(), free_text: 'أ'.repeat(1001) });
     assert.equal(res.status, 400);
     assert.equal(res.body.code, 'invalid_free_text');
+  });
+
+  test('a sixth submission from one IP within the window is refused with 429 (issue #158)', async () => {
+    const ip = `203.0.113.${parseInt(RUN_TAG.slice(2, 4), 16) % 250 + 1}`;
+    const outcomes = [];
+    for (let attempt = 1; attempt <= 6; attempt += 1) {
+      const body = validBody();
+      suiteTokens.push(body.submission_token);
+      outcomes.push(await submit(body, ip));
+    }
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      assert.equal(outcomes[attempt].status, 200, `submission ${attempt + 1} of the same IP`);
+      assert.match(outcomes[attempt].body.data.feedback_code, FEEDBACK_CODE_PATTERN);
+    }
+    assert.equal(outcomes[5].status, 429, 'the sixth same-IP submission is throttled');
+    assert.equal(outcomes[5].body.code, 'too_many_requests');
+
+    // A different IP at the same moment is unaffected.
+    const otherBody = validBody();
+    suiteTokens.push(otherBody.submission_token);
+    const otherIp = await submit(otherBody, `198.51.100.${parseInt(RUN_TAG.slice(4, 6), 16) % 250 + 1}`);
+    assert.equal(otherIp.status, 200, 'a different IP is never throttled by another bucket');
+  });
+
+  test('a honeypot submission answers a silent success and stores nothing (issue #158)', async () => {
+    const botBody = { ...validBody(), website: 'http://spam.example/buy-now' };
+    suiteTokens.push(botBody.submission_token);
+    const before = await countRows();
+    const res = await submit(botBody);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.data.feedback_code, null, 'no code is minted for a bot');
+    assert.equal(res.body.data.duplicate, false);
+
+    // Nothing reached the database: the row count is unchanged and the
+    // bot's token hashes to no row.
+    const after = await countRows();
+    assert.equal(after, before, 'no row stored for a honeypot hit');
+    const tokenRow = await service.from('feedback_submissions')
+      .select('submission_token_hash')
+      .eq('submission_token_hash', tokenHash(botBody.submission_token))
+      .maybeSingle();
+    assert.ifError(tokenRow.error);
+    assert.equal(tokenRow.data, null, 'the bot token never stored a row');
+  });
+
+  test('legitimate single submissions are never throttled (issue #158)', async () => {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const body = validBody();
+      suiteTokens.push(body.submission_token);
+      const res = await submit(body, nextForwardedFor());
+      assert.equal(res.status, 200, `single submission ${attempt + 1} from a fresh IP`);
+    }
   });
 });
 

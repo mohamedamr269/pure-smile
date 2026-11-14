@@ -41,8 +41,26 @@
 //   SUPABASE_URL      — the project's PostgREST base.
 //   SUPABASE_ANON_KEY — used for the submit_feedback RPC so RLS stays the
 //                       access authority (the table itself grants nothing).
+//   SUPABASE_SERVICE_ROLE_KEY — used ONLY for the internal per-IP rate
+//                       limiter RPC (issue #158); the platform injects it
+//                       into the edge runtime and it never reaches a client.
+//   FEEDBACK_RATE_LIMIT / FEEDBACK_RATE_LIMIT_WINDOW_SECONDS — optional
+//                       knobs for the limiter's per-IP budget (default
+//                       five submissions per ten minutes).
 
 export const MAX_BODY_JSON_BYTES = 16384;
+
+/** Spam hardening (issue #158): the per-IP budget and its window, plus the
+ *  limiter's scope salt (the same DB fixed-window RPC the public clinic
+ *  API uses, keyed by hash so no IP address is ever stored). */
+export const RATE_LIMIT_SCOPE = 'feedback-submissions';
+export const DEFAULT_RATE_LIMIT = 5;
+export const DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 600;
+
+/** The hidden honeypot field (issue #158): a real patient never fills it,
+ *  so any non-empty value classifies the request as a bot — answered with
+ *  the same success shape as a real submission, storing nothing. */
+export const HONEYPOT_FIELD = 'website';
 
 /** The exact field set a submission may carry; anything else is rejected. */
 export const FEEDBACK_SUBMISSION_FIELDS = new Set([
@@ -58,6 +76,8 @@ export const FEEDBACK_SUBMISSION_FIELDS = new Set([
   'free_text',
   'overall_rating',
   'consented',
+  // The honeypot (issue #158): allowed but never stored.
+  HONEYPOT_FIELD,
 ]);
 
 /** A client submission token is an opaque idempotency marker, not data:
@@ -361,6 +381,14 @@ const restRpc = async (fetchImpl, url, anonKey, rpcName, body) => {
   return parsed;
 };
 
+/** SHA-256 hex of a string (WebCrypto, available in Deno and Node >= 15).
+ *  Used to key the rate limiter: no IP address is ever stored, only this
+ *  salted hash. */
+const sha256Hex = async (raw) => {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+};
+
 export const makeHandler = (deps = {}) => {
   const env = deps.env ?? {};
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -369,10 +397,51 @@ export const makeHandler = (deps = {}) => {
   // fixed value so the future-date rejection is deterministic.
   const todayCairo = deps.todayCairo;
 
+  // Spam hardening (issue #158): the per-IP budget and window, clamped by
+  // the limiter RPC itself, overridable by deployment env.
+  const clampInt = (raw, fallback) => {
+    const value = Number(raw);
+    if (raw === undefined || raw === null || raw === '' || !Number.isFinite(value) || value < 1) return fallback;
+    return Math.floor(value);
+  };
+  const rateLimit = clampInt(env.FEEDBACK_RATE_LIMIT, DEFAULT_RATE_LIMIT);
+  const rateWindow = clampInt(env.FEEDBACK_RATE_LIMIT_WINDOW_SECONDS, DEFAULT_RATE_LIMIT_WINDOW_SECONDS);
+
+  /** The internal limiter's credential: the platform-provided service-role
+   *  key is sent once, inside this outbound header, and is never returned,
+   *  logged, or echoed anywhere. */
+  const serviceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY;
+
+  /** One fixed-window bucket per salted client-key hash, through the same
+   *  DB RPC the public clinic API uses. Transport or HTTP failure is a
+   *  thrown error (fail loud -> 503); only an explicit `allowed: false`
+   *  verdict throttles. */
+  const checkRateLimit = async (clientKey) => {
+    const verdict = await restRpc(fetchImpl, SUPABASE_URL, serviceRoleKey, 'check_public_api_rate_limit', {
+      p_client_key: clientKey,
+      p_limit: rateLimit,
+      p_window_seconds: rateWindow,
+    });
+    if (verdict && typeof verdict === 'object' && verdict.allowed === false) {
+      const retryAfter = Number(verdict.retry_after_seconds);
+      return {
+        allowed: false,
+        retryAfterSeconds: Number.isFinite(retryAfter) && retryAfter >= 1
+          ? Math.ceil(retryAfter)
+          : rateWindow,
+      };
+    }
+    return { allowed: true };
+  };
+
   return async function handler(req) {
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
     if (req.method !== 'POST') return errorJson('method_not_allowed', 405);
-    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return errorJson('backend_not_configured', 503);
+    // The limiter runs under the service role: without that key the spam
+    // gate cannot work, so the backend is not correctly configured.
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !serviceRoleKey) {
+      return errorJson('backend_not_configured', 503);
+    }
 
     let raw;
     try {
@@ -393,11 +462,50 @@ export const makeHandler = (deps = {}) => {
       return errorJson('invalid_json', 400);
     }
 
+    // The honeypot (issue #158) is judged before anything else: a real
+    // patient never fills an invisible field, so ANY non-empty value there
+    // classifies the request as a bot. The bot gets the same success shape
+    // as a real submission — but stores nothing and calls nothing, not
+    // even the limiter.
+    if (
+      body !== null && typeof body === 'object' && !Array.isArray(body)
+      && body[HONEYPOT_FIELD] !== undefined
+      && body[HONEYPOT_FIELD] !== null
+      && body[HONEYPOT_FIELD] !== ''
+    ) {
+      return json({ ok: true, code: null, data: { feedback_code: null, duplicate: false } });
+    }
+
     const validated = validateFeedbackSubmission(
       body,
       todayCairo === undefined ? {} : { todayCairo },
     );
     if (!validated.ok) return errorJson(validated.code, 400);
+
+    // Per-IP rate limiting (issue #158): the gateway-owned forwarded-for
+    // header is the only client identity a public endpoint has. A blank
+    // header cannot be allowed to share one unbounded bucket, so it is
+    // refused; behind the platform's gateway every real request carries it.
+    const forwardedFor = req.headers.get('x-forwarded-for');
+    if (!forwardedFor || !forwardedFor.trim()) {
+      return errorJson('invalid_client', 400);
+    }
+    let limiterVerdict;
+    try {
+      limiterVerdict = await checkRateLimit(
+        await sha256Hex(`${forwardedFor.trim()}\n${RATE_LIMIT_SCOPE}`),
+      );
+    } catch {
+      // Fail loud-but-safe: never store feedback when the spam gate is down.
+      return errorJson('unavailable', 503);
+    }
+    if (!limiterVerdict.allowed) {
+      return json(
+        { ok: false, code: 'too_many_requests', retry_after_seconds: limiterVerdict.retryAfterSeconds },
+        429,
+        { 'retry-after': String(limiterVerdict.retryAfterSeconds) },
+      );
+    }
 
     const v = validated.value;
     let verdict;
