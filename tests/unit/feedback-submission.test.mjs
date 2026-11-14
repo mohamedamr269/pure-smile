@@ -31,12 +31,21 @@ const mockFetch = (routes) => {
   const impl = async (url, init = {}) => {
     calls.push({
       url: String(url),
+      method: init.method ?? 'GET',
       headers: init.headers ?? {},
       body: init.body ? JSON.parse(String(init.body)) : null,
     });
     for (const [selector, respond] of routes) {
       if (String(url).includes(selector)) {
-        const { status = 200, body = {} } = respond(calls.length, url, init) ?? {};
+        const verdict = respond(calls.length, url, init) ?? {};
+        // A hanging endpoint: the promise rejects only when the caller's
+        // AbortSignal fires, so timeout behavior is exercised for real.
+        if (verdict.hang) {
+          return new Promise((resolve, reject) => {
+            init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+          });
+        }
+        const { status = 200, body = {} } = verdict;
         return new Response(JSON.stringify(body), {
           status,
           headers: { 'content-type': 'application/json' },
@@ -85,8 +94,8 @@ const validBody = () => ({
   consented: true,
 });
 
-const postFeedback = async (fetchImpl, body, env = ENV, headers = {}) => {
-  const handler = makeHandler({ env, fetchImpl });
+const postFeedback = async (fetchImpl, body, env = ENV, headers = {}, deps = {}) => {
+  const handler = makeHandler({ env, fetchImpl, ...deps });
   const res = await handler(
     new Request(BASE, {
       method: 'POST',
@@ -1001,5 +1010,277 @@ describe('conditional rating branches (issue #161, mocked HTTP)', () => {
       assert.equal(status, 400, code);
       assert.equal(body.code, code);
     }
+  });
+});
+
+describe('webhook delivery and processing status (issue #162, mocked HTTP)', () => {
+  const FEEDBACK_CODE = 'FB-2026-K7QM2X4P';
+
+  /** The stored row the delivery path reads back (source of truth for the
+   *  payload). Deliberately a rating-3 neutral-branch submission so the
+   *  payload's answers show exactly base + active branch keys. */
+  const storedRow = () => [{
+    feedback_code: FEEDBACK_CODE,
+    created_at: '2026-11-14T10:00:00.000Z',
+    language: 'ar',
+    patient_name: 'محمد أحمد',
+    patient_phone: '+201001234567',
+    patient_email: null,
+    service_slug: 'teeth-cleaning',
+    doctor_slug: 'dr-hany',
+    visit_date: '2026-01-15',
+    overall_rating: 3,
+    answers: {
+      staff_satisfaction: 'satisfied',
+      waiting_time: 'average',
+      cleanliness: 'good',
+      doctor_clear_helpful: 'yes_absolutely',
+      recommend: 'definitely',
+      contact_requested: false,
+      improvement_areas: ['staff'],
+      improvement_text: 'الانتظار طويل',
+    },
+    free_text: null,
+    contact_requested: false,
+  }];
+
+  /** The same server-side-only configuration pattern as the appointment
+   *  and chat webhooks (parent spec #156): URL plus optional auth header
+   *  pair, nothing stored in the database. */
+  const WEBHOOK_ENV = {
+    ...ENV,
+    FEEDBACK_ANALYSIS_WEBHOOK_URL: 'https://analysis.invalid/feedback',
+    FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER: 'x-analysis-key',
+    FEEDBACK_ANALYSIS_WEBHOOK_AUTH_VALUE: 'analysis-secret',
+  };
+
+  /** A controllable webhook fake: `failAttempts` POSTs fail first, then
+   *  every POST succeeds (Infinity keeps failing). */
+  const webhookFake = (failAttempts = 0) => ({ posts: [], failAttempts });
+
+  /** Full route set for an accepted submission with delivery wired. */
+  const deliveryRoutes = (webhook) => [
+    ...submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: FEEDBACK_CODE }),
+    ['/rest/v1/feedback_submissions?feedback_code=eq.', (n, url, init) => (
+      init.method === 'PATCH'
+        ? { status: 200, body: {} }
+        : { status: 200, body: storedRow() }
+    )],
+    ['/rest/v1/services?slug=eq.', () => ({
+      status: 200,
+      body: [{ slug: 'teeth-cleaning', name_ar: 'تنظيف الأسنان', name_en: 'Teeth cleaning' }],
+    })],
+    ['/rest/v1/doctors?slug=eq.', () => ({
+      status: 200,
+      body: [{ slug: 'dr-hany', name_ar: 'د. هاني فريد', name_en: 'Dr. Hany Farid' }],
+    })],
+    ['analysis.invalid/feedback', (n, url, init) => {
+      webhook.posts.push({ body: JSON.parse(init.body), headers: init.headers });
+      return webhook.posts.length <= webhook.failAttempts
+        ? { status: 500, body: { error: 'down' } }
+        : { status: 200, body: { received: true } };
+    }],
+  ];
+
+  const patchCalls = (fetchImpl) => fetchImpl.calls.filter(
+    (call) => call.method === 'PATCH' && call.url.includes('/rest/v1/feedback_submissions?feedback_code=eq.'),
+  );
+
+  test('a fresh submission POSTs the agreed payload and flips the status to sent', async () => {
+    const webhook = webhookFake(0);
+    const fetchImpl = mockFetch(deliveryRoutes(webhook));
+    const { status, body } = await postFeedback(
+      fetchImpl,
+      {
+        ...validBody(),
+        overall_rating: 3,
+        answers: { ...validBody().answers, improvement_areas: ['staff'], improvement_text: 'الانتظار طويل' },
+      },
+      WEBHOOK_ENV,
+      HUMAN_HEADERS(),
+    );
+    assert.equal(status, 200);
+    assert.equal(body.ok, true, 'the patient always sees success');
+    assert.equal(body.data.feedback_code, FEEDBACK_CODE);
+
+    // Exactly one webhook POST per fresh insert.
+    assert.equal(webhook.posts.length, 1);
+    const payload = webhook.posts[0].body;
+
+    // The agreed contract (parent spec #156): no more, no less.
+    assert.deepEqual(Object.keys(payload).sort(), [
+      'answers', 'contact_requested', 'feedback_code', 'free_text', 'language',
+      'overall_rating', 'patient', 'submitted_at', 'visit',
+    ]);
+    assert.equal(payload.feedback_code, FEEDBACK_CODE);
+    assert.equal(payload.submitted_at, '2026-11-14T10:00:00.000Z');
+    assert.equal(payload.language, 'ar');
+    assert.deepEqual(payload.patient, { name: 'محمد أحمد', phone: '+201001234567', email: null });
+    assert.deepEqual(payload.visit.service, {
+      slug: 'teeth-cleaning', name_ar: 'تنظيف الأسنان', name_en: 'Teeth cleaning',
+    });
+    assert.deepEqual(payload.visit.doctor, {
+      slug: 'dr-hany', name_ar: 'د. هاني فريد', name_en: 'Dr. Hany Farid',
+    });
+    assert.equal(payload.visit.visit_date, '2026-01-15');
+    assert.equal(payload.overall_rating, 3);
+    assert.equal(payload.free_text, null);
+    assert.equal(payload.contact_requested, false);
+
+    // Stable question IDs with the ACTIVE branch's answers only: the
+    // positive and negative branch keys are absent, never empty.
+    assert.deepEqual(payload.answers.improvement_areas, ['staff']);
+    assert.equal(payload.answers.improvement_text, 'الانتظار طويل');
+    assert.equal(payload.answers.liked_most, undefined);
+    assert.equal(payload.answers.problem_categories, undefined);
+
+    // Idempotency-Key lets the analysis pipeline suppress duplicate events;
+    // the configured auth header travels on the webhook POST only.
+    assert.equal(webhook.posts[0].headers['idempotency-key'], FEEDBACK_CODE);
+    assert.equal(webhook.posts[0].headers['x-analysis-key'], 'analysis-secret');
+
+    // The status write: pending -> sent, under the service role.
+    const patches = patchCalls(fetchImpl);
+    assert.equal(patches.length, 1);
+    assert.deepEqual(patches[0].body, { processing_status: 'sent' });
+    assert.equal(patches[0].headers.apikey, 'test-service-key');
+  });
+
+  test('a failing webhook retries exactly three attempts with exponential backoff and ends failed', async () => {
+    const webhook = webhookFake(Number.POSITIVE_INFINITY);
+    const sleeps = [];
+    const fetchImpl = mockFetch(deliveryRoutes(webhook));
+    const { status, body } = await postFeedback(
+      fetchImpl,
+      validBody(),
+      WEBHOOK_ENV,
+      HUMAN_HEADERS(),
+      { sleepImpl: (ms) => { sleeps.push(ms); } },
+    );
+    assert.equal(status, 200, 'the patient always sees success regardless of delivery');
+    assert.equal(body.data.feedback_code, FEEDBACK_CODE);
+
+    assert.equal(webhook.posts.length, 3, 'bounded to three attempts');
+    assert.deepEqual(sleeps, [500, 1000], 'exponential backoff between attempts');
+    const patches = patchCalls(fetchImpl);
+    assert.equal(patches.length, 1);
+    assert.deepEqual(patches[0].body, { processing_status: 'failed' });
+  });
+
+  test('a webhook that recovers on a later attempt still ends sent', async () => {
+    const webhook = webhookFake(2); // attempts 1-2 fail, attempt 3 succeeds
+    const fetchImpl = mockFetch(deliveryRoutes(webhook));
+    const { status } = await postFeedback(fetchImpl, validBody(), WEBHOOK_ENV, HUMAN_HEADERS());
+    assert.equal(status, 200);
+    assert.equal(webhook.posts.length, 3);
+    const patches = patchCalls(fetchImpl);
+    assert.equal(patches.length, 1);
+    assert.deepEqual(patches[0].body, { processing_status: 'sent' });
+  });
+
+  test('a hung webhook endpoint can never wedge delivery or the patient', async () => {
+    const webhook = webhookFake(Number.POSITIVE_INFINITY);
+    const sleeps = [];
+    const fetchImpl = mockFetch(deliveryRoutes(webhook).map(([selector, respond]) => [
+      selector,
+      selector === 'analysis.invalid/feedback'
+        ? () => ({ hang: true })
+        : respond,
+    ]));
+    // AbortSignal.timeout timers are unref'd in Node: without a ref'd
+    // handle the event loop would drain before the first abort fires and
+    // the test would wedge instead of proving the timeout.
+    const keepAlive = setInterval(() => {}, 10);
+    try {
+      const { status, body } = await postFeedback(
+        fetchImpl,
+        validBody(),
+        WEBHOOK_ENV,
+        HUMAN_HEADERS(),
+        {
+          // A tiny real timeout so AbortSignal actually fires; the backoff
+          // sleeps are recorded, not awaited.
+          webhookTimeoutMs: 50,
+          sleepImpl: (ms) => { sleeps.push(ms); },
+        },
+      );
+      assert.equal(status, 200);
+      assert.equal(body.data.feedback_code, FEEDBACK_CODE);
+      assert.equal(webhook.posts.length, 0, 'no hanging POST resolves');
+      assert.deepEqual(sleeps, [500, 1000]);
+      const patches = patchCalls(fetchImpl);
+      assert.deepEqual(patches[0]?.body, { processing_status: 'failed' });
+    } finally {
+      clearInterval(keepAlive);
+    }
+  });
+
+  test('an unconfigured webhook stores the submission without delivery or status writes', async () => {
+    // ENV carries no webhook URL: any fetch beyond the two RPC calls would
+    // make the routing fake throw 'unexpected fetch'.
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: FEEDBACK_CODE }),
+    );
+    const { status, body } = await postFeedback(fetchImpl, validBody(), ENV, HUMAN_HEADERS());
+    assert.equal(status, 200);
+    assert.equal(body.ok, true);
+    assert.equal(body.data.feedback_code, FEEDBACK_CODE);
+    assert.equal(fetchImpl.calls.length, 2, 'limiter + storage RPC only');
+  });
+
+  test('a malformed webhook URL is a configuration error, not a delivery retry', async () => {
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: FEEDBACK_CODE }),
+    );
+    const { status } = await postFeedback(
+      fetchImpl,
+      validBody(),
+      { ...ENV, FEEDBACK_ANALYSIS_WEBHOOK_URL: 'ftp://not-a-webhook.invalid' },
+      HUMAN_HEADERS(),
+    );
+    assert.equal(status, 200);
+    assert.equal(fetchImpl.calls.length, 2, 'no delivery attempt, no status write');
+  });
+
+  test('a half-configured auth header is a configuration error, not a delivery retry', async () => {
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: FEEDBACK_CODE }),
+    );
+    const { status } = await postFeedback(
+      fetchImpl,
+      validBody(),
+      { ...ENV, FEEDBACK_ANALYSIS_WEBHOOK_URL: WEBHOOK_ENV.FEEDBACK_ANALYSIS_WEBHOOK_URL, FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER: 'x-analysis-key' },
+      HUMAN_HEADERS(),
+    );
+    assert.equal(status, 200);
+    assert.equal(fetchImpl.calls.length, 2);
+  });
+
+  test('an idempotent replay never re-delivers the webhook event', async () => {
+    const fetchImpl = mockFetch(
+      submitFeedbackRoutes({ ok: true, code: null, duplicate: true, feedback_code: FEEDBACK_CODE }),
+    );
+    const { status, body } = await postFeedback(fetchImpl, validBody(), WEBHOOK_ENV, HUMAN_HEADERS());
+    assert.equal(status, 200);
+    assert.equal(body.data.duplicate, true);
+    assert.equal(fetchImpl.calls.length, 2, 'no webhook POST, no status write on a replay');
+  });
+
+  test('delivery failures are logged without full personal data', async () => {
+    const warnings = [];
+    const original = console.warn;
+    console.warn = (...parts) => warnings.push(parts.map(String).join(' '));
+    try {
+      const webhook = webhookFake(Number.POSITIVE_INFINITY);
+      const fetchImpl = mockFetch(deliveryRoutes(webhook));
+      await postFeedback(fetchImpl, validBody(), WEBHOOK_ENV, HUMAN_HEADERS());
+    } finally {
+      console.warn = original;
+    }
+    const lines = warnings.join('\n');
+    assert.match(lines, /FB-2026-K7QM2X4P/, 'the feedback code is logged');
+    assert.equal(lines.includes('محمد'), false, 'no patient name in logs');
+    assert.equal(lines.includes('+201001234567'), false, 'no patient phone in logs');
+    assert.equal(lines.includes('analysis-secret'), false, 'no auth secret in logs');
   });
 });

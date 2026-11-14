@@ -10,11 +10,23 @@
 //     replays the committed code
 //   * anonymous callers can never read submissions (RLS deny-all) — they
 //     can only write through the Edge Function / submit_feedback RPC
+//   * the analysis-webhook delivery (issue #162): an injected local fake
+//     webhook (no real network) proves pending -> sent on a 2xx answer,
+//     three bounded attempts with a failing endpoint ending `failed`, and
+//     the agreed payload contract including omitted inactive-branch answers
 //
 // Configuration (environment variables):
 //   SUPABASE_TEST_URL          - e.g. http://127.0.0.1:54321 (from `supabase start`)
 //   SUPABASE_TEST_SERVICE_KEY  - that stack's service_role key
 //   SUPABASE_TEST_ANON_KEY     - that stack's anon key
+//
+// The edge runtime must ALSO carry the webhook configuration for the
+// delivery tests (test-stack setup, not a suite variable):
+//   FEEDBACK_ANALYSIS_WEBHOOK_URL=http://host.docker.internal:55399/feedback-analysis
+//   FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER / _VALUE - optional pair
+// added to the stack's supabase/functions/.env with the runtime restarted.
+// Missing configuration fails LOUDLY (the sent-transition test cannot pass
+// without it) — never a silent skip.
 //
 // If not configured, every test is SKIPPED (reported as skipped, never a
 // pass) plus one explicit unavailability failure at the end, mirroring the
@@ -25,6 +37,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
+import { createServer } from 'node:http';
 
 const URL = process.env.SUPABASE_TEST_URL;
 const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
@@ -119,9 +132,81 @@ const countRows = async () => {
   return res.count ?? 0;
 };
 
+// The injected webhook fake (issue #162): a plain Node HTTP server the
+// edge runtime's delivery POSTs reach through Docker's host gateway.
+// `failAttempts` makes the first N posts answer 500 (retry behavior);
+// `hold` parks requests without answering (rows are born `pending`
+// deterministically); posts are recorded for the payload contract.
+const WEBHOOK_PORT = 55399;
+const fakeWebhook = { server: null, failAttempts: 0, hold: false, posts: [], parked: [] };
+
+const startFakeWebhook = () => new Promise((resolve, reject) => {
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      let body = null;
+      try { body = JSON.parse(raw); } catch { body = null; }
+      fakeWebhook.posts.push({ body, headers: req.headers });
+      if (fakeWebhook.hold) {
+        fakeWebhook.parked.push(res);
+        return;
+      }
+      if (fakeWebhook.posts.length <= fakeWebhook.failAttempts) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end('{"error":"down"}');
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"received":true}');
+      }
+    });
+  });
+  server.once('error', (err) => reject(
+    err.code === 'EADDRINUSE'
+      ? new Error(`the webhook fake port ${WEBHOOK_PORT} is already in use; stop the other listener and rerun`)
+      : err,
+  ));
+  server.listen(WEBHOOK_PORT, '127.0.0.1', () => { fakeWebhook.server = server; resolve(); });
+});
+
+const closeFakeWebhook = () => new Promise((resolve) => {
+  if (!fakeWebhook.server) return resolve();
+  fakeWebhook.server.close(() => { fakeWebhook.server = null; resolve(); });
+});
+
+/** Answer every parked request with a 2xx so their deliveries complete. */
+const releaseHeld = () => {
+  const parked = fakeWebhook.parked.splice(0);
+  for (const res of parked) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"received":true}');
+  }
+};
+
+/** Poll the row's processing status until it reaches one of `statuses`.
+ *  Delivery runs in the BACKGROUND under the edge runtime (the patient's
+ *  response returns first), so transitions are eventually consistent. */
+const waitForStatus = async (token, statuses, timeoutMs = 30000) => {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const row = await service.from('feedback_submissions')
+      .select('processing_status, feedback_code')
+      .eq('submission_token_hash', tokenHash(token))
+      .maybeSingle();
+    assert.ifError(row.error);
+    if (row.data && statuses.includes(row.data.processing_status)) return row.data;
+    if (Date.now() > deadline) return row.data;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+};
+
 describeHelper('feedback submission surface (issue #157, isolated Supabase)', () => {
   before(async () => {
     service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    // The injected webhook fake (issue #162) listens for the whole suite,
+    // so every accepted submission's background delivery resolves fast
+    // instead of crawling through refused connections.
+    await startFakeWebhook();
     // Seed the visit-details catalog (issue #159): one active service the
     // doctor offers, one active service it does NOT offer, one inactive
     // service. The doctor must exist and be active.
@@ -156,6 +241,10 @@ describeHelper('feedback submission surface (issue #157, isolated Supabase)', ()
   });
 
   after(async () => {
+    // Release anything still parked, close the fake, then delete rows.
+    fakeWebhook.hold = false;
+    releaseHeld();
+    await closeFakeWebhook();
     if (!service) return;
     for (const token of suiteTokens) {
       const del = await service.from('feedback_submissions')
@@ -193,7 +282,10 @@ describeHelper('feedback submission surface (issue #157, isolated Supabase)', ()
     assert.ifError(row.error);
     assert.ok(row.data, 'exactly one stored row');
     assert.equal(row.data.feedback_code, res.body.data.feedback_code);
-    assert.equal(row.data.processing_status, 'pending');
+    // The born-pending invariant is asserted deterministically in the
+    // issue #162 block (with the injected fake parking requests): with
+    // delivery active the background status write may already be `sent`.
+    assert.ok(['pending', 'sent'].includes(row.data.processing_status));
     assert.equal(row.data.language, 'ar');
     assert.equal(row.data.overall_rating, 4);
     assert.equal(row.data.patient_phone, '+201001234567');
@@ -614,6 +706,120 @@ describeHelper('feedback submission surface (issue #157, isolated Supabase)', ()
     assert.ifError(inactive.error);
     assert.equal(inactive.data.ok, false);
     assert.equal(inactive.data.code, 'invalid_answers', 'inactive-branch keys are refused');
+  });
+
+  describe('webhook delivery and processing status (issue #162, deployed stack + injected fake)', () => {
+    before(() => {
+      fakeWebhook.failAttempts = 0;
+      fakeWebhook.hold = false;
+    });
+
+    test('a delivered submission flips the status to sent and the payload matches the contract', async () => {
+      const token = newToken();
+      suiteTokens.push(token);
+      const res = await submit({
+        ...validBody(),
+        submission_token: token,
+        overall_rating: 3,
+        answers: {
+          ...validBody().answers,
+          improvement_areas: ['staff'],
+          improvement_text: 'الانتظار طويل قبل الفحص',
+        },
+      });
+      assert.equal(res.status, 200, 'the patient always sees success');
+      assert.match(res.body.data.feedback_code, FEEDBACK_CODE_PATTERN);
+
+      const row = await waitForStatus(token, ['sent']);
+      assert.equal(
+        row?.processing_status,
+        'sent',
+        `status stayed '${row?.processing_status ?? 'absent'}': FEEDBACK_ANALYSIS_WEBHOOK_URL must be configured on the test stack's supabase/functions/.env and the edge runtime restarted — this is a loud setup failure, not a skip`,
+      );
+
+      const code = res.body.data.feedback_code;
+      const posts = fakeWebhook.posts.filter((post) => post.body?.feedback_code === code);
+      assert.equal(posts.length, 1, 'exactly one webhook event per fresh insert');
+      const payload = posts[0].body;
+      assert.deepEqual(Object.keys(payload).sort(), [
+        'answers', 'contact_requested', 'feedback_code', 'free_text', 'language',
+        'overall_rating', 'patient', 'submitted_at', 'visit',
+      ]);
+      assert.equal(payload.feedback_code, code);
+      assert.ok(payload.submitted_at, 'the stored row timestamp is the source of truth');
+      assert.equal(payload.language, 'ar');
+      assert.deepEqual(payload.patient, {
+        name: `مريض تجربة ${RUN_TAG}`,
+        phone: '+201001234567',
+        email: null,
+      });
+      assert.deepEqual(payload.visit.service, {
+        slug: SEED.service, name_ar: 'خدمة اختبار', name_en: 'Test service',
+      });
+      assert.deepEqual(payload.visit.doctor, {
+        slug: SEED.doctor, name_ar: 'دكتور تجربة', name_en: 'Test doctor',
+      });
+      assert.equal(payload.visit.visit_date, '2026-01-15');
+      assert.equal(payload.overall_rating, 3);
+      assert.equal(payload.free_text, null);
+      assert.equal(payload.contact_requested, false);
+      // The ACTIVE branch's answers only, keyed by stable question IDs.
+      assert.deepEqual(payload.answers.improvement_areas, ['staff']);
+      assert.equal(payload.answers.improvement_text, 'الانتظار طويل قبل الفحص');
+      assert.equal(payload.answers.liked_most, undefined, 'inactive positive-branch answers absent');
+      assert.equal(payload.answers.problem_categories, undefined, 'inactive negative-branch answers absent');
+      // Idempotency-Key and the configured auth header travel on the POST.
+      assert.equal(posts[0].headers['idempotency-key'], code);
+      assert.ok(posts[0].headers['x-analysis-key'], 'the configured auth header is attached');
+    });
+
+    test('a failing webhook retries exactly three attempts and ends failed', async () => {
+      const token = newToken();
+      suiteTokens.push(token);
+      fakeWebhook.failAttempts = Number.MAX_SAFE_INTEGER;
+      try {
+        const res = await submit({ ...validBody(), submission_token: token });
+        assert.equal(res.status, 200, 'the patient always sees success regardless of delivery');
+        assert.match(res.body.data.feedback_code, FEEDBACK_CODE_PATTERN);
+
+        const row = await waitForStatus(token, ['failed']);
+        assert.equal(row?.processing_status, 'failed', 'three bounded attempts end failed');
+
+        const attempts = fakeWebhook.posts.filter((post) => post.body?.feedback_code === res.body.data.feedback_code);
+        assert.equal(attempts.length, 3, 'bounded to three attempts');
+      } finally {
+        fakeWebhook.failAttempts = 0;
+      }
+    });
+
+    test('rows are born pending: delivery has not resolved before the first answer', async () => {
+      const token = newToken();
+      suiteTokens.push(token);
+      fakeWebhook.hold = true;
+      try {
+        const res = await submit({ ...validBody(), submission_token: token });
+        assert.equal(res.status, 200);
+        assert.match(res.body.data.feedback_code, FEEDBACK_CODE_PATTERN);
+
+        // With the fake parking requests, no attempt can have completed:
+        // the row is deterministically still pending.
+        const row = await service.from('feedback_submissions')
+          .select('processing_status')
+          .eq('submission_token_hash', tokenHash(token))
+          .maybeSingle();
+        assert.ifError(row.error);
+        assert.equal(row.data.processing_status, 'pending', 'rows are born pending');
+
+        // Releasing the parked requests completes the delivery.
+        fakeWebhook.hold = false;
+        releaseHeld();
+        const settled = await waitForStatus(token, ['sent']);
+        assert.equal(settled?.processing_status, 'sent');
+      } finally {
+        fakeWebhook.hold = false;
+        releaseHeld();
+      }
+    });
   });
 });
 
