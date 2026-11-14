@@ -61,6 +61,24 @@
 
 export const MAX_BODY_JSON_BYTES = 16384;
 
+const WEBHOOK_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const RESERVED_WEBHOOK_HEADERS = new Set([
+  'content-length', 'content-type', 'host', 'idempotency-key', 'transfer-encoding',
+]);
+const UNSAFE_WEBHOOK_HEADER_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+
+const isValidWebhookAuthHeader = (name, value) => (
+  typeof name === 'string'
+  && name.length > 0
+  && name === name.trim()
+  && WEBHOOK_HEADER_NAME_PATTERN.test(name)
+  && !RESERVED_WEBHOOK_HEADERS.has(name.toLowerCase())
+  && !UNSAFE_WEBHOOK_HEADER_NAMES.has(name.toLowerCase())
+  && typeof value === 'string'
+  && value.length > 0
+  && !/[\u0000-\u001f\u007f]/.test(value)
+);
+
 /** Spam hardening (issue #158): the per-IP budget and its window, plus the
  *  limiter's scope salt (the same DB fixed-window RPC the public clinic
  *  API uses, keyed by hash so no IP address is ever stored). */
@@ -717,8 +735,16 @@ export const makeHandler = (deps = {}) => {
    */
   const deliverAndMark = async (feedbackCode) => {
     try {
-      const authHeader = env.FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER?.trim();
-      const authValue = env.FEEDBACK_ANALYSIS_WEBHOOK_AUTH_VALUE?.trim();
+      const rawAuthHeader = env.FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER;
+      const rawAuthValue = env.FEEDBACK_ANALYSIS_WEBHOOK_AUTH_VALUE;
+      const authHeader = typeof rawAuthHeader === 'string' ? rawAuthHeader.trim() : '';
+      const authValue = typeof rawAuthValue === 'string' ? rawAuthValue.trim() : '';
+      const authConfigPresent = rawAuthHeader !== undefined || rawAuthValue !== undefined;
+      const authConfigValid = !authConfigPresent || (
+        typeof rawAuthHeader === 'string'
+        && rawAuthHeader === authHeader
+        && isValidWebhookAuthHeader(authHeader, authValue)
+      );
       let webhookUrl = null;
       try {
         const parsed = new URL(env.FEEDBACK_ANALYSIS_WEBHOOK_URL ?? '');
@@ -728,8 +754,9 @@ export const makeHandler = (deps = {}) => {
       } catch {
         webhookUrl = null;
       }
-      // A half-configured auth header is the same config error as no URL.
-      if (!webhookUrl || (!authHeader !== !authValue)) {
+      // A malformed URL or auth pair is a configuration error. Refuse it
+      // before reading the stored row or attempting any external request.
+      if (!webhookUrl || !authConfigValid) {
         if (env.FEEDBACK_ANALYSIS_WEBHOOK_URL) {
           console.warn(`feedback webhook delivery skipped: not_configured code=${feedbackCode}`);
         }
@@ -746,12 +773,12 @@ export const makeHandler = (deps = {}) => {
         displayName('doctors', row.doctor_slug),
       ]);
       const payload = buildFeedbackWebhookPayload(row, service, doctor);
-      const headers = {
+      const headers = Object.assign(Object.create(null), {
         'content-type': 'application/json',
         // The receiving workflow can suppress a redelivery of the same
         // event by this key (the appointment webhook's convention).
         'idempotency-key': feedbackCode,
-      };
+      });
       if (authHeader) headers[authHeader] = authValue;
 
       let delivered = false;

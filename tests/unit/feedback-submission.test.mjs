@@ -1256,6 +1256,30 @@ describe('webhook delivery and processing status (issue #162, mocked HTTP)', () 
     assert.equal(fetchImpl.calls.length, 2);
   });
 
+  test('malformed or reserved webhook auth headers are refused before delivery', async () => {
+    const invalidConfigs = [
+      { FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER: 'x-analysis-key\r\ncontent-type', FEEDBACK_ANALYSIS_WEBHOOK_AUTH_VALUE: 'secret' },
+      { FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER: 'content-type', FEEDBACK_ANALYSIS_WEBHOOK_AUTH_VALUE: 'text/plain' },
+      { FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER: 'idempotency-key', FEEDBACK_ANALYSIS_WEBHOOK_AUTH_VALUE: 'overridden' },
+      { FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER: '__proto__', FEEDBACK_ANALYSIS_WEBHOOK_AUTH_VALUE: 'unsafe' },
+      { FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER: 'x-analysis-key', FEEDBACK_ANALYSIS_WEBHOOK_AUTH_VALUE: 'secret\r\ncontent-type: text/plain' },
+    ];
+
+    for (const config of invalidConfigs) {
+      const fetchImpl = mockFetch(
+        submitFeedbackRoutes({ ok: true, code: null, duplicate: false, feedback_code: FEEDBACK_CODE }),
+      );
+      const { status } = await postFeedback(
+        fetchImpl,
+        validBody(),
+        { ...WEBHOOK_ENV, ...config },
+        HUMAN_HEADERS(),
+      );
+      assert.equal(status, 200, 'delivery configuration does not block patient success');
+      assert.equal(fetchImpl.calls.length, 2, 'only limiter + insert RPC ran; no row lookup or webhook request');
+    }
+  });
+
   test('an idempotent replay never re-delivers the webhook event', async () => {
     const fetchImpl = mockFetch(
       submitFeedbackRoutes({ ok: true, code: null, duplicate: true, feedback_code: FEEDBACK_CODE }),
