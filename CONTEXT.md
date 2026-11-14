@@ -205,8 +205,10 @@ and settled decisions below; the glossary holds the complete term list.
   `FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER`/`_VALUE` pair (both or neither;
   a malformed URL or half-pair is a configuration error — the row stays
   `pending` and nothing is attempted, so an unconfigured webhook leaves
-  the submission stored and the patient successful). The payload is built
-  from the STORED row (one service-role read by feedback code): the
+  the submission stored and the patient successful). Transient stored-row
+  reads and status writes retry with bounded backoff; exhausted row reads
+  are marked `failed`. The payload is built
+  from the STORED row (a bounded-retry service-role read by feedback code): the
   agreed contract with `feedback_code`, `submitted_at`, `language`,
   `patient`, `visit` (identifiers plus bilingual display names — a
   lookup failure degrades to nulls, never blocks), `overall_rating`,

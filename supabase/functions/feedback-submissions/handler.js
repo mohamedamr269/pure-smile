@@ -536,6 +536,7 @@ export const FEEDBACK_WEBHOOK_TIMEOUT_MS = 8000;
  *  backoff (FEEDBACK_WEBHOOK_BACKOFF_MS * 2^(attempt-1)) between them. */
 export const FEEDBACK_WEBHOOK_ATTEMPTS = 3;
 export const FEEDBACK_WEBHOOK_BACKOFF_MS = 500;
+const FEEDBACK_STATUS_WRITE_ATTEMPTS = 3;
 
 /** Plain HTTP is allowed only for local development endpoints — including
  *  the Docker test stack's host gateway (host.docker.internal), which the
@@ -677,9 +678,7 @@ export const makeHandler = (deps = {}) => {
   };
 
   /** The stored row (source of truth for the payload): one service-role
-   *  read by the unique feedback code. A failure means the payload cannot
-   *  be built faithfully — delivery is skipped, the row stays pending, and
-   *  only the feedback code is logged (never the patient's data). */
+   *  read by the unique feedback code. */
   const fetchStoredRow = async (feedbackCode) => {
     const columns = [
       'feedback_code', 'created_at', 'language', 'patient_name', 'patient_phone',
@@ -724,12 +723,23 @@ export const makeHandler = (deps = {}) => {
     }
   };
 
+  const markProcessingStatusWithRetries = async (feedbackCode, status) => {
+    for (let attempt = 1; attempt <= FEEDBACK_STATUS_WRITE_ATTEMPTS; attempt += 1) {
+      if (await markProcessingStatus(feedbackCode, status)) return true;
+      if (attempt < FEEDBACK_STATUS_WRITE_ATTEMPTS) {
+        await sleepImpl(FEEDBACK_WEBHOOK_BACKOFF_MS * 2 ** (attempt - 1));
+      }
+    }
+    return false;
+  };
+
   /**
    * Delivery of ONE fresh submission (issue #162). Order: configuration
    * first (a malformed or absent URL is a config error — the row stays
    * pending and NOTHING is attempted, not even the row read), then the
    * row read, the bilingual display names (fail-safe degrade), the bounded
-   * POST attempts, and the status write. Every failure is logged with the
+   * POST attempts, and the status write. Transient row/status writes are
+   * retried; exhausted row reads are marked failed. Every failure is logged with the
    * feedback code only — no name, phone, e-mail, or secret ever reaches a
    * log line.
    */
@@ -763,9 +773,21 @@ export const makeHandler = (deps = {}) => {
         return;
       }
 
-      const row = await fetchStoredRow(feedbackCode);
+      let row = null;
+      for (let attempt = 1; attempt <= FEEDBACK_WEBHOOK_ATTEMPTS; attempt += 1) {
+        try {
+          row = await fetchStoredRow(feedbackCode);
+        } catch {
+          row = null;
+        }
+        if (row) break;
+        if (attempt < FEEDBACK_WEBHOOK_ATTEMPTS) {
+          await sleepImpl(FEEDBACK_WEBHOOK_BACKOFF_MS * 2 ** (attempt - 1));
+        }
+      }
       if (!row || typeof row !== 'object' || typeof row.feedback_code !== 'string') {
-        console.warn(`feedback webhook delivery skipped: lookup_failed code=${feedbackCode}`);
+        const marked = await markProcessingStatusWithRetries(feedbackCode, 'failed');
+        console.warn(`feedback webhook delivery skipped: lookup_failed status_write=${marked ? 'ok' : 'failed'} code=${feedbackCode}`);
         return;
       }
       const [service, doctor] = await Promise.all([
@@ -803,7 +825,7 @@ export const makeHandler = (deps = {}) => {
         }
       }
 
-      const marked = await markProcessingStatus(feedbackCode, delivered ? 'sent' : 'failed');
+      const marked = await markProcessingStatusWithRetries(feedbackCode, delivered ? 'sent' : 'failed');
       if (!delivered) {
         console.warn(`feedback webhook delivery failed: attempts=${FEEDBACK_WEBHOOK_ATTEMPTS} status_write=${marked ? 'ok' : 'failed'} code=${feedbackCode}`);
       } else if (!marked) {

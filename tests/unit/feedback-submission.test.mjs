@@ -1178,6 +1178,76 @@ describe('webhook delivery and processing status (issue #162, mocked HTTP)', () 
     assert.deepEqual(patches[0].body, { processing_status: 'sent' });
   });
 
+  test('a transient stored-row read failure retries before delivering', async () => {
+    const webhook = webhookFake(0);
+    let rowReads = 0;
+    const routes = deliveryRoutes(webhook).map(([selector, respond]) => [
+      selector,
+      (n, url, init) => {
+        if (selector === '/rest/v1/feedback_submissions?feedback_code=eq.' && init.method !== 'PATCH') {
+          rowReads += 1;
+          if (rowReads === 1) return { status: 503, body: {} };
+        }
+        return respond(n, url, init);
+      },
+    ]);
+    const sleeps = [];
+    const fetchImpl = mockFetch(routes);
+    const { status } = await postFeedback(fetchImpl, validBody(), WEBHOOK_ENV, HUMAN_HEADERS(), {
+      sleepImpl: (ms) => { sleeps.push(ms); },
+    });
+    assert.equal(status, 200);
+    assert.equal(rowReads, 2);
+    assert.deepEqual(sleeps, [500]);
+    assert.equal(webhook.posts.length, 1);
+    assert.deepEqual(patchCalls(fetchImpl)[0].body, { processing_status: 'sent' });
+  });
+
+  test('exhausted stored-row reads mark the accepted submission failed', async () => {
+    const webhook = webhookFake(0);
+    const routes = deliveryRoutes(webhook).map(([selector, respond]) => [
+      selector,
+      (n, url, init) => selector === '/rest/v1/feedback_submissions?feedback_code=eq.' && init.method !== 'PATCH'
+        ? { status: 503, body: {} }
+        : respond(n, url, init),
+    ]);
+    const sleeps = [];
+    const fetchImpl = mockFetch(routes);
+    const { status, body } = await postFeedback(fetchImpl, validBody(), WEBHOOK_ENV, HUMAN_HEADERS(), {
+      sleepImpl: (ms) => { sleeps.push(ms); },
+    });
+    assert.equal(status, 200);
+    assert.equal(body.ok, true);
+    assert.deepEqual(sleeps, [500, 1000]);
+    assert.equal(webhook.posts.length, 0);
+    assert.deepEqual(patchCalls(fetchImpl)[0].body, { processing_status: 'failed' });
+  });
+
+  test('transient processing-status write failures are retried', async () => {
+    const webhook = webhookFake(0);
+    let statusWrites = 0;
+    const routes = deliveryRoutes(webhook).map(([selector, respond]) => [
+      selector,
+      (n, url, init) => {
+        if (selector === '/rest/v1/feedback_submissions?feedback_code=eq.' && init.method === 'PATCH') {
+          statusWrites += 1;
+          if (statusWrites < 3) return { status: 503, body: {} };
+        }
+        return respond(n, url, init);
+      },
+    ]);
+    const sleeps = [];
+    const fetchImpl = mockFetch(routes);
+    const { status } = await postFeedback(fetchImpl, validBody(), WEBHOOK_ENV, HUMAN_HEADERS(), {
+      sleepImpl: (ms) => { sleeps.push(ms); },
+    });
+    assert.equal(status, 200);
+    assert.equal(webhook.posts.length, 1);
+    assert.equal(statusWrites, 3);
+    assert.deepEqual(sleeps, [500, 1000]);
+    assert.deepEqual(patchCalls(fetchImpl).at(-1).body, { processing_status: 'sent' });
+  });
+
   test('a hung webhook endpoint can never wedge delivery or the patient', async () => {
     const webhook = webhookFake(Number.POSITIVE_INFINITY);
     const sleeps = [];
