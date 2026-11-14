@@ -194,6 +194,29 @@ and settled decisions below; the glossary holds the complete term list.
   field only for staff/reception, and renders a bilingual review summary
   of every collected answer before consent; the submit button is disabled
   while submitting.
+- **Issue #162 (feedback webhook delivery and processing status)** — after
+  a FRESH insert (never an idempotent replay) the Edge Function delivers
+  the stored submission to the clinic's analysis webhook and moves
+  `processing_status`: `pending -> sent` on a 2xx answer, `pending ->
+  failed` after the bounded retries (three attempts, exponential backoff,
+  per-attempt timeout — a hung endpoint can never wedge delivery). The
+  configuration follows the appointment/chat webhook pattern, entirely
+  server-side env vars: `FEEDBACK_ANALYSIS_WEBHOOK_URL` plus the optional
+  `FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER`/`_VALUE` pair (both or neither;
+  a malformed URL or half-pair is a configuration error — the row stays
+  `pending` and nothing is attempted, so an unconfigured webhook leaves
+  the submission stored and the patient successful). The payload is built
+  from the STORED row (one service-role read by feedback code): the
+  agreed contract with `feedback_code`, `submitted_at`, `language`,
+  `patient`, `visit` (identifiers plus bilingual display names — a
+  lookup failure degrades to nulls, never blocks), `overall_rating`,
+  `answers` (stable IDs, inactive-branch keys already absent from the
+  stored object), `free_text`, `contact_requested`, and an
+  `Idempotency-Key` header so the receiving workflow can suppress
+  redeliveries. Delivery runs AFTER the patient's success answer (in the
+  background under the edge runtime's `waitUntil`), the status write runs
+  under the service role, and failures are logged with the feedback code
+  and attempt counts only — never a name, phone, e-mail, or secret.
 - **Issue #158 (feedback spam hardening)** — the public feedback endpoint
   runs TWO gates before any database call: a per-IP rate limiter reusing the
   existing DB fixed-window RPC `check_public_api_rate_limit` under the

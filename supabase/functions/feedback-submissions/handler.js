@@ -3,9 +3,14 @@
 // One purpose: accept a patient's minimal feedback submission (contact
 // details, required consent, overall 1-5 rating) from the public feedback
 // page, validate EVERYTHING server-side, and store exactly one row with
-// processing status `pending`. The analysis-webhook delivery is deliberately
-// NOT part of this tracer: an unconfigured or failing webhook never blocks
-// the patient's success (spec #156 — the delivery slice arrives later).
+// processing status `pending` — then deliver the stored submission to the
+// clinic's analysis webhook (issue #162) and move the processing status:
+// `pending -> sent` on a 2xx answer, `pending -> failed` after the bounded
+// retries. The patient ALWAYS sees success regardless of the delivery
+// outcome: delivery runs after the success answer (background under the
+// edge runtime's waitUntil), and an unconfigured or failing webhook never
+// blocks the patient's success (same fail-safe principle as the
+// appointment webhook).
 //
 //   * `POST /feedback-submissions` — a JSON body with exactly the allowlisted
 //     fields: submission_token (client-generated idempotency key),
@@ -47,6 +52,12 @@
 //   FEEDBACK_RATE_LIMIT / FEEDBACK_RATE_LIMIT_WINDOW_SECONDS — optional
 //                       knobs for the limiter's per-IP budget (default
 //                       five submissions per ten minutes).
+//   FEEDBACK_ANALYSIS_WEBHOOK_URL — the clinic's analysis webhook endpoint
+//                       (issue #162); absent means the submission stays
+//                       stored as `pending` and the patient still succeeds.
+//   FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER / _VALUE — optional auth header
+//                       pair (both or neither), following the existing
+//                       appointment/chat webhook configuration pattern.
 
 export const MAX_BODY_JSON_BYTES = 16384;
 
@@ -495,6 +506,69 @@ const restRpc = async (fetchImpl, url, anonKey, rpcName, body) => {
   return parsed;
 };
 
+// ---------------------------------------------------------------------------
+// Analysis-webhook delivery (issue #162; parent spec #156).
+// ---------------------------------------------------------------------------
+
+/** Outbound POST budget per attempt: a hung analysis endpoint can never
+ *  wedge delivery, and the bounded retries cap the total work. */
+export const FEEDBACK_WEBHOOK_TIMEOUT_MS = 8000;
+
+/** The bounded retry budget: three attempts total, with exponential
+ *  backoff (FEEDBACK_WEBHOOK_BACKOFF_MS * 2^(attempt-1)) between them. */
+export const FEEDBACK_WEBHOOK_ATTEMPTS = 3;
+export const FEEDBACK_WEBHOOK_BACKOFF_MS = 500;
+
+/** Plain HTTP is allowed only for local development endpoints — including
+ *  the Docker test stack's host gateway (host.docker.internal), which the
+ *  integration suite's injected webhook fake listens behind. */
+const isLocalDevelopmentHost = (hostname) => {
+  const normalized = hostname.toLowerCase();
+  return normalized === 'localhost'
+    || normalized.endsWith('.localhost')
+    || normalized === '127.0.0.1'
+    || normalized === '[::1]'
+    || normalized === 'host.docker.internal'
+    || normalized.endsWith('.docker.internal');
+};
+
+/**
+ * The agreed webhook payload (parent spec #156): `feedback_code`,
+ * `submitted_at`, `language`, `patient` (name/phone/email), `visit`
+ * (service and doctor identifiers PLUS display names, visit date),
+ * `overall_rating`, `answers` (stable question IDs; inactive-branch
+ * answers are already absent from the stored row), `free_text`,
+ * `contact_requested`. Built from the STORED row so the analysis pipeline
+ * sees exactly what the clinic systems hold.
+ */
+const buildFeedbackWebhookPayload = (row, service, doctor) => ({
+  feedback_code: row.feedback_code,
+  submitted_at: row.created_at,
+  language: row.language,
+  patient: {
+    name: row.patient_name,
+    phone: row.patient_phone,
+    email: row.patient_email,
+  },
+  visit: {
+    service: {
+      slug: row.service_slug,
+      name_ar: service?.name_ar ?? null,
+      name_en: service?.name_en ?? null,
+    },
+    doctor: {
+      slug: row.doctor_slug,
+      name_ar: doctor?.name_ar ?? null,
+      name_en: doctor?.name_en ?? null,
+    },
+    visit_date: row.visit_date,
+  },
+  overall_rating: row.overall_rating,
+  answers: row.answers,
+  free_text: row.free_text,
+  contact_requested: row.contact_requested,
+});
+
 /** SHA-256 hex of a string (WebCrypto, available in Deno and Node >= 15).
  *  Used to key the rate limiter: no IP address is ever stored, only this
  *  salted hash. */
@@ -510,6 +584,18 @@ export const makeHandler = (deps = {}) => {
   // The Cairo calendar "today" anchors the visit-date rule; tests inject a
   // fixed value so the future-date rejection is deterministic.
   const todayCairo = deps.todayCairo;
+
+  // Delivery knobs (issue #162): per-attempt timeout, the backoff sleep,
+  // and the background scheduler. Under the Deno edge runtime delivery
+  // runs via EdgeRuntime.waitUntil so the patient never waits for the
+  // webhook; in Node tests (no EdgeRuntime) it awaits inline, which keeps
+  // the mocked HTTP flow deterministic.
+  const webhookTimeoutMs = deps.webhookTimeoutMs ?? FEEDBACK_WEBHOOK_TIMEOUT_MS;
+  const sleepImpl = deps.sleepImpl ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const waitUntil = deps.waitUntilImpl
+    ?? (typeof EdgeRuntime !== 'undefined' && typeof EdgeRuntime?.waitUntil === 'function'
+      ? EdgeRuntime.waitUntil.bind(EdgeRuntime)
+      : null);
 
   // Spam hardening (issue #158): the per-IP budget and window, clamped by
   // the limiter RPC itself, overridable by deployment env.
@@ -546,6 +632,160 @@ export const makeHandler = (deps = {}) => {
       };
     }
     return { allowed: true };
+  };
+
+  /** Bilingual catalog display name for the payload's visit block
+   *  (issue #162). Any lookup failure degrades to null names — a missing
+   *  display name must never block delivery (fail-safe). */
+  const displayName = async (table, slug) => {
+    try {
+      const res = await fetchImpl(
+        `${SUPABASE_URL}/rest/v1/${table}?slug=eq.${encodeURIComponent(slug)}&select=slug,name_ar,name_en`,
+        {
+          headers: {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+          },
+        },
+      );
+      if (!res.ok) return { slug, name_ar: null, name_en: null };
+      const rows = await res.json();
+      const found = Array.isArray(rows) ? rows[0] : undefined;
+      if (!found) return { slug, name_ar: null, name_en: null };
+      return { slug, name_ar: found.name_ar ?? null, name_en: found.name_en ?? null };
+    } catch {
+      return { slug, name_ar: null, name_en: null };
+    }
+  };
+
+  /** The stored row (source of truth for the payload): one service-role
+   *  read by the unique feedback code. A failure means the payload cannot
+   *  be built faithfully — delivery is skipped, the row stays pending, and
+   *  only the feedback code is logged (never the patient's data). */
+  const fetchStoredRow = async (feedbackCode) => {
+    const columns = [
+      'feedback_code', 'created_at', 'language', 'patient_name', 'patient_phone',
+      'patient_email', 'service_slug', 'doctor_slug', 'visit_date',
+      'overall_rating', 'answers', 'free_text', 'contact_requested',
+    ].join(',');
+    const res = await fetchImpl(
+      `${SUPABASE_URL}/rest/v1/feedback_submissions?feedback_code=eq.${encodeURIComponent(feedbackCode)}&select=${columns}`,
+      {
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+        },
+      },
+    );
+    if (!res.ok) return null;
+    const rows = await res.json().catch(() => null);
+    return Array.isArray(rows) ? rows[0] ?? null : null;
+  };
+
+  /** The processing-status write: `pending -> sent` on a 2xx webhook
+   *  answer, `pending -> failed` after the bounded retries. Runs under the
+   *  service role; the anon key never writes status. */
+  const markProcessingStatus = async (feedbackCode, status) => {
+    try {
+      const res = await fetchImpl(
+        `${SUPABASE_URL}/rest/v1/feedback_submissions?feedback_code=eq.${encodeURIComponent(feedbackCode)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+            'content-type': 'application/json',
+            Prefer: 'return=minimal',
+          },
+          body: JSON.stringify({ processing_status: status }),
+        },
+      );
+      return res.ok;
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * Delivery of ONE fresh submission (issue #162). Order: configuration
+   * first (a malformed or absent URL is a config error — the row stays
+   * pending and NOTHING is attempted, not even the row read), then the
+   * row read, the bilingual display names (fail-safe degrade), the bounded
+   * POST attempts, and the status write. Every failure is logged with the
+   * feedback code only — no name, phone, e-mail, or secret ever reaches a
+   * log line.
+   */
+  const deliverAndMark = async (feedbackCode) => {
+    try {
+      const authHeader = env.FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER?.trim();
+      const authValue = env.FEEDBACK_ANALYSIS_WEBHOOK_AUTH_VALUE?.trim();
+      let webhookUrl = null;
+      try {
+        const parsed = new URL(env.FEEDBACK_ANALYSIS_WEBHOOK_URL ?? '');
+        const isHttps = parsed.protocol === 'https:';
+        const isLocalHttp = parsed.protocol === 'http:' && isLocalDevelopmentHost(parsed.hostname);
+        if (isHttps || isLocalHttp) webhookUrl = parsed;
+      } catch {
+        webhookUrl = null;
+      }
+      // A half-configured auth header is the same config error as no URL.
+      if (!webhookUrl || (!authHeader !== !authValue)) {
+        if (env.FEEDBACK_ANALYSIS_WEBHOOK_URL) {
+          console.warn(`feedback webhook delivery skipped: not_configured code=${feedbackCode}`);
+        }
+        return;
+      }
+
+      const row = await fetchStoredRow(feedbackCode);
+      if (!row || typeof row !== 'object' || typeof row.feedback_code !== 'string') {
+        console.warn(`feedback webhook delivery skipped: lookup_failed code=${feedbackCode}`);
+        return;
+      }
+      const [service, doctor] = await Promise.all([
+        displayName('services', row.service_slug),
+        displayName('doctors', row.doctor_slug),
+      ]);
+      const payload = buildFeedbackWebhookPayload(row, service, doctor);
+      const headers = {
+        'content-type': 'application/json',
+        // The receiving workflow can suppress a redelivery of the same
+        // event by this key (the appointment webhook's convention).
+        'idempotency-key': feedbackCode,
+      };
+      if (authHeader) headers[authHeader] = authValue;
+
+      let delivered = false;
+      for (let attempt = 1; attempt <= FEEDBACK_WEBHOOK_ATTEMPTS; attempt += 1) {
+        try {
+          const res = await fetchImpl(webhookUrl.toString(), {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(webhookTimeoutMs),
+          });
+          if (res.ok) {
+            delivered = true;
+            break;
+          }
+        } catch {
+          // Transport failure (refused, DNS, timeout): fall through to the
+          // next attempt after the exponential backoff.
+        }
+        if (attempt < FEEDBACK_WEBHOOK_ATTEMPTS) {
+          await sleepImpl(FEEDBACK_WEBHOOK_BACKOFF_MS * 2 ** (attempt - 1));
+        }
+      }
+
+      const marked = await markProcessingStatus(feedbackCode, delivered ? 'sent' : 'failed');
+      if (!delivered) {
+        console.warn(`feedback webhook delivery failed: attempts=${FEEDBACK_WEBHOOK_ATTEMPTS} status_write=${marked ? 'ok' : 'failed'} code=${feedbackCode}`);
+      } else if (!marked) {
+        console.warn(`feedback webhook status write failed: code=${feedbackCode}`);
+      }
+    } catch {
+      // The delivery path can never crash the request or leak details.
+      console.warn(`feedback webhook delivery errored: code=${feedbackCode}`);
+    }
   };
 
   return async function handler(req) {
@@ -647,14 +887,25 @@ export const makeHandler = (deps = {}) => {
       && typeof verdict.feedback_code === 'string'
       && FEEDBACK_CODE_PATTERN.test(verdict.feedback_code)
     ) {
-      return json({
-        ok: true,
-        code: null,
-        data: {
-          feedback_code: verdict.feedback_code,
-          duplicate: verdict.duplicate === true,
-        },
-      });
+      const data = {
+        feedback_code: verdict.feedback_code,
+        duplicate: verdict.duplicate === true,
+      };
+      const respond = () => json({ ok: true, code: null, data });
+      // An idempotent replay returns the committed answer WITHOUT another
+      // delivery: one webhook event per stored row, ever.
+      if (data.duplicate) return respond();
+
+      // Delivery (issue #162): pending -> sent / failed, after the
+      // patient's success answer. Under the edge runtime it runs in the
+      // background via waitUntil; in Node tests it awaits inline.
+      const work = deliverAndMark(data.feedback_code);
+      if (waitUntil) {
+        waitUntil(work);
+        return respond();
+      }
+      await work;
+      return respond();
     }
 
     const code = verdict && typeof verdict === 'object' ? verdict.code : null;
