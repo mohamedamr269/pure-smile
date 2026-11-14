@@ -25,7 +25,8 @@ with runnable examples in [`docs/api/curl-examples.md`](../../docs/api/curl-exam
   returned.
 - **No patient data and no appointment history.** Availability reads the
   slots RPC (`public.available_slots(text, text[], date)`), which returns
-  only start instants and Africa/Cairo labels.
+  only UTC start instants and Africa/Cairo 12-hour display labels with AM/PM.
+  Pass `start` unchanged to booking/rescheduling; never derive it from `label`.
 - **Server-side rate limiting.** Every request consumes a bounded
   fixed-window counter in Postgres (`public.check_public_api_rate_limit`)
   — one bucket per anonymous client (SHA-256 of the gateway-owned

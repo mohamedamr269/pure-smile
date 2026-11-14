@@ -24,12 +24,12 @@
 //   APPOINTMENT_WEBHOOK_AUTH_VALUE   - optional auth header value
 //   PUBLIC_APP_URL                   - site origin used for the self-service link
 //
-// Delivery semantics (guarded by `appointment_access_tokens`, issues #32/#7):
-//   * exactly ONE live self-service token and ONE webhook event per
-//     appointment; the raw token exists only inside the event payload,
+// Delivery semantics (guarded by `appointment_access_tokens`, issues #32/#7/#166):
+//   * exactly ONE primary booking token per appointment; reschedule events
+//     add non-primary secure links so every delivered update remains usable,
 //   * a repeat request (double submit, client retry, concurrent booking)
-//     reuses the existing token row answer without contacting the webhook
-//     again (the unique `appointment_id` index is the storage-level guard),
+//     reuses the existing primary token row without contacting the webhook
+//     again (the unique partial primary-token index is the storage guard),
 //   * a FAILED delivery drops the undelivered token row so a later retry can
 //     still deliver exactly once.
 
@@ -53,6 +53,66 @@ export const randomToken = () => {
   let binary = '';
   for (const b of bytes) binary += String.fromCharCode(b);
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+
+const bytesToBase64Url = (bytes) => {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+
+const base64UrlToBytes = (value) => {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const binary = atob(base64 + '='.repeat((4 - (base64.length % 4)) % 4));
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+};
+
+/** Derive a purpose-specific encryption key from the platform service key.
+ *  The database stores only this authenticated ciphertext, never the raw link
+ *  token; a database-only disclosure is therefore insufficient to recover it. */
+const deriveRescheduleEnvelopeKey = async (serviceRoleKey, usages) => {
+  const material = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(serviceRoleKey),
+    'HKDF',
+    false,
+    ['deriveKey'],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: new TextEncoder().encode('pure-smile:reschedule-link-envelope:v1'),
+      info: new TextEncoder().encode('appointment-webhook/self-service-token'),
+    },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    usages,
+  );
+};
+
+const encryptRescheduleToken = async (token, serviceRoleKey) => {
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveRescheduleEnvelopeKey(serviceRoleKey, ['encrypt']);
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: nonce },
+    key,
+    new TextEncoder().encode(token),
+  );
+  return `v1.${bytesToBase64Url(nonce)}.${bytesToBase64Url(new Uint8Array(ciphertext))}`;
+};
+
+const decryptRescheduleToken = async (envelope, serviceRoleKey) => {
+  const match = /^v1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(envelope);
+  if (!match) throw new Error('unsupported token envelope');
+  const key = await deriveRescheduleEnvelopeKey(serviceRoleKey, ['decrypt']);
+  const plaintext = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: base64UrlToBytes(match[1]) },
+    key,
+    base64UrlToBytes(match[2]),
+  );
+  return new TextDecoder().decode(plaintext);
 };
 
 const json = (body, status = 200) =>
@@ -212,6 +272,7 @@ export function makeHandler(deps = {}) {
         authHeader,
         authValue: APPOINTMENT_WEBHOOK_AUTH_VALUE,
         webhookTimeoutMs,
+        makeToken,
       });
     }
 
@@ -265,7 +326,7 @@ export function makeHandler(deps = {}) {
       // usable token or post another event. The raw token is not recoverable,
       // so an existing row means delivery already happened.
       const existing = await fetchImpl(
-        `${SUPABASE_URL}/rest/v1/appointment_access_tokens?appointment_id=eq.${encodeURIComponent(appointment.id)}&select=token_hash&limit=1`,
+        `${SUPABASE_URL}/rest/v1/appointment_access_tokens?appointment_id=eq.${encodeURIComponent(appointment.id)}&is_primary=eq.true&select=token_hash&limit=1`,
         { headers: serviceHeaders },
       );
       if (!existing.ok) return json({ sent: false, reason: 'token_failed' });
@@ -285,14 +346,14 @@ export function makeHandler(deps = {}) {
           'content-type': 'application/json',
           Prefer: 'return=minimal',
         },
-        body: JSON.stringify({ token_hash: tokenHash, appointment_id: appointment.id }),
+        body: JSON.stringify({ token_hash: tokenHash, appointment_id: appointment.id, is_primary: true }),
       });
       if (!insert.ok) {
-        // Unique appointment_id: a concurrent request already stored the one
-        // live token. Do not mint another or post a second event.
+        // The unique primary-token index means a concurrent request already
+        // stored the booking link. Do not mint another or post a second event.
         if (insert.status === 409) {
           const concurrent = await fetchImpl(
-            `${SUPABASE_URL}/rest/v1/appointment_access_tokens?appointment_id=eq.${encodeURIComponent(appointment.id)}&select=token_hash&limit=1`,
+            `${SUPABASE_URL}/rest/v1/appointment_access_tokens?appointment_id=eq.${encodeURIComponent(appointment.id)}&is_primary=eq.true&select=token_hash&limit=1`,
             { headers: serviceHeaders },
           );
           if (concurrent.ok) {
@@ -471,6 +532,73 @@ async function deliverVerificationCode({
   return json({ sent: true });
 }
 
+/** Prepare a stable, secure patient link for a reschedule delivery. The raw
+ *  token is encrypted in the outbox before use so retries send the same URL;
+ *  only its SHA-256 hash is stored in the access-token table. */
+async function reschedulePayloadWithLink({ eventRow, env, fetchImpl, serviceHeaders, makeToken }) {
+  if (typeof eventRow.appointment_id !== 'string' || typeof eventRow.id !== 'string') {
+    throw new Error('invalid reschedule event');
+  }
+  const serviceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY;
+  let token;
+  if (typeof eventRow.self_service_token_envelope === 'string'
+    && eventRow.self_service_token_envelope.length > 0) {
+    token = await decryptRescheduleToken(eventRow.self_service_token_envelope, serviceRoleKey);
+  } else {
+    token = makeToken();
+    const envelope = await encryptRescheduleToken(token, serviceRoleKey);
+    const save = await fetchImpl(
+      `${env.SUPABASE_URL}/rest/v1/appointment_webhook_events?id=eq.${encodeURIComponent(eventRow.id)}&status=eq.processing`,
+      {
+        method: 'PATCH',
+        headers: { ...serviceHeaders, 'content-type': 'application/json', Prefer: 'return=minimal' },
+        body: JSON.stringify({ self_service_token_envelope: envelope }),
+      },
+    );
+    if (!save.ok) throw new Error('token envelope save failed');
+    eventRow.self_service_token_envelope = envelope;
+  }
+
+  const tokenHash = await sha256Hex(token);
+  const tokenUrl = `${env.SUPABASE_URL}/rest/v1/appointment_access_tokens?token_hash=eq.${encodeURIComponent(tokenHash)}&select=appointment_id&limit=1`;
+  const existingResponse = await fetchImpl(tokenUrl, { headers: serviceHeaders });
+  if (!existingResponse.ok) throw new Error('token lookup failed');
+  const existingRows = await existingResponse.json();
+  if (Array.isArray(existingRows) && existingRows.length > 0) {
+    if (existingRows[0]?.appointment_id !== eventRow.appointment_id) {
+      throw new Error('token appointment mismatch');
+    }
+  } else {
+    const insert = await fetchImpl(`${env.SUPABASE_URL}/rest/v1/appointment_access_tokens`, {
+      method: 'POST',
+      headers: { ...serviceHeaders, 'content-type': 'application/json', Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        token_hash: tokenHash,
+        appointment_id: eventRow.appointment_id,
+        is_primary: false,
+      }),
+    });
+    if (!insert.ok) {
+      if (insert.status !== 409) throw new Error('token insert failed');
+      const racedResponse = await fetchImpl(tokenUrl, { headers: serviceHeaders });
+      if (!racedResponse.ok) throw new Error('token race lookup failed');
+      const racedRows = await racedResponse.json();
+      if (!Array.isArray(racedRows) || racedRows[0]?.appointment_id !== eventRow.appointment_id) {
+        throw new Error('token race mismatch');
+      }
+    }
+  }
+
+  return {
+    ...eventRow.payload,
+    self_service: {
+      url: `${env.PUBLIC_APP_URL.replace(/\/+$/, '')}/appointment/${encodeURIComponent(token)}`,
+      reschedule_until: 'visit start (Africa/Cairo)',
+      cancel_until: '3 hours before visit start (Africa/Cairo)',
+    },
+  };
+}
+
 /** Deliver database-triggered change snapshots. The trigger records either the
  * patient token hash or the authenticated staff user ID, so knowing an
  * appointment ID alone can never authorize delivery. */
@@ -485,6 +613,7 @@ async function deliverChangeEvents({
   authHeader,
   authValue,
   webhookTimeoutMs,
+  makeToken,
 }) {
   const serviceHeaders = {
     apikey: env.SUPABASE_SERVICE_ROLE_KEY,
@@ -517,7 +646,7 @@ async function deliverChangeEvents({
   }
 
   const query = new URLSearchParams({
-    select: 'id,payload,attempts',
+    select: 'id,appointment_id,event_type,payload,attempts,self_service_token_envelope',
     status: 'in.(pending,failed)',
     attempts: 'lt.5',
     order: 'created_at.asc',
@@ -568,12 +697,45 @@ async function deliverChangeEvents({
 
     let sent = false;
     try {
-      const headers = { 'content-type': 'application/json', 'Idempotency-Key': eventRow.payload.event_id };
+      let deliveryPayload = eventRow.payload;
+      if (eventRow.event_type === 'appointment.rescheduled'
+        || eventRow.payload.event === 'appointment.rescheduled') {
+        try {
+          deliveryPayload = await reschedulePayloadWithLink({
+            eventRow,
+            env,
+            fetchImpl,
+            serviceHeaders,
+            makeToken,
+          });
+        } catch {
+          deliveryPayload = null;
+        }
+      }
+
+      if (!deliveryPayload) {
+        failed += 1;
+        try {
+          await fetchImpl(
+            `${env.SUPABASE_URL}/rest/v1/appointment_webhook_events?id=eq.${encodeURIComponent(eventRow.id)}&status=eq.processing`,
+            {
+              method: 'PATCH',
+              headers: { ...serviceHeaders, 'content-type': 'application/json', Prefer: 'return=minimal' },
+              body: JSON.stringify({ status: 'failed', sent_at: null }),
+            },
+          );
+        } catch {
+          // A later delivery attempt can recover the prepared encrypted link.
+        }
+        continue;
+      }
+
+      const headers = { 'content-type': 'application/json', 'Idempotency-Key': deliveryPayload.event_id };
       if (authHeader) headers[authHeader] = authValue.trim();
       const response = await fetchImpl(webhookUrl.toString(), {
         method: 'POST',
         headers,
-        body: JSON.stringify(eventRow.payload),
+        body: JSON.stringify(deliveryPayload),
         signal: AbortSignal.timeout(webhookTimeoutMs),
       });
       sent = response.ok;
@@ -587,7 +749,11 @@ async function deliverChangeEvents({
         {
           method: 'PATCH',
           headers: { ...serviceHeaders, 'content-type': 'application/json', Prefer: 'return=minimal' },
-          body: JSON.stringify({ status: sent ? 'sent' : 'failed', sent_at: sent ? new Date(nowMs()).toISOString() : null }),
+          body: JSON.stringify({
+            status: sent ? 'sent' : 'failed',
+            sent_at: sent ? new Date(nowMs()).toISOString() : null,
+            ...(sent ? { self_service_token_envelope: null } : {}),
+          }),
         },
       );
     } catch {

@@ -104,6 +104,16 @@ export const CLINIC_HOUR_KEYS = ['day', 'dayEn', 'time', 'timeEn'];
 // Slot rows from `available_slots`: start instant + Cairo wall label, nothing else.
 export const SLOT_FIELDS = ['start', 'label'];
 
+/** Public display labels use the site's unambiguous English 12-hour format.
+ *  The database label remains a Cairo-local HH24:MI value for booking math. */
+export const formatAvailabilityLabel = (label) => {
+  const match = /^(?:([01]\d|2[0-3])):([0-5]\d)$/.exec(label);
+  if (!match) throw new BackendUnavailable('slot label');
+  const hour = Number(match[1]);
+  const hour12 = hour % 12 || 12;
+  return `${hour12}:${match[2]} ${hour < 12 ? 'AM' : 'PM'}`;
+};
+
 // Availability/request bounds (the server-authoritative rules live in the
 // SQL RPCs; these are request-shape bounds on top).
 export const MAX_SERVICES_PER_QUERY = 6;
@@ -631,12 +641,12 @@ export function makeHandler(deps = {}) {
         slots: slotList.map((slot) => {
           const isPlainSlot = isRecord(slot)
             && typeof slot.start === 'string' && slot.start.length <= 64
-            && typeof slot.label === 'string' && slot.label.length <= 8;
+            && typeof slot.label === 'string';
           if (!isPlainSlot) throw new BackendUnavailable('slot shape');
           const narrows = pickFields(slot, SLOT_FIELDS);
           return {
             start: narrows.start,
-            label: narrows.label,
+            label: formatAvailabilityLabel(narrows.label),
           };
         }),
       };

@@ -507,7 +507,7 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
     return `/v1/availability?${params}`;
   };
 
-  test('availability: per-day responses narrow to {date, code, slots:[{start,label}]}, args forwarded verbatim', async () => {
+  test('availability: labels are Cairo-local 12-hour display values while UTC starts remain verbatim', async () => {
     const fetchImpl = mockFetch([
       ...rateLimitRoutes(granted(50)),
       ['/rpc/available_slots', (_n, _url, init) => ({
@@ -518,6 +518,9 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
           slots: [
             { start: '2026-11-04T10:15:00Z', label: '12:15', sneaky_internal: 'strip me' },
             { start: '2026-11-04T10:30:00Z', label: '12:30' },
+            { start: '2026-11-04T11:30:00Z', label: '13:30' },
+            { start: '2026-11-04T00:00:00Z', label: '02:00' },
+            { start: '2026-11-04T22:00:00Z', label: '00:00' },
           ],
         },
       })],
@@ -533,8 +536,11 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
       date: '2026-11-04',
       code: null,
       slots: [
-        { start: '2026-11-04T10:15:00Z', label: '12:15' },
-        { start: '2026-11-04T10:30:00Z', label: '12:30' },
+        { start: '2026-11-04T10:15:00Z', label: '12:15 PM' },
+        { start: '2026-11-04T10:30:00Z', label: '12:30 PM' },
+        { start: '2026-11-04T11:30:00Z', label: '1:30 PM' },
+        { start: '2026-11-04T00:00:00Z', label: '2:00 AM' },
+        { start: '2026-11-04T22:00:00Z', label: '12:00 AM' },
       ],
     });
     assert.ok(!JSON.stringify(body).includes('sneaky_internal'));

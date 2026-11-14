@@ -1,6 +1,6 @@
 # Booking Webhook Delivery (issues #7; supersedes the confirmation e-mail delivery)
 
-**Status: accepted (issue #7 product decision: WhatsApp first, e-mail retired)**
+**Status: accepted (issue #7; reschedule-link addendum in issue #166)**
 
 After a new patient or receptionist booking succeeds, the confirmed visit is
 delivered best-effort as a `POST` of a minimal booking event to a
@@ -15,7 +15,7 @@ the optional patient e-mail stays a contact field on the patient record and
 is included in the webhook event **only when the patient supplied one**. The
 WhatsApp workflow keys off the phone number, which every booking has.
 
-What the event carries: `event`/`type` (`appointment.created`), the readable
+The creation event carries `event`/`type` (`appointment.created`), the readable
 booking reference, patient name and phone (plus e-mail when present), the
 doctor and the itemized service list with bilingual display names, the
 Cairo-local date and time (plus the absolute `starts_at` instant and
@@ -28,11 +28,12 @@ Unchanged guarantees, reverified by tests:
   missing configuration or failed delivery can never delay, undo, or fake a
   confirmed booking; the patient keeps the on-page confirmation and is
   directed to contact the clinic.
-- **Self-service links unchanged (issues #32/#33).** Exactly one live
-  self-service token per appointment, stored ONLY as its SHA-256 hash in
-  `appointment_access_tokens`; rescheduling until the visit starts and patient
-  cancellation until 3 hours before it; the link is single-use (cancelling
-  removes the token rows).
+- **Self-service links (issues #32/#33/#166).** The initial booking link and
+  each successful reschedule notification have unguessable tokens whose
+  SHA-256 hashes are stored in `appointment_access_tokens`. Previously
+  delivered links remain usable until cancellation removes all token rows.
+  Rescheduling is allowed until the visit starts; patient cancellation is
+  allowed until 3 hours before it.
 - **Token is released only to the webhook event.** The endpoint is server-side
   and optionally authenticated with an operator-configured header
   (`APPOINTMENT_WEBHOOK_AUTH_HEADER` / `..._AUTH_VALUE`, supplied later by the
@@ -48,6 +49,13 @@ Unchanged guarantees, reverified by tests:
   business-safe reason codes (`webhook_not_configured`, `webhook_failed`,
   `token_failed`, …); the endpoint URL, its auth header, the service-role
   key, and raw provider error text never appear in logs, responses, or events.
-- **Only creation triggers the event.** A new receptionist booking triggers
-  the same event; staff reschedules, status changes, and cancellations remain
-  manual notifications.
+- **Lifecycle events.** A new receptionist booking triggers
+  `appointment.created`; a successful patient or staff reschedule emits
+  `appointment.rescheduled` with the new secure self-service URL and the same
+  Cairo-local cutoff policy; cancellation emits `appointment.cancelled`
+  without a self-service URL.
+- **Retry-safe token confidentiality (issue #166).** The reschedule URL token
+  is never stored in plaintext in the outbox. Its authenticated ciphertext is
+  stored separately from the event payload until delivery succeeds, so retry
+  sends the same URL. Only the authenticated clinic webhook receives the raw
+  link.

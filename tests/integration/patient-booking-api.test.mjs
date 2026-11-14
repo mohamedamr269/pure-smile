@@ -30,6 +30,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
+import { makeHandler as makeAppointmentWebhookHandler } from '../../supabase/functions/appointment-webhook/handler.js';
 
 const URL = process.env.SUPABASE_TEST_URL;
 const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
@@ -550,6 +551,136 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.equal(afterCancel.body.code, 'not_found');
   });
 
+  test('reschedule webhook includes a usable secure link and Cairo cutoff policy', async () => {
+    const { body: booked } = await bookViaApi({
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: selfServiceBookingSlot,
+      full_name: `مريض اختبار ${RUN_TAG}`,
+      phone: phoneFor('r'),
+      email: `pt-r-${RUN_TAG}@clinic-test.local`,
+    }, `it-${RUN_TAG}-reschedule-link`);
+    assert.equal(booked.ok, true, JSON.stringify(booked));
+    const appointment = await trackCreatedRows(booked.data.booking_reference);
+    const originalToken = await mintLinkToken(appointment.id);
+
+    const targetDay = addDays(cairoToday(), 7);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${targetDay}&to=${targetDay}`,
+    );
+    assert.equal(availability.status, 200, JSON.stringify(availability.body));
+    const target = availability.body.data.days.flatMap((day) => day.slots ?? [])
+      .find((slot) => Date.parse(slot.start) > Date.now() + 3 * 60 * 60 * 1000);
+    assert.ok(target, 'the API must offer a future reschedule slot');
+
+    const moved = await service.rpc('self_service_reschedule', {
+      p_token: originalToken,
+      p_start: target.start,
+      p_session_token: null,
+    });
+    assert.ifError(moved.error);
+    assert.deepEqual(moved.data, { ok: true, code: null });
+
+    const webhookEvents = [];
+    const webhookHandler = makeAppointmentWebhookHandler({
+      env: {
+        SUPABASE_URL: URL,
+        SUPABASE_ANON_KEY: ANON_KEY,
+        SUPABASE_SERVICE_ROLE_KEY: SERVICE_KEY,
+        APPOINTMENT_WEBHOOK_URL: 'https://n8n.clinic-test.local/events',
+        PUBLIC_APP_URL: 'https://pure-smile-test.local',
+      },
+      fetchImpl: async (input, init = {}) => {
+        const targetUrl = String(input);
+        if (targetUrl.startsWith('https://n8n.clinic-test.local/')) {
+          webhookEvents.push(JSON.parse(init.body));
+          return new Response(null, { status: 204 });
+        }
+        return globalThis.fetch(input, init);
+      },
+    });
+    const delivery = await webhookHandler(new Request('https://edge.test/appointment-webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ delivery: 'changes', appointmentId: appointment.id, token: originalToken }),
+    }));
+    assert.equal(delivery.status, 200);
+    assert.deepEqual(await delivery.json(), { sent: true, delivered: 1, failed: 0 });
+    assert.equal(webhookEvents.length, 1);
+
+    const event = webhookEvents[0];
+    assert.equal(event.event, 'appointment.rescheduled');
+    assert.equal(Date.parse(event.schedule.starts_at), Date.parse(target.start),
+      'the webhook event preserves the selected instant regardless of equivalent UTC serialization');
+    const link = new globalThis.URL(event.self_service.url);
+    assert.equal(link.origin, 'https://pure-smile-test.local');
+    assert.match(link.pathname, /^\/appointment\/[A-Za-z0-9_-]{40,}$/);
+    assert.equal(event.self_service.reschedule_until, 'visit start (Africa/Cairo)');
+    assert.equal(event.self_service.cancel_until, '3 hours before visit start (Africa/Cairo)');
+
+    const newToken = decodeURIComponent(link.pathname.split('/').at(-1));
+    const newTokenHash = crypto.createHash('sha256').update(newToken).digest('hex');
+    const storedToken = await service.from('appointment_access_tokens').select('appointment_id,is_primary')
+      .eq('token_hash', newTokenHash).maybeSingle();
+    assert.ifError(storedToken.error);
+    assert.deepEqual(storedToken.data, { appointment_id: appointment.id, is_primary: false });
+    const linkedAppointment = await service.rpc('self_service_get', {
+      p_token: newToken,
+      p_session_token: null,
+    });
+    assert.ifError(linkedAppointment.error);
+    assert.equal(linkedAppointment.data.ok, true, 'the newly delivered link authorizes the moved appointment');
+    assert.equal(Date.parse(linkedAppointment.data.appointment.starts_at), Date.parse(target.start));
+    const originalLinkStillWorks = await service.rpc('self_service_get', {
+      p_token: originalToken,
+      p_session_token: null,
+    });
+    assert.ifError(originalLinkStillWorks.error);
+    assert.equal(originalLinkStillWorks.data.ok, true,
+      'issuing a reschedule link does not invalidate the original link');
+
+    const nextDay = addDays(cairoToday(), 8);
+    const nextAvailability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${nextDay}&to=${nextDay}`,
+    );
+    assert.equal(nextAvailability.status, 200, JSON.stringify(nextAvailability.body));
+    const nextTarget = nextAvailability.body.data.days.flatMap((day) => day.slots ?? [])
+      .find((slot) => Date.parse(slot.start) > Date.now() + 3 * 60 * 60 * 1000);
+    assert.ok(nextTarget, 'a future slot must be available for the delivered link');
+    const secondMove = await service.rpc('self_service_reschedule', {
+      p_token: newToken,
+      p_start: nextTarget.start,
+      p_session_token: null,
+    });
+    assert.ifError(secondMove.error);
+    assert.deepEqual(secondMove.data, { ok: true, code: null },
+      'the newly delivered link can reschedule the appointment again');
+    const cancellation = await service.rpc('self_service_cancel', {
+      p_token: newToken,
+      p_session_token: null,
+    });
+    assert.ifError(cancellation.error);
+    assert.deepEqual(cancellation.data, { ok: true, code: null },
+      'the newly delivered link can cancel the appointment within the allowed window');
+    const remainingLinks = await service.from('appointment_access_tokens').select('token_hash')
+      .eq('appointment_id', appointment.id);
+    assert.ifError(remainingLinks.error);
+    assert.equal(remainingLinks.data.length, 0,
+      'cancellation revokes both the original and reschedule links');
+
+    const outbox = await service.from('appointment_webhook_events')
+      .select('payload,self_service_token_envelope,status')
+      .eq('appointment_id', appointment.id)
+      .eq('event_type', 'appointment.rescheduled')
+      .order('created_at', { ascending: true })
+      .limit(1).single();
+    assert.ifError(outbox.error);
+    assert.equal(outbox.data.status, 'sent');
+    assert.equal(outbox.data.self_service_token_envelope, null,
+      'encrypted retry material is removed after delivery is acknowledged');
+    assert.ok(!JSON.stringify(outbox.data.payload).includes(newToken));
+  });
+
   test('cutoffs: the server-side cancellation cutoff is authoritative', async (t) => {
     // Anchor the visit inside the (2h, 3h)-before-now window: past the 2-hour
     // booking lead, inside the 3-hour cancellation cutoff. The slot comes
@@ -748,9 +879,9 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
   /** Link tokens are minted exactly like the delivery flow: the raw
    *  material exists only here, the row keeps the hash. The delivery flow
    *  itself (appointment.created → appointment-webhook) may have already
-   *  minted the one live token asynchronously, so the fixture replaces it:
+   *  minted the primary token asynchronously, so the fixture replaces it:
    *  delete, then insert, retrying once if the async mint raced in
-   *  between (the unique appointment_id constraint is the arbiter). */
+   *  between (the unique primary-token index is the arbiter). */
   const mintLinkToken = async (appointmentId) => {
     const raw = crypto.randomBytes(32).toString('base64url');
     let lastError = null;
