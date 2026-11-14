@@ -418,7 +418,7 @@ describeHelper('feedback submission surface (issue #157, isolated Supabase)', ()
     assert.equal(offVocabVerdict.data.code, 'invalid_waiting_time');
 
     // An unknown question key inside answers is a structural refusal.
-    const unknownKey = { ...base, liked_most: 'the doctor' };
+    const unknownKey = { ...base, liked_least: 'the doctor' };
     const unknownVerdict = await anon.rpc('submit_feedback', {
       p_submission_token: newToken(),
       p_patient_name: 'مريض تجربة',
@@ -495,6 +495,125 @@ describeHelper('feedback submission surface (issue #157, isolated Supabase)', ()
       const res = await submit(body, nextForwardedFor());
       assert.equal(res.status, 200, `single submission ${attempt + 1} from a fresh IP`);
     }
+  });
+
+  test('each rating branch persists exactly its own answers (issue #161)', async () => {
+    // Rating 5: the optional liked_most text, no other branch keys.
+    const positiveToken = newToken();
+    suiteTokens.push(positiveToken);
+    const positive = await submit({
+      ...validBody(),
+      submission_token: positiveToken,
+      overall_rating: 5,
+      answers: { ...validBody().answers, liked_most: '  الدكتور شرح\u0007 بوضوح  ' },
+    });
+    assert.equal(positive.status, 200, JSON.stringify(positive.body));
+    const positiveRow = await service.from('feedback_submissions')
+      .select('answers')
+      .eq('submission_token_hash', tokenHash(positiveToken))
+      .maybeSingle();
+    assert.ifError(positiveRow.error);
+    assert.equal(positiveRow.data.answers.liked_most, 'الدكتور شرح بوضوح', 'trimmed, control-char-free');
+    assert.equal(positiveRow.data.answers.improvement_areas, undefined, 'no inactive-branch key stored');
+    assert.equal(positiveRow.data.answers.problem_categories, undefined, 'no inactive-branch key stored');
+
+    // Rating 3: required improvement areas + optional improvement text.
+    const neutralToken = newToken();
+    suiteTokens.push(neutralToken);
+    const neutral = await submit({
+      ...validBody(),
+      submission_token: neutralToken,
+      overall_rating: 3,
+      answers: {
+        ...validBody().answers,
+        improvement_areas: ['waiting_time', 'pricing'],
+        improvement_text: 'الانتظار طويل قبل الفحص',
+      },
+    });
+    assert.equal(neutral.status, 200, JSON.stringify(neutral.body));
+    const neutralRow = await service.from('feedback_submissions')
+      .select('answers')
+      .eq('submission_token_hash', tokenHash(neutralToken))
+      .maybeSingle();
+    assert.ifError(neutralRow.error);
+    assert.deepEqual(neutralRow.data.answers.improvement_areas, ['waiting_time', 'pricing']);
+    assert.equal(neutralRow.data.answers.improvement_text, 'الانتظار طويل قبل الفحص');
+    assert.equal(neutralRow.data.answers.liked_most, undefined, 'no inactive-branch key stored');
+
+    // Rating 2: the negative branch with the involved name-or-role field.
+    const negativeToken = newToken();
+    suiteTokens.push(negativeToken);
+    const negative = await submit({
+      ...validBody(),
+      submission_token: negativeToken,
+      overall_rating: 2,
+      answers: {
+        ...validBody().answers,
+        problem_categories: ['staff', 'other'],
+        involved_party: 'reception',
+        involved_name: '  موظفة الاستقبال\u0007 سارة  ',
+        problem_description: 'الاستقبال تأخر في الرد على المكالمات أكثر من اللازم جدًا',
+      },
+    });
+    assert.equal(negative.status, 200, JSON.stringify(negative.body));
+    const negativeRow = await service.from('feedback_submissions')
+      .select('answers')
+      .eq('submission_token_hash', tokenHash(negativeToken))
+      .maybeSingle();
+    assert.ifError(negativeRow.error);
+    assert.deepEqual(negativeRow.data.answers.problem_categories, ['staff', 'other']);
+    assert.equal(negativeRow.data.answers.involved_party, 'reception');
+    assert.equal(negativeRow.data.answers.involved_name, 'موظفة الاستقبال سارة', 'trimmed, control-char-free');
+    assert.equal(negativeRow.data.answers.problem_description, 'الاستقبال تأخر في الرد على المكالمات أكثر من اللازم جدًا');
+    assert.equal(negativeRow.data.answers.improvement_areas, undefined, 'no inactive-branch key stored');
+  });
+
+  test('the deployed boundary enforces branch requiredness and omission (issue #161)', async () => {
+    // A rating-3 submission without improvement areas is refused.
+    const missingAreas = await submit({
+      ...validBody(),
+      overall_rating: 3,
+    });
+    assert.equal(missingAreas.status, 400);
+    assert.equal(missingAreas.body.code, 'invalid_improvement_areas');
+
+    // A rating-2 submission with a too-short problem description is refused.
+    const shortDescription = await submit({
+      ...validBody(),
+      overall_rating: 2,
+      answers: {
+        ...validBody().answers,
+        problem_categories: ['other'],
+        involved_party: 'doctor',
+        problem_description: 'too short',
+      },
+    });
+    assert.equal(shortDescription.status, 400);
+    assert.equal(shortDescription.body.code, 'invalid_problem_description');
+
+    // An inactive-branch key is refused outright at the direct RPC seam.
+    const anon = createClient(URL, ANON_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    const inactive = await anon.rpc('submit_feedback', {
+      p_submission_token: newToken(),
+      p_patient_name: 'مريض تجربة',
+      p_patient_phone: '+201001234567',
+      p_patient_email: null,
+      p_language: 'ar',
+      p_service_slug: SEED.service,
+      p_doctor_slug: SEED.doctor,
+      p_visit_date: '2026-01-15',
+      p_answers: {
+        ...validBody().answers,
+        liked_most: 'smuggled at rating 3',
+        improvement_areas: ['staff'],
+      },
+      p_free_text: null,
+      p_overall_rating: 3,
+      p_consented: true,
+    });
+    assert.ifError(inactive.error);
+    assert.equal(inactive.data.ok, false);
+    assert.equal(inactive.data.code, 'invalid_answers', 'inactive-branch keys are refused');
   });
 });
 

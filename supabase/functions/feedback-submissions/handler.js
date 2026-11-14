@@ -115,6 +115,58 @@ export const FEEDBACK_BASE_QUESTIONS = Object.freeze({
 /** The optional additional-comments step (issue #160): hard character cap. */
 export const MAX_FREE_TEXT_LENGTH = 1000;
 
+/** Branch free-text caps and the negative-branch description minimum. */
+export const MAX_BRANCH_TEXT_LENGTH = 1000;
+export const MIN_PROBLEM_DESCRIPTION_LENGTH = 20;
+
+/**
+ * The rating-conditional branches (issue #161; parent spec #156). One branch
+ * is active per rating, and its answers extend the `answers` object with
+ * these stable question IDs:
+ *
+ *   * rating 4-5  -> `positive`: the optional "what did you like most"
+ *                    free text (`liked_most`).
+ *   * rating 3    -> `neutral`: the REQUIRED multi-select of improvement
+ *                    areas (`improvement_areas`, fixed vocabulary below)
+ *                    plus the optional improvement text
+ *                    (`improvement_text`).
+ *   * rating 1-2  -> `negative`: the REQUIRED multi-select of problem
+ *                    categories (`problem_categories`), the REQUIRED
+ *                    involved party (`involved_party`), the optional
+ *                    name-or-role of the involved staff/reception person
+ *                    (`involved_name`), and the REQUIRED problem
+ *                    description (`problem_description`, minimum 20
+ *                    characters after cleanup).
+ *
+ * Keys of inactive branches are REFUSED (the frontend omits them entirely,
+ * so their presence is malformed input). Free-text answers share the
+ * cleanup rules of `free_text` (trim, control characters stripped, hard
+ * cap); the problem description additionally enforces its minimum.
+ */
+export const FEEDBACK_AREA_OPTIONS = Object.freeze([
+  'waiting_time', 'staff', 'doctor_communication', 'facilities', 'pricing', 'cleanliness', 'other',
+]);
+export const FEEDBACK_INVOLVED_PARTIES = Object.freeze([
+  'doctor', 'staff', 'reception', 'facilities', 'other',
+]);
+export const FEEDBACK_BRANCH_QUESTIONS = Object.freeze({
+  positive: Object.freeze({
+    liked_most: Object.freeze({ type: 'text', required: false }),
+  }),
+  neutral: Object.freeze({
+    improvement_areas: Object.freeze({ type: 'multi', values: FEEDBACK_AREA_OPTIONS, required: true }),
+    improvement_text: Object.freeze({ type: 'text', required: false }),
+  }),
+  negative: Object.freeze({
+    problem_categories: Object.freeze({ type: 'multi', values: FEEDBACK_AREA_OPTIONS, required: true }),
+    involved_party: Object.freeze({ type: 'single', values: FEEDBACK_INVOLVED_PARTIES, required: true }),
+    involved_name: Object.freeze({ type: 'text', required: false }),
+    problem_description: Object.freeze({ type: 'text', required: true, minLength: MIN_PROBLEM_DESCRIPTION_LENGTH }),
+  }),
+});
+
+export const ratingBranch = (rating) => (rating >= 4 ? 'positive' : rating === 3 ? 'neutral' : 'negative');
+
 export const EMAIL_PATTERN = /^(?:[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)(?:\.(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?))+$/i;
 
 /** Readable feedback code shape: `FB-` + year + 8 unambiguous characters
@@ -159,6 +211,13 @@ export const FEEDBACK_VERDICT_STATUSES = {
   invalid_doctor_clear_helpful: 400,
   invalid_recommend: 400,
   invalid_contact_requested: 400,
+  invalid_liked_most: 400,
+  invalid_improvement_areas: 400,
+  invalid_improvement_text: 400,
+  invalid_problem_categories: 400,
+  invalid_involved_party: 400,
+  invalid_involved_name: 400,
+  invalid_problem_description: 400,
   invalid_rating: 400,
   consent_required: 400,
 };
@@ -226,17 +285,41 @@ const normalizeCatalogSlug = (value) => {
   return slug;
 };
 
+/** One free-text branch answer (issue #161): trimmed, control-character-
+ *  free, capped; empty means the key is omitted, never stored as ''. */
+const branchTextAnswer = (raw) => {
+  if (raw === undefined || raw === null || raw === '') return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false };
+  const text = stripControlCharacters(raw).trim();
+  if (text.length > MAX_BRANCH_TEXT_LENGTH) return { ok: false };
+  return { ok: true, value: text === '' ? null : text };
+};
+
+/** One multi-select branch answer (issue #161): a non-empty array of
+ *  unique values from the fixed vocabulary, bounded by it. */
+const branchMultiAnswer = (raw, vocabulary) => {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > vocabulary.length) return { ok: false };
+  if (!raw.every((v) => vocabulary.includes(v))) return { ok: false };
+  if (new Set(raw).size !== raw.length) return { ok: false };
+  return { ok: true, value: raw };
+};
+
 /**
- * The base answers (issue #160): exactly the six stable question IDs, all
- * required, each inside its closed value vocabulary. Returns
- * `{ ok: true, value }` or `{ ok: false, code }` with a per-question field
- * code (`invalid_<question_id>`) or the structural `invalid_answers`.
+ * The base answers (issue #160) plus the rating-conditional branch answers
+ * (issue #161): exactly the six stable base question IDs (all required),
+ * plus exactly the active rating branch's keys — required ones present and
+ * valid, optional ones either absent or valid. Any inactive-branch key is
+ * refused. Returns `{ ok: true, value }` or `{ ok: false, code }` with a
+ * per-question field code (`invalid_<question_id>`) or the structural
+ * `invalid_answers`.
  */
-export const validateFeedbackAnswers = (answers) => {
+export const validateFeedbackAnswers = (answers, rating) => {
   if (answers === null || typeof answers !== 'object' || Array.isArray(answers)) {
     return { ok: false, code: 'invalid_answers' };
   }
-  const known = new Set(Object.keys(FEEDBACK_BASE_QUESTIONS));
+  const branch = ratingBranch(rating);
+  const branchQuestions = FEEDBACK_BRANCH_QUESTIONS[branch];
+  const known = new Set([...Object.keys(FEEDBACK_BASE_QUESTIONS), ...Object.keys(branchQuestions)]);
   for (const key of Object.keys(answers)) {
     if (!known.has(key)) return { ok: false, code: 'invalid_answers' };
   }
@@ -248,6 +331,34 @@ export const validateFeedbackAnswers = (answers) => {
       : Object.values(vocabulary).includes(answer);
     if (!valid) return { ok: false, code: `invalid_${question}` };
     value[question] = answer;
+  }
+  for (const [question, spec] of Object.entries(branchQuestions)) {
+    const answer = answers[question];
+    if (answer === undefined) {
+      if (spec.required) return { ok: false, code: `invalid_${question}` };
+      continue;
+    }
+    if (spec.type === 'text') {
+      const verdict = branchTextAnswer(answer);
+      if (!verdict.ok) return { ok: false, code: `invalid_${question}` };
+      if (verdict.value === null) {
+        // A required text answer cannot hide as blank: present-but-empty
+        // is a refusal, not an omission.
+        if (spec.required) return { ok: false, code: `invalid_${question}` };
+        continue;
+      }
+      if (spec.minLength !== undefined && verdict.value.length < spec.minLength) {
+        return { ok: false, code: `invalid_${question}` };
+      }
+      value[question] = verdict.value;
+    } else if (spec.type === 'single') {
+      if (!spec.values.includes(answer)) return { ok: false, code: `invalid_${question}` };
+      value[question] = answer;
+    } else {
+      const verdict = branchMultiAnswer(answer, spec.values);
+      if (!verdict.ok) return { ok: false, code: `invalid_${question}` };
+      value[question] = verdict.value;
+    }
   }
   return { ok: true, value };
 };
@@ -311,7 +422,15 @@ export const validateFeedbackSubmission = (body, { todayCairo = cairoDateString(
     return { ok: false, code: 'invalid_visit_date' };
   }
 
-  const answersVerdict = validateFeedbackAnswers(body.answers);
+  // The rating activates the conditional branch (issue #161): it must be
+  // valid BEFORE the answers are judged, because requiredness and the
+  // allowed key set both depend on it.
+  const rating = body.overall_rating;
+  if (typeof rating !== 'number' || !Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return { ok: false, code: 'invalid_rating' };
+  }
+
+  const answersVerdict = validateFeedbackAnswers(body.answers, rating);
   if (!answersVerdict.ok) return { ok: false, code: answersVerdict.code };
 
   // The optional comments step (issue #160): trimmed, control-character-
@@ -325,11 +444,6 @@ export const validateFeedbackSubmission = (body, { todayCairo = cairoDateString(
     } else if (freeText.length > MAX_FREE_TEXT_LENGTH) {
       return { ok: false, code: 'invalid_free_text' };
     }
-  }
-
-  const rating = body.overall_rating;
-  if (typeof rating !== 'number' || !Number.isInteger(rating) || rating < 1 || rating > 5) {
-    return { ok: false, code: 'invalid_rating' };
   }
 
   // Consent is a hard boolean gate — strings, null, and absence all fail.
