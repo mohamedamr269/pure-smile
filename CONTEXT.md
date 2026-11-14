@@ -134,6 +134,105 @@ and settled decisions below; the glossary holds the complete term list.
   lock collision protocol. Rows store `pending` processing status; the
   analysis-webhook delivery is deliberately NOT part of the tracer, so an
   unconfigured webhook can never block the patient's success.
+- **Issue #159 (feedback visit details)** — every feedback submission now
+  carries its visit context: the patient picks the **service** first, then a
+  **doctor** list filtered to doctors who offer that service
+  (`doctor_services` eligibility, active entries only), then the
+  **visit date** — a Cairo-calendar day defaulting to today that can never
+  be in the future. The form's options come from the public catalog
+  (anon-readable, active-only policies); `service_slug`/`doctor_slug` are
+  the catalog's text keys, FK-referenced with `on delete restrict`, and
+  `visit_date` is a real DATE column. Both gates re-validate: the Edge
+  Function's pure validator checks slug shape and the Cairo future-date
+  rule (injectable `todayCairo` for tests), and the widened
+  `submit_feedback` RPC checks the LIVE catalog — service and doctor must
+  exist and be active and the doctor must offer the service. Unknown and
+  inactive catalog entries share one verdict (`invalid_service` /
+  `invalid_doctor`) so existence never leaks; a doctor who does not offer
+  the service is `doctor_service_mismatch`; a future or malformed day is
+  `invalid_visit_date`.
+- **Issue #160 (feedback base answers)** — every submission also carries
+  the SIX REQUIRED BASE QUESTIONS keyed by stable question IDs in the
+  `answers` jsonb column: `staff_satisfaction` (five levels),
+  `waiting_time` / `cleanliness` (four levels each), `doctor_clear_helpful`
+  (four options), `recommend` (five levels), and `contact_requested`
+  (boolean). Stored values are the fixed English identifiers of the parent
+  spec's agreed vocabulary, independent of display language — the handler
+  exports `FEEDBACK_BASE_QUESTIONS` as the single vocabulary source and
+  refuses any other key inside `answers` (`invalid_answers`); a missing or
+  off-vocabulary answer is a per-question field code
+  (`invalid_<question_id>`) both at the Edge Function and in the storage
+  RPC. `contact_requested` is mirrored into its own boolean column for the
+  dashboard's contact-request metrics. The optional comments step stores
+  into `free_text` (trim + control-character strip, hard 1000-character cap
+  in the validator, the RPC, and a CHECK constraint) with a live counter
+  on the page; empty means null, never ''.
+- **Issue #161 (feedback conditional rating branches and review step)** —
+  the `answers` jsonb also carries the ACTIVE RATING BRANCH's answers, one
+  branch per rating: rating 4–5 is the `positive` branch (optional
+  `liked_most` free text); rating 3 is `neutral` (REQUIRED multi-select
+  `improvement_areas` plus optional `improvement_text`); rating 1–2 is
+  `negative` (REQUIRED multi-select `problem_categories`, REQUIRED
+  `involved_party`, optional `involved_name`, and REQUIRED
+  `problem_description` with a 20-character minimum AFTER cleanup). The
+  multi-select vocabulary is one fixed seven-value list
+  (`waiting_time/staff/doctor_communication/facilities/pricing/
+  cleanliness/other`), shared by both branches; involved parties are
+  `doctor/staff/reception/facilities/other`. The handler exports
+  `FEEDBACK_BRANCH_QUESTIONS` (typed `text`/`single`/`multi` specs with
+  `required`/`values`/`minLength`) and `ratingBranch` as the branch
+  vocabulary source; the rating is validated BEFORE the answers, because
+  requiredness and the allowed key set both depend on it. Keys of inactive
+  branches are REFUSED (`invalid_answers`) rather than ignored — the
+  frontend omits them from the payload entirely, so their presence is
+  malformed input, and stored answer objects stay analysis-clean. Branch
+  free texts share the `free_text` cleanup (trim, control-character strip,
+  1000 cap; blank means omitted, never '' — a present-but-blank required
+  text is a refusal, not an omission). The page swaps the branch on rating
+  change and clears the previous branch's answers, pre-fills the involved
+  doctor's name from the selected visit doctor, shows the name-or-role
+  field only for staff/reception, and renders a bilingual review summary
+  of every collected answer before consent; the submit button is disabled
+  while submitting.
+- **Issue #162 (feedback webhook delivery and processing status)** — after
+  a FRESH insert (never an idempotent replay) the Edge Function delivers
+  the stored submission to the clinic's analysis webhook and moves
+  `processing_status`: `pending -> sent` on a 2xx answer, `pending ->
+  failed` after the bounded retries (three attempts, exponential backoff,
+  per-attempt timeout — a hung endpoint can never wedge delivery). The
+  configuration follows the appointment/chat webhook pattern, entirely
+  server-side env vars: `FEEDBACK_ANALYSIS_WEBHOOK_URL` plus the optional
+  `FEEDBACK_ANALYSIS_WEBHOOK_AUTH_HEADER`/`_VALUE` pair (both or neither;
+  a malformed URL or half-pair is a configuration error — the row stays
+  `pending` and nothing is attempted, so an unconfigured webhook leaves
+  the submission stored and the patient successful). Transient stored-row
+  reads and status writes retry with bounded backoff; exhausted row reads
+  are marked `failed`. The payload is built
+  from the STORED row (a bounded-retry service-role read by feedback code): the
+  agreed contract with `feedback_code`, `submitted_at`, `language`,
+  `patient`, `visit` (identifiers plus bilingual display names — a
+  lookup failure degrades to nulls, never blocks), `overall_rating`,
+  `answers` (stable IDs, inactive-branch keys already absent from the
+  stored object), `free_text`, `contact_requested`, and an
+  `Idempotency-Key` header so the receiving workflow can suppress
+  redeliveries. Delivery runs AFTER the patient's success answer (in the
+  background under the edge runtime's `waitUntil`), the status write runs
+  under the service role, and failures are logged with the feedback code
+  and attempt counts only — never a name, phone, e-mail, or secret.
+- **Issue #158 (feedback spam hardening)** — the public feedback endpoint
+  runs TWO gates before any database call: a per-IP rate limiter reusing the
+  existing DB fixed-window RPC `check_public_api_rate_limit` under the
+  service role (five submissions per ten minutes by default, env-tunable
+  via `FEEDBACK_RATE_LIMIT` / `FEEDBACK_RATE_LIMIT_WINDOW_SECONDS`; the
+  client key is the SHA-256 of the gateway's `x-forwarded-for` and the
+  `feedback-submissions` scope salt, so no IP is stored; a refused verdict
+  is 429 `too_many_requests` with `retry-after`, and a limiter failure is a
+  loud 503 rather than an open gate), and a honeypot: the hidden `website`
+  field real users never see, so ANY non-empty value classifies the sender
+  as a bot — answered with the same success shape but a null feedback code,
+  storing nothing and calling nothing, not even the limiter. Requests
+  without a forwarded IP are refused (`invalid_client`) rather than sharing
+  one unbounded bucket.
 - [ADR-0001 â€" Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
