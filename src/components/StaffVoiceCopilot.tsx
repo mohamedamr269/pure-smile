@@ -1,8 +1,24 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Conversation, type Conversation as ElevenConversation } from '@elevenlabs/client';
-import { Loader2, MessageCircle, Mic, MicOff, Save, Search, Send, Sparkles } from 'lucide-react';
+import { Loader2, ListChecks, MessageCircle, Mic, MicOff, Save, Search, Send, Sparkles } from 'lucide-react';
 import { supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
 import { bilingual, useLanguage } from '../lib/language-context';
+import {
+  createStaffWaitlistRequest,
+  fetchFeedbackDashboard,
+  fetchReceptionDashboard,
+  fetchStaffWaitlist,
+  updateStaffWaitlistStatus,
+} from '../lib/clinicOperations';
+import { parseDashboardFilterParameters } from '../lib/copilotDashboard';
+import { defaultFeedbackFilters, feedbackDashboardSummaryText } from '../lib/feedbackDashboard';
+import { receptionDashboardSummaryText } from '../lib/receptionDashboard';
+import {
+  mapWaitlistRows,
+  parseWaitlistDraftParameters,
+  parseWaitlistSearchParameters,
+  type WaitlistSearchResult,
+} from '../lib/copilotWaitlist';
 import { fetchBookingCatalog, fetchBookingPriceQuote, fetchStaffSlots, type PriceQuoteItem } from '../lib/onlineBooking';
 
 type StaffRole = 'receptionist' | 'administrator';
@@ -23,6 +39,21 @@ type PatientDraft = {
   email: string;
   matches: PatientSearchResult[];
   checkContacts: boolean;
+};
+type WaitlistDraft = {
+  id: number;
+  action: 'create' | 'update';
+  patientId: string | null;
+  patientCode: string | null;
+  requestId: string | null;
+  status: 'offered' | 'withdrawn' | null;
+  doctor: string;
+  services: string[];
+  dateStart: string;
+  dateEnd: string;
+  timeOfDay: 'any' | 'morning' | 'afternoon' | 'evening';
+  notes: string;
+  offeredSlot: string;
 };
 type AppointmentSearchResult = {
   id: string;
@@ -194,6 +225,17 @@ function normalizedPhone(phone: string): string {
   return digits.startsWith('20') ? `0${digits.slice(2)}` : digits;
 }
 
+/** Blank tool arguments fall back to the server defaults: the feedback
+ *  dashboard uses its last-30-Cairo-days window, the reception dashboard
+ *  starts today for a week on the Cairo clock. */
+function cairoDateString(offsetDays = 0): string {
+  const date = new Date();
+  date.setUTCDate(date.getUTCDate() + offsetDays);
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(date);
+}
+
 export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole; activeTab: string }) {
   const { language } = useLanguage();
   const [expanded, setExpanded] = useState(false);
@@ -208,6 +250,18 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   const [patientDraftBusy, setPatientDraftBusy] = useState(false);
   const [patientDraftError, setPatientDraftError] = useState('');
   const [patientDraftStatus, setPatientDraftStatus] = useState('');
+  const [waitlistMatches, setWaitlistMatches] = useState<WaitlistSearchResult[]>([]);
+  const [selectedWaitlist, setSelectedWaitlist] = useState<WaitlistSearchResult | null>(null);
+  const [waitlistDraft, setWaitlistDraft] = useState<WaitlistDraft | null>(null);
+  const [waitlistDraftBusy, setWaitlistDraftBusy] = useState(false);
+  const [waitlistDraftError, setWaitlistDraftError] = useState('');
+  const [waitlistDraftStatus, setWaitlistDraftStatus] = useState('');
+  const [dashboardSummary, setDashboardSummary] = useState('');
+  const [query, setQuery] = useState('');
+  const conversationRef = useRef<ElevenConversation | null>(null);
+  const selectedPatientRef = useRef<PatientSearchResult | null>(null);
+  const selectedWaitlistRef = useRef<WaitlistSearchResult | null>(null);
+  const lastWaitlistSearchRef = useRef<{ query: string; status: WaitlistSearchResult['status'] | 'all'; doctor: string; service: string } | null>(null);
   const [appointmentMatches, setAppointmentMatches] = useState<AppointmentSearchResult[]>([]);
   const [selectedAppointment, setSelectedAppointment] = useState<AppointmentSearchResult | null>(null);
   const [appointmentDraft, setAppointmentDraft] = useState<AppointmentDraft | null>(null);
@@ -215,9 +269,6 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   const [appointmentDraftError, setAppointmentDraftError] = useState('');
   const [appointmentDraftStatus, setAppointmentDraftStatus] = useState('');
   const [appointmentOptions, setAppointmentOptions] = useState<AppointmentOptions | null>(null);
-  const [query, setQuery] = useState('');
-  const conversationRef = useRef<ElevenConversation | null>(null);
-  const selectedPatientRef = useRef<PatientSearchResult | null>(null);
   const selectedAppointmentRef = useRef<AppointmentSearchResult | null>(null);
   const appointmentOptionsRef = useRef<AppointmentOptions | null>(null);
   const draftId = useRef(0);
@@ -343,6 +394,222 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
     } finally {
       setPatientDraftBusy(false);
     }
+  };
+
+  const selectWaitlistEntry = (entry: WaitlistSearchResult) => {
+    selectedWaitlistRef.current = entry;
+    setSelectedWaitlist(entry);
+    setWaitlistDraftStatus(copy(
+      `تم اختيار طلب قائمة الانتظار للمريض ${entry.patient_name} (${entry.patient_code}).`,
+      `Waitlist request for ${entry.patient_name} (${entry.patient_code}) selected.`,
+    ));
+  };
+
+  const refreshWaitlistMatches = async () => {
+    const filters = lastWaitlistSearchRef.current;
+    if (!filters) return;
+    const result = await fetchStaffWaitlist({
+      status: filters.status, doctor: filters.doctor, service: filters.service, query: filters.query, page: 0, pageSize: 20,
+    });
+    if (!result.ok) return;
+    const entries = mapWaitlistRows(result.value.rows);
+    setWaitlistMatches(entries);
+    const refreshedSelected = selectedWaitlistRef.current
+      ? entries.find((entry) => entry.id === selectedWaitlistRef.current?.id) ?? null
+      : null;
+    selectedWaitlistRef.current = refreshedSelected;
+    setSelectedWaitlist(refreshedSelected);
+  };
+
+  const searchWaitlistEntries = async (parameters: Record<string, unknown>) => {
+    const parsed = parseWaitlistSearchParameters(parameters);
+    if (!parsed.ok) throw new Error(parsed.code);
+    const result = await fetchStaffWaitlist({
+      status: parsed.value.status, doctor: parsed.value.doctor, service: parsed.value.service, query: parsed.value.query, page: 0, pageSize: 20,
+    });
+    if (!result.ok) {
+      throw new Error(result.code === 'forbidden' ? 'staff_access_expired' : 'waitlist_unavailable');
+    }
+    lastWaitlistSearchRef.current = {
+      query: parsed.value.query, status: parsed.value.status, doctor: parsed.value.doctor, service: parsed.value.service,
+    };
+    const entries = mapWaitlistRows(result.value.rows);
+    setWaitlistMatches(entries);
+    return JSON.stringify({
+      total: result.value.total,
+      items: entries,
+      note: 'Entries are read-only here. Use prepare_waitlist_draft for a new request or a permitted status change; staff must confirm it in the page.',
+    });
+  };
+
+  const prepareWaitlistDraft = async (parameters: Record<string, unknown>) => {
+    let freshEntry: WaitlistSearchResult | null = null;
+    if (parameters?.action === 'update') {
+      if (typeof parameters.request_id !== 'string') throw new Error('select_waitlist_first');
+      const lookup = await fetchStaffWaitlist({
+        status: 'all', doctor: '', service: '', query: parameters.request_id, page: 0, pageSize: 10,
+      });
+      if (!lookup.ok) throw new Error(lookup.code === 'forbidden' ? 'staff_access_expired' : 'waitlist_unavailable');
+      freshEntry = mapWaitlistRows(lookup.value.rows)
+        .find((entry) => entry.id === parameters.request_id) ?? null;
+      if (!freshEntry) throw new Error('waitlist_unavailable');
+    }
+    const parsed = parseWaitlistDraftParameters(parameters, selectedPatientRef.current, freshEntry);
+    if (!parsed.ok) throw new Error(parsed.code);
+    const spec = parsed.value;
+    const nextDraft: WaitlistDraft = spec.action === 'create'
+      ? {
+          id: ++draftId.current,
+          action: 'create',
+          patientId: spec.patientId,
+          patientCode: selectedPatientRef.current?.patient_code ?? null,
+          requestId: null,
+          status: null,
+          doctor: spec.doctor,
+          services: spec.services,
+          dateStart: spec.dateStart ?? '',
+          dateEnd: spec.dateEnd ?? '',
+          timeOfDay: spec.timeOfDay,
+          notes: spec.notes,
+          offeredSlot: '',
+        }
+      : {
+          id: ++draftId.current,
+          action: 'update',
+          patientId: null,
+          patientCode: null,
+          requestId: spec.requestId,
+          status: spec.status,
+          doctor: '',
+          services: [],
+          dateStart: '',
+          dateEnd: '',
+          timeOfDay: 'any',
+          notes: '',
+          offeredSlot: spec.offeredSlot ?? '',
+        };
+    setWaitlistDraft(nextDraft);
+    setWaitlistDraftError('');
+    setWaitlistDraftStatus('');
+    return JSON.stringify({
+      status: 'draft_prepared',
+      action: spec.action,
+      target: spec.action === 'create'
+        ? { patient_id: spec.patientId, patient_code: selectedPatientRef.current?.patient_code ?? null }
+        : { request_id: spec.requestId, proposed_status: spec.status, offered_slot: spec.offeredSlot ?? null },
+      saved: false,
+      requires_explicit_staff_confirmation_in_the_page: true,
+    });
+  };
+
+  const discardWaitlistDraft = () => {
+    setWaitlistDraft(null);
+    setWaitlistDraftError('');
+    setWaitlistDraftStatus(copy('تم تجاهل مسودة قائمة الانتظار دون حفظ أي تغيير.', 'Waitlist draft discarded without saving changes.'));
+  };
+
+  const confirmWaitlistDraft = async () => {
+    if (!waitlistDraft || waitlistDraftBusy) return;
+    setWaitlistDraftBusy(true);
+    setWaitlistDraftError('');
+    setWaitlistDraftStatus('');
+    try {
+      const result = waitlistDraft.action === 'create'
+        ? await createStaffWaitlistRequest({
+            patientId: waitlistDraft.patientId ?? '',
+            doctor: waitlistDraft.doctor.trim(),
+            services: waitlistDraft.services,
+            dateStart: waitlistDraft.dateStart.trim() || null,
+            dateEnd: waitlistDraft.dateEnd.trim() || null,
+            timeOfDay: waitlistDraft.timeOfDay,
+            notes: waitlistDraft.notes.trim(),
+          })
+        : await updateStaffWaitlistStatus({
+            requestId: waitlistDraft.requestId ?? '',
+            status: waitlistDraft.status ?? 'offered',
+            offeredSlot: waitlistDraft.offeredSlot.trim() || null,
+            contactSummary: waitlistDraft.status === 'offered'
+              ? copy('عرض تم حجزه بمساعدة المساعد بعد تأكيد الموظف.', 'Waitlist offer confirmed by staff from the copilot.')
+              : undefined,
+          });
+      if (!result.ok) {
+        if (result.code === 'forbidden') throw new Error('staff_access_expired');
+        throw new Error(result.code ?? 'save_failed');
+      }
+      await refreshWaitlistMatches();
+      setWaitlistDraft(null);
+      setWaitlistDraftStatus(waitlistDraft.action === 'create'
+        ? copy('تم إضافة الطلب إلى قائمة الانتظار بعد تأكيدك.', 'Waitlist request added after your confirmation.')
+        : copy('تم تحديث حالة الطلب بعد تأكيدك.', 'Waitlist status updated after your confirmation.'));
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      setWaitlistDraftError(code === 'staff_access_expired' || code === 'session_expired'
+        ? copy('انتهت صلاحية جلسة الموظف. سجّل الدخول مجددًا قبل الحفظ.', 'The staff session expired. Sign in again before saving.')
+        : copy('تعذر حفظ التغيير. تحقق من البيانات وحاول مجددًا.', 'Could not save the change. Check the details and retry.'));
+    } finally {
+      setWaitlistDraftBusy(false);
+    }
+  };
+
+  const summarizeFeedbackDashboard = async (parameters: Record<string, unknown>) => {
+    const parsed = parseDashboardFilterParameters(parameters, { allowStatus: false });
+    if (!parsed.ok) throw new Error(parsed.code);
+    const defaults = defaultFeedbackFilters();
+    const result = await fetchFeedbackDashboard({
+      fromDate: parsed.value.date_from ?? defaults.fromDate,
+      toDate: parsed.value.date_to ?? defaults.toDate,
+      service: parsed.value.service ?? '',
+      doctor: parsed.value.doctor ?? '',
+      rating: '',
+      label: '',
+    });
+    if (!result.ok) throw new Error(result.code === 'forbidden' ? 'staff_access_expired' : 'dashboard_unavailable');
+    const value = result.value;
+    const summaryText = feedbackDashboardSummaryText(value, language);
+    setDashboardSummary(summaryText);
+    return JSON.stringify({
+      source: 'feedback_dashboard',
+      date_range: value.date_range,
+      overview: value.overview,
+      per_doctor: value.per_doctor.map((row) => ({ doctor: row.doctor_slug, submissions: row.submissions, average_rating: row.average_rating })),
+      per_service: value.per_service.map((row) => ({ service: row.service_slug, submissions: row.submissions, average_rating: row.average_rating })),
+      top_issue_categories: value.issues.category_counts.slice(0, 5),
+      recent_negative_count: value.recent_negative.length,
+      recent_negative_awaiting_reply: value.recent_negative.filter((row) => row.contact_requested).length,
+      summary: summaryText,
+      note: 'Aggregate feedback metrics only. Read the recent-negative list with patient details in the feedback tab.',
+    });
+  };
+
+  const summarizeReceptionDashboard = async (parameters: Record<string, unknown>) => {
+    const parsed = parseDashboardFilterParameters(parameters, { allowStatus: true });
+    if (!parsed.ok) throw new Error(parsed.code);
+    const result = await fetchReceptionDashboard({
+      fromDate: parsed.value.date_from ?? cairoDateString(),
+      toDate: parsed.value.date_to ?? cairoDateString(7),
+      service: parsed.value.service ?? '',
+      doctor: parsed.value.doctor ?? '',
+      status: (parsed.value.status ?? '') as import('../lib/receptionDashboard').ReceptionDashboardStatus | '',
+    });
+    if (!result.ok) throw new Error(result.code === 'forbidden' ? 'staff_access_expired' : 'dashboard_unavailable');
+    const value = result.value;
+    setDashboardSummary(receptionDashboardSummaryText(value, language));
+    return JSON.stringify({
+      source: 'reception_operational_dashboard',
+      date_range: value.date_range,
+      cairo_today: value.cairo_today,
+      summary: value.summary,
+      doctor_workload: value.doctor_workload.map((row) => ({
+        doctor: row.doctor_slug, total: row.total, confirmed: row.confirmed, completed: row.completed,
+      })),
+      patient_activity: {
+        new_patients: value.patient_activity.new_patients,
+        returning_patients: value.patient_activity.returning_patients,
+      },
+      kpi_strip: value.kpi_strip ?? null,
+      summary_text: receptionDashboardSummaryText(value, language),
+      note: 'Operational aggregates only. Finance and admin analytics are not part of this copilot.',
+    });
   };
 
   const selectAppointment = (appointment: AppointmentSearchResult) => {
@@ -749,6 +1016,10 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
             return JSON.stringify({ total: result.total, items: result.items });
           },
           prepare_patient_record_draft: async (parameters: Record<string, unknown>) => preparePatientDraft(parameters),
+          search_waitlist_entries: async (parameters: Record<string, unknown>) => searchWaitlistEntries(parameters),
+          prepare_waitlist_draft: async (parameters: Record<string, unknown>) => prepareWaitlistDraft(parameters),
+          summarize_feedback_dashboard: async (parameters: Record<string, unknown>) => summarizeFeedbackDashboard(parameters),
+          summarize_reception_dashboard: async (parameters: Record<string, unknown>) => summarizeReceptionDashboard(parameters),
           search_staff_appointments: async (parameters: Record<string, unknown>) => searchStaffAppointments(parameters),
           search_appointment_slots: async (parameters: Record<string, unknown>) => searchAppointmentSlots(parameters),
           prepare_appointment_draft: async (parameters: Record<string, unknown>) => prepareAppointmentDraft(parameters),
@@ -829,7 +1100,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
           {!connected && <p className="text-xs text-neutral-500">{copy('يتطلب بدء المساعد السماح باستخدام الميكروفون. الجلسة الصوتية خاصة بحساب الموظف الحالي.', 'Starting the assistant requests microphone access. The voice session is issued for the signed-in staff account.')}</p>}
           {errorMessage && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{errorMessage}</p>}
           <div className="max-h-64 space-y-2 overflow-y-auto rounded-xl bg-neutral-50 p-3" aria-live="polite">
-            {messages.length === 0 && <p className="text-sm text-neutral-500">{copy('يمكنك البحث عن سجل مريض أو تجهيز مسودة بيانات. لا يُحفظ أي تغيير قبل تأكيدك من داخل الصفحة.', 'Search patient records or prepare a profile draft. Changes are not saved until you confirm them here.')}</p>}
+            {messages.length === 0 && <p className="text-sm text-neutral-500">{copy('يمكنك البحث عن سجل مريض أو طلبات قائمة الانتظار، وتجهيز مسودة تغيير، ومراجعة ملخص الملاحظات أو لوحة الاستقبال. لا يُحفظ أي تغيير قبل تأكيدك من داخل الصفحة.', 'Search patient records or waitlist requests, prepare a change draft, and review feedback or reception summaries. Changes are not saved until you confirm them here.')}</p>}
             {messages.map((message) => <p key={message.id} className={`max-w-[90%] rounded-xl px-3 py-2 text-sm ${message.role === 'user' ? 'ms-auto bg-primary-100 text-primary-950' : 'me-auto bg-white text-neutral-800 shadow-sm'}`}>{message.text}</p>)}
           </div>
           <form className="flex gap-2" onSubmit={submitMessage}>
@@ -883,6 +1154,22 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
               </button>
             </section>
           )}
+          {dashboardSummary && <p role="status" className="rounded-lg bg-neutral-50 px-3 py-2 text-sm text-neutral-700">{dashboardSummary}</p>}
+          {waitlistMatches.length > 0 && (
+            <div className="rounded-xl border border-neutral-200 p-3">
+              <h4 className="mb-2 flex items-center gap-2 text-sm font-semibold text-neutral-800"><ListChecks className="h-4 w-4" />{copy('طلبات قائمة الانتظار — اختر طلبًا لتحديث حالته', 'Waitlist requests — select one to update its status')}</h4>
+              <ul className="space-y-2">
+                {waitlistMatches.map((entry) => <li key={entry.id} className="rounded-lg bg-neutral-50 px-3 py-2 text-sm">
+                  <button type="button" className="w-full text-start" onClick={() => selectWaitlistEntry(entry)} aria-pressed={selectedWaitlist?.id === entry.id}>
+                    <strong>{entry.patient_name}</strong><span className="ms-2 text-xs text-neutral-500">{entry.patient_code} · {copy('الحالة', 'status')}: {entry.status}</span>
+                    <p className="text-neutral-600">{entry.doctor_name_en ?? entry.doctor_slug} · {entry.service_names_en.join(', ') || entry.services.join(', ')}</p>
+                    <p className="text-xs text-neutral-500">{copy('الهاتف', 'Phone')}: {entry.phone}</p>
+                    {selectedWaitlist?.id === entry.id && <span className="text-xs font-medium text-primary-700">{copy('الطلب المحدد', 'Selected request')}</span>}
+                  </button>
+                </li>)}
+              </ul>
+            </div>
+          )}
           {appointmentMatches.length > 0 && (
             <div className="rounded-xl border border-neutral-200 p-3" data-testid="staff-copilot-appointment-matches">
               <h4 className="mb-2 flex items-center gap-2 text-sm font-semibold text-neutral-800"><Search className="h-4 w-4" />{copy('نتائج البحث عن المواعيد — اختر الموعد المطلوب', 'Appointment matches — select the target appointment')}</h4>
@@ -898,6 +1185,72 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
               </ul>
             </div>
           )}
+          {selectedWaitlist && !waitlistDraft && <p className="text-xs text-neutral-600" role="status">{copy('الطلب المحدد للتحديث', 'Selected for update')}: <strong>{selectedWaitlist.patient_name}</strong> · {selectedWaitlist.status}</p>}
+          {waitlistDraftStatus && <p role="status" className="text-sm text-emerald-700">{waitlistDraftStatus}</p>}
+          {waitlistDraftError && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{waitlistDraftError}</p>}
+          {waitlistDraft && (
+            <section className="rounded-xl border border-primary-200 bg-primary-50/40 p-4 space-y-3" aria-label={copy('مسودة قائمة الانتظار', 'Waitlist draft')} data-testid="staff-copilot-waitlist-draft">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 className="font-semibold text-sm">{waitlistDraft.action === 'create'
+                    ? copy('مسودة إضافة طلب لقائمة الانتظار', 'New waitlist request draft')
+                    : copy('مسودة تحديث حالة قائمة الانتظار', 'Waitlist status update draft')}</h4>
+                  {waitlistDraft.patientCode && <p className="text-xs text-neutral-600">{copy('رقم المريض', 'Patient ID')}: <code>{waitlistDraft.patientCode}</code></p>}
+                  {waitlistDraft.requestId && <p className="text-xs text-neutral-600">{copy('الطلب', 'Request')}: <code className="break-all">{waitlistDraft.requestId}</code></p>}
+                  <p className="text-xs text-neutral-600">{copy('لم يُحفظ أي تغيير بعد. راجع التفاصيل وأكد الحفظ.', 'Nothing has been saved yet. Review the details and confirm to save.')}</p>
+                </div>
+                <button type="button" className="btn-outline py-1.5 px-2 text-xs" onClick={discardWaitlistDraft}>{copy('تجاهل المسودة', 'Discard draft')}</button>
+              </div>
+              {waitlistDraft.action === 'create' ? (
+                <div className="space-y-3">
+                  <p className="text-sm text-neutral-700">{copy('الطبيب', 'Doctor')}: <strong>{waitlistDraft.doctor}</strong></p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs text-neutral-600">{copy('الخدمات', 'Services')}:</span>
+                    {waitlistDraft.services.map((slug) => (
+                      <span key={slug} className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-1 text-xs text-neutral-700 shadow-sm">
+                        {slug}
+                        <button type="button" className="text-neutral-400 hover:text-neutral-700" aria-label={`${copy('إزالة', 'Remove')} ${slug}`}
+                          onClick={() => setWaitlistDraft((current) => current ? { ...current, services: current.services.filter((item) => item !== slug) } : current)}>×</button>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="grid sm:grid-cols-3 gap-3">
+                    <label className="text-xs text-neutral-600">{copy('من تاريخ', 'Preferred from')}<input className="input-field mt-1" type="date" value={waitlistDraft.dateStart} onChange={(event) => setWaitlistDraft((current) => current ? { ...current, dateStart: event.target.value } : current)} /></label>
+                    <label className="text-xs text-neutral-600">{copy('إلى تاريخ', 'Preferred until')}<input className="input-field mt-1" type="date" value={waitlistDraft.dateEnd} onChange={(event) => setWaitlistDraft((current) => current ? { ...current, dateEnd: event.target.value } : current)} /></label>
+                    <label className="text-xs text-neutral-600">{copy('وقت مفضل', 'Preferred time')}
+                      <select className="input-field mt-1" value={waitlistDraft.timeOfDay} onChange={(event) => setWaitlistDraft((current) => current ? { ...current, timeOfDay: event.target.value as WaitlistDraft['timeOfDay'] } : current)}>
+                        <option value="any">{copy('أي وقت', 'Any time')}</option>
+                        <option value="morning">{copy('صباحًا', 'Morning')}</option>
+                        <option value="afternoon">{copy('بعد الظهر', 'Afternoon')}</option>
+                        <option value="evening">{copy('مساءً', 'Evening')}</option>
+                      </select>
+                    </label>
+                  </div>
+                  <label className="block text-xs text-neutral-600">{copy('ملاحظات (اختياري)', 'Notes (optional)')}<textarea className="input-field mt-1" maxLength={1000} rows={2} value={waitlistDraft.notes} onChange={(event) => setWaitlistDraft((current) => current ? { ...current, notes: event.target.value } : current)} /></label>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <p className="text-sm text-neutral-700">{copy('الحالة المقترحة', 'Proposed status')}: <strong>{waitlistDraft.status}</strong></p>
+                  {waitlistDraft.status === 'offered' && (
+                    <label className="block text-xs text-neutral-600">{copy('الموعد المعروض (ISO)', 'Offered slot (ISO timestamp)')}
+                      <input className="input-field mt-1" type="text" value={waitlistDraft.offeredSlot} placeholder="2026-12-01T09:00:00Z" onChange={(event) => setWaitlistDraft((current) => current ? { ...current, offeredSlot: event.target.value } : current)} />
+                    </label>
+                  )}
+                  {waitlistDraft.status === 'withdrawn' && <p className="text-xs text-neutral-600">{copy('سيُسجل الطلب كمسحوب بعد تأكيدك.', 'The request will be marked withdrawn after your confirmation.')}</p>}
+                </div>
+              )}
+              {waitlistDraft.action === 'create' && waitlistDraft.services.length === 0 && (
+                <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">{copy('اختر خدمة واحدة على الأقل قبل التأكيد.', 'Keep at least one service before confirming.')}</p>
+              )}
+              <button type="button" className="btn-primary text-sm" onClick={() => void confirmWaitlistDraft()}
+                disabled={waitlistDraftBusy
+                  || (waitlistDraft.action === 'create' && (waitlistDraft.services.length === 0 || waitlistDraft.doctor.trim().length < 2))
+                  || (waitlistDraft.action === 'update' && waitlistDraft.status === 'offered' && !waitlistDraft.offeredSlot.trim())}>
+                {waitlistDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                {waitlistDraft.action === 'create' ? copy('تأكيد إضافة الطلب', 'Confirm adding to waitlist') : copy('تأكيد تحديث الحالة', 'Confirm status update')}
+                </button>
+              </section>
+            )}
           {appointmentDraftStatus && <p role="status" className="text-sm text-emerald-700">{appointmentDraftStatus}</p>}
           {appointmentDraftError && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{appointmentDraftError}</p>}
           {appointmentOptions && (

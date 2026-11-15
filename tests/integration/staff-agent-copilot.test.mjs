@@ -15,12 +15,12 @@ import { makeHandler as makeAgentHandler } from '../../supabase/functions/staff-
 import { makeHandler as makePatientHandler } from '../../supabase/functions/staff-patient-api/handler.js';
 import { makeHandler as makeAppointmentHandler } from '../../supabase/functions/staff-appointment-api/handler.js';
 
-const URL = process.env.SUPABASE_TEST_URL;
+const TEST_URL = process.env.SUPABASE_TEST_URL;
 const SERVICE_KEY = process.env.SUPABASE_TEST_SERVICE_KEY;
 const ANON_KEY = process.env.SUPABASE_TEST_ANON_KEY;
-const host = (() => { try { return new globalThis.URL(URL ?? 'about:blank').hostname; } catch { return ''; } })();
+const host = (() => { try { return new globalThis.URL(TEST_URL ?? 'about:blank').hostname; } catch { return ''; } })();
 const isLoopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(host);
-const configured = Boolean(URL && SERVICE_KEY && ANON_KEY);
+const configured = Boolean(TEST_URL && SERVICE_KEY && ANON_KEY);
 const tested = configured && isLoopback;
 const describeLocal = tested ? describe : describe.skip;
 const PASSWORD = process.env.SUPABASE_TEST_STAFF_PASSWORD ?? 'test-staff-copilot-password-181';
@@ -31,9 +31,9 @@ const TEST_DOCTOR = `copilot-doctor-${RUN_TAG}`;
 const TEST_SERVICE = `copilot-service-${RUN_TAG}`;
 const AGENT_KEY = 'test-only-elevenlabs-key';
 const AGENT_ID = 'agent_staffCopilotTest181';
-const patientHandler = tested ? makePatientHandler({ env: { SUPABASE_URL: URL, SUPABASE_ANON_KEY: ANON_KEY } }) : null;
+const patientHandler = tested ? makePatientHandler({ env: { SUPABASE_URL: TEST_URL, SUPABASE_ANON_KEY: ANON_KEY } }) : null;
 const appointmentHandler = tested ? makeAppointmentHandler({
-  env: { SUPABASE_URL: URL, SUPABASE_ANON_KEY: ANON_KEY },
+  env: { SUPABASE_URL: TEST_URL, SUPABASE_ANON_KEY: ANON_KEY },
   fetchImpl: (input, init) => String(input).endsWith('/functions/v1/appointment-webhook')
     ? Promise.resolve(new Response(null, { status: 204 }))
     : globalThis.fetch(input, init),
@@ -53,7 +53,7 @@ const mockElevenLabsAndForwardToLocalSupabase = async (input, init) => {
 
 const agentHandler = tested ? makeAgentHandler({
   env: {
-    SUPABASE_URL: URL,
+    SUPABASE_URL: TEST_URL,
     SUPABASE_ANON_KEY: ANON_KEY,
     ELEVENLABS_API_KEY: AGENT_KEY,
     ELEVENLABS_STAFF_AGENT_ID: AGENT_ID,
@@ -89,7 +89,7 @@ describeLocal('staff copilot session and patient-search flow on isolated Supabas
       const inserted = await service.from('staff_members').insert({ user_id: userId, display_name: `Copilot ${kind}`, role, is_active: active });
       assert.ifError(inserted.error);
     }
-    const client = createClient(URL, ANON_KEY, { auth: { persistSession: false } });
+    const client = createClient(TEST_URL, ANON_KEY, { auth: { persistSession: false } });
     const signedIn = await client.auth.signInWithPassword({ email, password: PASSWORD });
     assert.ifError(signedIn.error);
     return { userId, token: signedIn.data.session.access_token, session: signedIn.data.session, role, client };
@@ -123,7 +123,7 @@ describeLocal('staff copilot session and patient-search flow on isolated Supabas
 
   before(async () => {
     assert.ok(isLoopback, 'test refuses non-loopback Supabase URLs');
-    service = createClient(URL, SERVICE_KEY, { auth: { persistSession: false } });
+    service = createClient(TEST_URL, SERVICE_KEY, { auth: { persistSession: false } });
     const record = await service.from('patient_records').insert({
       full_name: syntheticName,
       phone: testPhone('13'),
@@ -276,6 +276,11 @@ describeLocal('staff copilot session and patient-search flow on isolated Supabas
     assert.equal(create.status, 201);
     const created = (await create.json()).data.patient;
     extraPatientRecordIds.push(created.id);
+    // The create RPC normalizes phone storage (local 0-prefixed digits),
+    // so the unchanged baseline is whatever was actually stored.
+    const storedAfterCreate = await service.from('patient_records').select('phone').eq('id', created.id).single();
+    assert.ifError(storedAfterCreate.error);
+    const storedPhone = storedAfterCreate.data.phone;
 
     const attemptedDuplicateUpdate = await requestPatientApi(`/${created.id}`, 'PATCH', {
       phone: `0${duplicatePhone.replace(/\D/g, '').slice(2)}`,
@@ -284,7 +289,7 @@ describeLocal('staff copilot session and patient-search flow on isolated Supabas
     assert.equal((await attemptedDuplicateUpdate.json()).error.matches[0].id, duplicate.data.id);
     const unchanged = await service.from('patient_records').select('phone').eq('id', created.id).single();
     assert.ifError(unchanged.error);
-    assert.equal(unchanged.data.phone, `0${newPhone.replace(/\D/g, '').slice(2)}`, 'duplicate update leaves the stored contact unchanged');
+    assert.equal(unchanged.data.phone, storedPhone, 'duplicate update leaves the stored contact unchanged');
 
     const update = await requestPatientApi(`/${created.id}`, 'PATCH', { full_name: `Confirmed Update ${RUN_TAG}` });
     assert.equal(update.status, 200);
@@ -317,7 +322,7 @@ describeLocal('staff copilot session and patient-search flow on isolated Supabas
     const testEmail = `draft-ui-${RUN_TAG}@clinic-test.local`;
     const uiTestPhone = testPhone('12');
     originalFetch = globalThis.fetch;
-    process.env.VITE_SUPABASE_URL = URL;
+    process.env.VITE_SUPABASE_URL = TEST_URL;
     process.env.VITE_SUPABASE_ANON_KEY = ANON_KEY;
     uiEnvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'issue182-copilot-env-'));
     uiViteServer = await createViteServer({

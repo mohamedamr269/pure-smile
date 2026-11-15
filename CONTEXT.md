@@ -61,6 +61,15 @@ and settled decisions below; the glossary holds the complete term list.
   contacts atomically. Successful writes append an actor-attributed audit row
   with action and changed field names only.
 
+- **Issue #184 (copilot waitlist + feedback summaries)** - the copilot may
+  search the staff waitlist and prepare an editable draft (a new request, or
+  offering a real available slot / withdrawing a request), but never writes;
+  staff confirm in the page and each RPC rechecks `is_staff()` with actor
+  attribution (`created_by`, `offered_by`, contact-log `staff_id`). Feedback
+  and reception dashboard questions are answered from the existing aggregate,
+  role-scoped RPCs only — the copilot payload never gains finance or
+  administrator-only analytics fields.
+
 - **Issue #85 (doctor-specific service pricing)** â€” services gain an
   administrator-configured **base EGP price** (`services.price_egp`) and
   doctor/service pairs an optional **override**
