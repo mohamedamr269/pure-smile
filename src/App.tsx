@@ -16,6 +16,22 @@ import Blog from './pages/Blog';
 import Contact from './pages/Contact';
 import Feedback from './pages/Feedback';
 import { LanguageProvider } from './lib/language';
+import { useLanguage } from './lib/language-context';
+
+function DemoNotice() {
+  const { language } = useLanguage();
+
+  return (
+    <div
+      role="status"
+      className="fixed left-0 right-0 top-16 lg:top-20 z-40 border-b border-amber-300 bg-amber-50 px-4 py-2 text-center text-sm font-medium text-amber-950"
+    >
+      {language === 'ar'
+        ? 'نسخة عرض تجريبية: الأطباء والصور والأسعار والحجوزات والتقييمات والتحليلات بيانات DEMO وليست بيانات تشغيلية حقيقية.'
+        : 'DEMO showcase: doctor profiles, portraits, prices, appointments, feedback, and analytics are synthetic and are not operational clinic data.'}
+    </div>
+  );
+}
 
 function App() {
   return (
@@ -23,7 +39,8 @@ function App() {
     <BrowserRouter>
       <ScrollToTop />
       <Navbar />
-      <main>
+      <DemoNotice />
+      <main className="pt-20 lg:pt-12">
         <Routes>
           <Route path="/" element={<Home />} />
           <Route path="/services" element={<Services />} />
