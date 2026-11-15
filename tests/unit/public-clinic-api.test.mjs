@@ -388,8 +388,8 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
             name_en: 'Pure Smile Dental Clinics',
             tagline: 'ابتسامتك تبدأ من هنا',
             tagline_en: 'Your smile starts here',
-            phone: '01558629998',
-            whatsapp: '201558629998',
+            phone: '+20 10 18418390',
+            whatsapp: '201018418390',
             email: 'hello@clinicconnect.eg',
             address: 'شارع التسعين',
             address_en: '90th Street',
@@ -415,7 +415,7 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
     assert.ok(
       !('id' in clinic) && !('is_published' in clinic) && !('updated_at' in clinic) && !('created_at' in clinic),
     );
-    assert.equal(clinic.phone, '01558629998');
+    assert.equal(clinic.phone, '+20 10 18418390');
     assert.deepEqual(clinic.socials, { facebook_url: 'https://facebook.example' });
     assert.deepEqual(clinic.working_hours, [
       { day: 'السبت – الخميس', dayEn: 'Saturday – Thursday', time: '10:00 ص – 10:00 م', timeEn: '10:00 AM – 10:00 PM' },

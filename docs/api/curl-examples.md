@@ -243,8 +243,8 @@ curl -sS "$BASE/v1/clinic" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
     "name_en": "Pure Smile Dental Clinics",
     "tagline": "ابتسامتك تبدأ من هنا",
     "tagline_en": "Your smile starts here",
-    "phone": "01558629998",
-    "whatsapp": "201558629998",
+    "phone": "+20 10 18418390",
+    "whatsapp": "201018418390",
     "email": "hello@clinicconnect.eg",
     "address": "شارع التسعين، التجمع الخامس، القاهرة الجديدة، مصر",
     "address_en": "90th Street, Fifth Settlement, New Cairo, Egypt",
@@ -786,8 +786,8 @@ curl -sS "$ADMIN_BASE/v1/admin/clinic-settings" \
       "name_en": "Pure Smile Dental Clinics",
       "tagline": "ابتسامتك تبدأ من هنا",
       "tagline_en": "Your smile starts here",
-      "phone": "01558629998",
-      "whatsapp": "201558629998",
+      "phone": "+20 10 18418390",
+      "whatsapp": "201018418390",
       "email": "hello@clinicconnect.eg",
       "address": "شارع التسعين، التجمع الخامس، القاهرة الجديدة، مصر",
       "address_en": "90th Street, Fifth Settlement, New Cairo, Egypt",
@@ -821,7 +821,7 @@ curl -sS "$ADMIN_BASE/v1/admin/clinic-settings" -X PATCH \
   -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
   -H "Content-Type: application/json" \
   -d '{
-    "whatsapp": "201558629998",
+    "whatsapp": "201018418390",
     "working_hours": [
       { "day": "السبت – الخميس", "dayEn": "Saturday – Thursday", "time": "10:00 ص – 10:00 م", "timeEn": "10:00 AM – 10:00 PM" },
       { "day": "الجمعة", "dayEn": "Friday", "time": "مواعيد بالحجز", "timeEn": "By appointment" }
