@@ -700,6 +700,30 @@ Success is `201` with `data.appointment.id` and its readable
 `409 conflict`; an invalid schedule selection returns `422` with a safe code
 such as `too_soon`, `outside_hours`, or `not_offered`.
 
+The voice copilot uses the same endpoint after showing a review draft. It sends
+the server quote the receptionist accepted and a stable `Idempotency-Key` for
+that draft. The database rechecks the quote while locking the price catalog;
+if the amount changed it returns `409 price_changed` with a fresh quote and
+does not create a visit. Staff must review and confirm the new amount. An
+identical retry replays the original successful appointment instead of
+creating a duplicate.
+
+```sh
+curl -sS "$STAFF_APPOINTMENT_BASE/v1/staff/appointments" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: copilot-draft-appointment-0123456789" \
+  -d '{
+    "patient_id":"a4ea0d63-208f-40a8-9e75-1611f659c5ae",
+    "doctor":"dr-mariam-ahmed",
+    "services":["teeth-cleaning"],
+    "start":"2026-11-05T08:15:00Z",
+    "quote_confirmed":true,
+    "expected_total_price_egp":350
+  }'
+```
+
 ### POST /v1/staff/appointments/{appointmentId}/reschedule
 
 ```sh

@@ -110,6 +110,37 @@ Both tools call the existing `feedback_dashboard` and
 those dashboards already show to receptionists — no revenue, ledger, or
 administrator-only KPI fields are included in the tool payload.
 
+## Staff appointment tools (issue #183)
+
+Add these **Client** tools to the private staff agent. Set **Wait for response**
+to enabled for each. They return staff-scoped records or prepare a draft; none
+of them commits an appointment write.
+
+| Name | Description | Parameters |
+| --- | --- | --- |
+| `search_staff_appointments` | Search the authenticated staff roster by partial Booking ID, Patient ID, patient name, phone, or e-mail. Use only returned rows and ask staff to select the exact booking before changing it. | `query` (required string, 2–100 characters) |
+| `search_appointment_slots` | Return current appointment slots and effective quote for one selected patient, doctor, service selection, and Cairo date. For a reschedule, pass the `appointment_id` selected in the panel; the UI uses that appointment's doctor and services and excludes it from availability. Offer only returned `label` values and pass the exact matching `start` to the draft tool. | `date` (required `YYYY-MM-DD`), `doctor` (required doctor slug for create), `services` (required array of service slugs for create), `appointment_id` (optional selected booking UUID, for reschedule only) |
+| `prepare_appointment_draft` | Prepare a reviewable draft only. Create requires the patient record and an exact `start` returned by the latest slot search; reschedule requires the selected `appointment_id` and a fresh slot; cancel requires a selected booking; status accepts only `confirmed` or `completed`. Never say the booking was saved. Staff must confirm or discard the draft in the page. | `action` (`create`, `reschedule`, `cancel`, or `status`), plus `patient_id`, `appointment_id`, `doctor`, `services`, `start`, or `status` as required by the selected action |
+
+`search_staff_appointments` calls the authenticated `staff-appointment-api`
+roster. `search_appointment_slots` uses the active catalog, the staff-only
+`staff_available_slots` RPC, and the server quote endpoint; the UI rejects
+unknown doctors/services and rechecks the exact selected slot when preparing a
+draft. The draft shows the patient or Booking ID, doctor, service list, old and
+new Cairo-local time, status change, and saved/quoted EGP amount before any
+write. Selecting a patient or appointment in the panel is required; spoken
+identifiers alone do not select a target.
+
+On confirmation, create calls the existing staff appointment API with the
+reviewed quote and a draft-scoped `Idempotency-Key`. A database RPC rechecks
+staff authorization, patient, doctor, catalog quote and availability inside
+the write transaction; same-key retries replay one successful visit, and a
+changed quote answers `409 price_changed` without booking until staff confirms
+the new amount. Reschedule, cancellation and permitted status changes use the
+existing staff mutation RPCs, which revalidate the current appointment state
+and business rules. Conflict results leave the draft unsaved and ask staff to
+refresh availability or review the current target.
+
 ## Agent behavior and context
 
 The session starts with the server-verified `staff_role` and the allowlisted
@@ -117,9 +148,9 @@ The session starts with the server-verified `staff_role` and the allowlisted
 context update naming the active tab. Treat both values as conversational
 context, never as authorization: every data tool is independently checked by
 the staff API and database. Do not ask the agent to expose patient clinical
-records or perform writes. Profile and waitlist writes require explicit
-in-page staff confirmation; the agent tools only prepare editable drafts and
-cannot commit them.
+records or perform writes. Profile, appointment, and waitlist writes require explicit in-page staff
+confirmation; the agent tools only prepare editable drafts and cannot commit
+them.
 
 The panel is shared across receptionist and administrator tabs. When secrets
 are missing, the agent is unavailable, the signed-in session ends, or a tool
