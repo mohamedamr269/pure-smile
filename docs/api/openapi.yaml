@@ -533,6 +533,50 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/StaffApiError' }
+  /v1/staff/patients/contact-matches:
+    get:
+      tags: [staff-patients]
+      operationId: findStaffPatientContactMatches
+      summary: Find exact phone or e-mail matches before saving a patient draft (staff only)
+      description: Requires an authenticated receptionist or administrator. Returns only booking contact fields; use this read before creating or updating, while the write endpoint rechecks duplicates atomically at confirmation.
+      security: [{ StaffBearer: [], anonKey: [] }]
+      parameters:
+        - { name: phone, in: query, schema: { type: string, minLength: 10, maxLength: 32 } }
+        - { name: email, in: query, schema: { type: string, format: email, maxLength: 200 } }
+        - { name: exclude_patient_id, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Safe exact-contact matches for staff review.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [matches]
+                    properties:
+                      matches:
+                        type: array
+                        items:
+                          type: object
+                          required: [id, patient_code, full_name, phone]
+                          properties:
+                            id: { type: string, format: uuid }
+                            patient_code: { type: string }
+                            full_name: { type: string }
+                            phone: { type: string }
+                            email: { type: [string, 'null'], format: email }
+        '400': { $ref: '#/components/responses/RequestError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: Invalid phone or e-mail value.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /v1/staff/patients/{patientId}:
     parameters:
       - { name: patientId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -577,6 +621,11 @@ paths:
         '415': { $ref: '#/components/responses/RequestError' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: Phone or e-mail now matches another patient; no changes were saved.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
         '404':
           description: Patient record not found.
           content:

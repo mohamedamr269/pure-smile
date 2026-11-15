@@ -23,6 +23,7 @@ const operations = [
   ['POST', '/v1/appointments/verification/confirm'],
   ['GET', '/v1/staff/patients'],
   ['POST', '/v1/staff/patients'],
+  ['GET', '/v1/staff/patients/contact-matches'],
   ['GET', '/v1/staff/patients/{patientId}'],
   ['PATCH', '/v1/staff/patients/{patientId}'],
   ['GET', '/v1/staff/appointments'],

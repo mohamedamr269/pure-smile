@@ -54,6 +54,13 @@ and settled decisions below; the glossary holds the complete term list.
 
 ## Decisions that shape this context
 
+- **Issue #182 (staff copilot patient profiles)** — the copilot may prepare an
+  editable contact-profile draft and show exact phone/email matches, but never
+  writes. A receptionist or administrator must explicitly confirm in the staff
+  page; the authenticated API rechecks role, target, validation, and duplicate
+  contacts atomically. Successful writes append an actor-attributed audit row
+  with action and changed field names only.
+
 - **Issue #85 (doctor-specific service pricing)** â€” services gain an
   administrator-configured **base EGP price** (`services.price_egp`) and
   doctor/service pairs an optional **override**

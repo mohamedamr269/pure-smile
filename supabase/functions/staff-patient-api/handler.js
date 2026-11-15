@@ -129,7 +129,7 @@ export function makeHandler(deps = {}) {
   const verdict = (result) => {
     if (result?.ok === true) return;
     const code = result?.code;
-    const statuses = { forbidden: 403, not_found: 404, invalid_query: 400, invalid_name: 422, invalid_phone: 422, invalid_email: 422, invalid_dob: 422, invalid_gender: 422, duplicate_contact: 409, existing_match: 409 };
+    const statuses = { forbidden: 403, not_found: 404, invalid_query: 400, invalid_contact: 400, invalid_name: 422, invalid_phone: 422, invalid_email: 422, invalid_dob: 422, invalid_gender: 422, duplicate_contact: 409, existing_match: 409 };
     const publicCode = code === 'invalid_dob' ? 'invalid_date_of_birth' : code;
     throw new ApiError(statuses[code] ? publicCode : 'backend_unavailable', statuses[code] ?? 503);
   };
@@ -142,6 +142,27 @@ export function makeHandler(deps = {}) {
       const path = url.pathname.replace(/\/+$/, '');
       if (!path.endsWith('/v1/staff/patients') && !path.match(/\/v1\/staff\/patients\/[^/]+$/)) return fail('not_found', 404);
       const token = requireToken(req);
+
+      if (path.endsWith('/v1/staff/patients/contact-matches')) {
+        if (req.method !== 'GET') throw new ApiError('method_not_allowed', 405);
+        if ([...url.searchParams.keys()].some((key) => !['phone', 'email', 'exclude_patient_id'].includes(key))) throw new ApiError('unknown_query_parameter', 400);
+        const rawPhone = url.searchParams.get('phone');
+        const phone = rawPhone?.trim() || null;
+        const rawEmail = url.searchParams.get('email');
+        const email = rawEmail?.trim() || null;
+        const excludeId = url.searchParams.get('exclude_patient_id');
+        if (!phone && !email) throw new ApiError('invalid_contact', 400);
+        if (phone && !isPlausiblePhone(phone)) throw new ApiError('invalid_phone', 422);
+        if (email && (email.length > 200 || !EMAIL.test(email))) throw new ApiError('invalid_email', 422);
+        if (excludeId && !UUID.test(excludeId)) throw new ApiError('not_found', 404);
+        const result = await rpc('staff_find_patient_contact_matches', {
+          p_phone: phone,
+          p_email: email,
+          p_exclude_patient_id: excludeId,
+        }, token);
+        verdict(result);
+        return send({ data: { matches: (result.matches ?? []).map(narrowPatient).filter(Boolean) } });
+      }
 
       if (path.endsWith('/v1/staff/patients')) {
         if (req.method === 'GET') {
@@ -191,6 +212,9 @@ export function makeHandler(deps = {}) {
           p_date_of_birth: patient.date_of_birth,
           p_gender: patient.gender,
         }, token);
+        if (updated?.ok !== true && updated?.code === 'duplicate_contact') {
+          return send({ error: { code: 'duplicate_contact', matches: (updated.matches ?? []).map(narrowPatient).filter(Boolean) } }, 409);
+        }
         verdict(updated);
         const refreshed = await rpc('staff_get_patient_record', { p_patient_id: patientId }, token);
         verdict(refreshed);

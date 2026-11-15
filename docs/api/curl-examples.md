@@ -576,6 +576,26 @@ does not merge or select records automatically. Errors include `400
 invalid_query`, `400 invalid_pagination`, `401 unauthorized`, `403 forbidden`,
 and `503 backend_unavailable`.
 
+### GET /v1/staff/patients/contact-matches — exact duplicate check
+
+Use this to show existing records while preparing a create/update draft. For an
+update, pass the selected `exclude_patient_id` so the patient's own unchanged
+contact details do not appear as a duplicate. The create or update request
+rechecks atomically when staff confirms; this lookup alone does not reserve a
+phone number or e-mail.
+
+```sh
+curl -sS "$STAFF_BASE/v1/staff/patients/contact-matches?phone=0123456789&email=sara%40example.com" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $STAFF_ACCESS_TOKEN"
+```
+
+For an update, append `&exclude_patient_id=<PATIENT_UUID>`. The response is
+`{ "data": { "matches": [] } }` with only patient ID, Patient ID, name, phone,
+and e-mail. Errors include `400 invalid_contact`, `400
+unknown_query_parameter`, `401 unauthorized`, `403 forbidden`, `422
+invalid_phone`/`invalid_email`, and `503 backend_unavailable`.
+
 ### POST /v1/staff/patients — create
 
 ```sh
