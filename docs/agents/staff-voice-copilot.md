@@ -37,11 +37,28 @@ are case-sensitive:
 | Description | At least 2 characters; a patient name, phone number, email, or Patient ID. |
 | Wait for response | Enabled |
 
-The browser handler sends that search to the existing authenticated
-`staff-patient-api`. The database rechecks `is_staff()` on every call. Only
-`id`, `patient_code`, `full_name`, `phone`, and `email` are returned to the
-copilot. The browser also renders these matches in the staff panel. The tool
-cannot create or change records.
+Add a second **Client** tool to prepare contact-profile drafts. The assistant
+must never send a create/update request itself; saving happens only when staff
+press the in-page confirmation button:
+
+| Setting | Value |
+| --- | --- |
+| Name | `prepare_patient_record_draft` |
+| Description | Prepare an editable patient profile draft only. Use action `create` for a new profile or `update` for the patient explicitly selected in the panel. Ask for missing name and phone; email is optional. Never claim the draft is saved. If matching contacts appear, stop and ask staff to select an existing record or correct the details. Do not create or merge duplicates. |
+| Parameters | `action` (required string: `create` or `update`), `patient_id` (required for update; copy from the explicitly selected search result), `full_name` (string), `phone` (string), `email` (string or null) |
+| Wait for response | Enabled |
+
+The browser sends searches to the authenticated `staff-patient-api`; the
+database rechecks `is_staff()` on each call. Only `id`, `patient_code`,
+`full_name`, `phone`, and `email` reach the copilot. Contact-match checks use
+the read-only `contact-matches` route and compare normalized phone and email.
+Both tools prepare or read data only. The confirmation button sends the actual
+create/update request through `staff-patient-api`, where the database checks
+the staff role, target record, current contact duplicates, and validation
+again. Duplicate matches block saving; the app never auto-merges records.
+Successful profile writes append an actor-attributed `patient_profile_audit`
+row containing the action and changed field names, without copying contact
+values into the audit log.
 
 ## Agent behavior and context
 
@@ -50,8 +67,9 @@ The session starts with the server-verified `staff_role` and the allowlisted
 context update naming the active tab. Treat both values as conversational
 context, never as authorization: every data tool is independently checked by
 the staff API and database. Do not ask the agent to expose patient clinical
-records or perform writes. Writes require a later, separately authorized,
-human-confirmed workflow.
+records or perform writes. Profile writes require explicit in-page staff
+confirmation; the agent tool only prepares an editable draft and cannot commit
+it.
 
 The panel is shared across receptionist and administrator tabs. When secrets
 are missing, the agent is unavailable, the signed-in session ends, or a tool

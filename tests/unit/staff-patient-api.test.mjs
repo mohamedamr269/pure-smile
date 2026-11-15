@@ -100,6 +100,41 @@ test('create returns safe matching patient records when contact details already 
   assert.equal(Object.hasOwn(result.error.matches[0], 'notes'), false);
 });
 
+test('contact-match lookup is read-only, exact-contact scoped, and supports excluding the edited record', async () => {
+  const { handler, calls } = setup(() => ({ body: { ok: true, matches: [record] } }));
+  const response = await handler(new Request(`${BASE}/contact-matches?phone=%2B20123456789&email=sara%40example.com&exclude_patient_id=${record.id}`, { headers: { authorization: `Bearer ${JWT}` } }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls.map((call) => call.url.split('/').at(-1)), ['staff_find_patient_contact_matches']);
+  assert.deepEqual(calls[0].body, { p_phone: '+20123456789', p_email: 'sara@example.com', p_exclude_patient_id: record.id });
+  const result = await response.json();
+  assert.equal(result.data.matches[0].patient_code, record.patient_code);
+  assert.equal(Object.hasOwn(result.data.matches[0], 'notes'), false);
+});
+
+test('contact-match lookup rejects empty or unknown query parameters before RPC', async () => {
+  const { handler, calls } = setup(() => assert.fail('invalid matching query must not call RPC'));
+  const headers = { authorization: `Bearer ${JWT}` };
+  assert.equal((await handler(new Request(`${BASE}/contact-matches`, { headers }))).status, 400);
+  assert.equal((await handler(new Request(`${BASE}/contact-matches?phone=0123456789&extra=1`, { headers }))).status, 400);
+  assert.equal(calls.length, 0);
+});
+
+test('update surfaces fresh duplicate matches from the atomic profile update RPC', async () => {
+  const { handler, calls } = setup(({ url }) => url.endsWith('/rpc/staff_get_patient_record')
+    ? { body: { ok: true, patient: record } }
+    : { body: { ok: false, code: 'duplicate_contact', matches: [{ ...record, id: 'b4ea0d63-208f-40a8-9e75-1611f659c5ae' }] } });
+  const response = await handler(new Request(`${BASE}/${record.id}`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${JWT}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ phone: '+201122233344' }),
+  }));
+  assert.equal(response.status, 409);
+  const result = await response.json();
+  assert.equal(result.error.code, 'duplicate_contact');
+  assert.equal(result.error.matches[0].patient_code, record.patient_code);
+  assert.equal(calls[1].url.endsWith('/rpc/update_patient_profile'), true);
+});
+
 test('patient read and update use staff-only RPCs and a strict profile allowlist', async () => {
   const { handler, calls } = setup(({ url }) => url.endsWith('/rpc/staff_get_patient_record')
     ? { body: { ok: true, patient: record } }
@@ -139,6 +174,7 @@ test('anonymous callers are denied on every route before reaching PostgREST', as
   const { handler, calls } = setup(() => assert.fail('anonymous request must not call backend'));
   const requests = [
     new Request(`${BASE}?query=sa`),
+    new Request(`${BASE}/contact-matches?phone=0123456789`),
     new Request(BASE, { method: 'POST', body: '{}' }),
     new Request(`${BASE}/${record.id}`),
     new Request(`${BASE}/${record.id}`, { method: 'PATCH', body: '{}' }),
@@ -151,10 +187,11 @@ test('non-staff users are denied on create, read, and update operations', async 
   const { handler, calls } = setup(() => ({ body: { ok: false, code: 'forbidden' } }));
   const headers = { authorization: `Bearer ${JWT}`, 'content-type': 'application/json' };
   const requests = [
+    new Request(`${BASE}/contact-matches?phone=0123456789`, { headers }),
     new Request(BASE, { method: 'POST', headers, body: JSON.stringify({ full_name: 'Sara Example', phone: '0123456789' }) }),
     new Request(`${BASE}/${record.id}`, { headers }),
     new Request(`${BASE}/${record.id}`, { method: 'PATCH', headers, body: JSON.stringify({ full_name: 'Sara Changed' }) }),
   ];
   for (const request of requests) assert.equal((await handler(request)).status, 403);
-  assert.equal(calls.length, 3); // PATCH stops after its staff-only read guard rejects.
+  assert.equal(calls.length, 4); // PATCH stops after its staff-only read guard rejects.
 });

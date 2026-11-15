@@ -64,6 +64,12 @@ A staff member whose role covers everything a receptionist can do plus clinic ad
 **Patient record**:
 A staff-only record containing a patient's booking contact details (full name, phone number, and optional email) and optional demographics (date of birth, gender), accompanied by administrative notes and contact logs (issue #46, ADR-0003). Strictly excludes clinical data, diagnoses, observations, or treatment plans.
 
+**Patient profile draft**:
+A staff copilot's editable proposal to create or update a patient contact profile. It has no database effect until a receptionist or administrator confirms in the staff page. Exact phone/email matches block a duplicate write; the staff API rechecks matches at confirmation.
+
+**Patient profile audit**:
+An append-only, staff-write-attributed record of a profile creation or update. It stores the patient reference, actor, action, changed field names, and time, but not before/after contact values or clinical data.
+
 **Ambiguous match**:
 A situation where a phone number matches existing patient records under a different name or matches multiple records. Ambiguous matches are never auto-merged; they require explicit staff review.
 
