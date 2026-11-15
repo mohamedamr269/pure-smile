@@ -21,7 +21,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, '..', '..');
 const read = (rel) => readFileSync(join(repoRoot, rel), 'utf8');
 
-const { clinicInfo, phoneLink, whatsappLink } = await import(
+const { clinicInfo, doctors, phoneLink, whatsappLink } = await import(
   pathToFileURL(join(repoRoot, 'src', 'data', 'clinic.ts')).href
 );
 
@@ -33,9 +33,9 @@ const CHAT_WIDGET = read(join('src', 'components', 'ChatWidget.tsx'));
 
 const ARABIC_NAME = 'عيادات بيور سمايل';
 const ENGLISH_NAME = 'Pure Smile Dental Clinics';
-const PUBLIC_PHONE = '01558629998';
+const PUBLIC_PHONE = '+20 10 18418390';
 // Local-format public phone upgraded to its international tel: form.
-const TEL_LINK = 'tel:+201558629998';
+const TEL_LINK = 'tel:+201018418390';
 const FACEBOOK_URL = 'https://www.facebook.com/PureSmileTestv01';
 const INSTAGRAM_URL = 'https://www.instagram.com/puresmile218/';
 const CHATBOT_ICON_PATH = '/pure-smile-chatbot-icon.jpeg';
@@ -85,7 +85,7 @@ describe('English public branding (issue #36)', () => {
 });
 
 describe('public phone and tel link (issue #36)', () => {
-  test('public phone is 01558629998', () => {
+  test('public phone is +20 10 18418390', () => {
     assert.equal(clinicInfo.phone, PUBLIC_PHONE);
   });
 
@@ -94,13 +94,29 @@ describe('public phone and tel link (issue #36)', () => {
   });
 
   test('WhatsApp contact uses the updated clinic phone number', () => {
-    assert.equal(clinicInfo.whatsapp, '201558629998');
-    assert.equal(whatsappLink('hello').split('?')[0], 'https://wa.me/201558629998');
+    assert.equal(clinicInfo.whatsapp, '201018418390');
+    assert.equal(whatsappLink('hello').split('?')[0], 'https://wa.me/201018418390');
   });
 
   test('navbar and footer render the phone through phoneLink', () => {
     assert.ok(NAVBAR.includes('href={phoneLink}'), 'navbar call button uses the tel link');
     assert.ok(FOOTER.includes('href={phoneLink}'), 'footer contact uses the tel link');
+  });
+});
+
+describe('booking doctor display', () => {
+  test('static doctor names do not show the internal DEMO marker', () => {
+    assert.ok(doctors.every((doctor) => !doctor.name.includes('[DEMO]')));
+    assert.ok(doctors.every((doctor) => !doctor.nameEn.includes('[DEMO]')));
+  });
+
+  test('Ahmed Ali and Karim Samir use different portraits', () => {
+    const ahmed = doctors.find((doctor) => doctor.name === 'د. أحمد علي');
+    const karim = doctors.find((doctor) => doctor.name === 'د. كريم سمير');
+
+    assert.ok(ahmed, 'Ahmed Ali exists in the booking catalog');
+    assert.ok(karim, 'Karim Samir exists in the booking catalog');
+    assert.notEqual(ahmed.image, karim.image);
   });
 });
 

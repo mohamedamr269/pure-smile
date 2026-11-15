@@ -49,7 +49,7 @@ update public.doctors as d
          when 'dr-demo-06' then 'https://images.pexels.com/photos/35914331/pexels-photo-35914331/free-photo-of-confident-female-doctor-in-white-coat.jpeg?auto=compress&cs=tinysrgb&w=1000'
          when 'dr-demo-07' then 'https://images.pexels.com/photos/6762862/pexels-photo-6762862.jpeg?auto=compress&cs=tinysrgb&w=1000'
          when 'dr-demo-08' then 'https://images.pexels.com/photos/15752232/pexels-photo-15752232.jpeg?auto=compress&cs=tinysrgb&w=1000'
-         when 'dr-demo-09' then 'https://images.pexels.com/photos/5722163/pexels-photo-5722163.jpeg?auto=compress&cs=tinysrgb&w=1000'
+         when 'dr-demo-09' then 'https://images.pexels.com/photos/19438566/pexels-photo-19438566.jpeg?auto=compress&cs=tinysrgb&w=1000'
          when 'dr-demo-10' then 'https://images.pexels.com/photos/32254660/pexels-photo-32254660/free-photo-of-young-female-doctor-holding-medical-book.jpeg?auto=compress&cs=tinysrgb&w=1000'
          when 'dr-mariam-ahmed' then 'https://images.pexels.com/photos/37272329/pexels-photo-37272329/free-photo-of-portrait-of-confident-female-doctor-with-hijab.png?auto=compress&cs=tinysrgb&w=1000'
          when 'dr-nour-ali' then 'https://images.pexels.com/photos/32254660/pexels-photo-32254660/free-photo-of-young-female-doctor-holding-medical-book.jpeg?auto=compress&cs=tinysrgb&w=1000'
