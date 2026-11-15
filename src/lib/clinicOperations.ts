@@ -1,8 +1,27 @@
 import { supabase } from './supabase';
 import type { ReceptionDashboard, ReceptionDashboardFilters } from './receptionDashboard';
+import { feedbackDashboardArgs } from './feedbackDashboard';
 export { clinicAnalyticsExportRows, exportClinicAnalytics } from './clinicAnalyticsExport';
 export type { AnalyticsExportAdapter } from './clinicAnalyticsExport';
 export { receptionDashboardSummaryText, type ReceptionDashboard, type ReceptionDashboardFilters } from './receptionDashboard';
+
+/**
+ * Staff feedback dashboard seam (issue #164): aggregate-only RPC shared by
+ * both staff roles via the internal `is_staff()` gate, same doctrine as
+ * the reception dashboard above. The raw feedback tables stay deny-all.
+ */
+export async function fetchFeedbackDashboard(
+  filters: { fromDate: string; toDate: string; service: string; doctor: string; rating: string | number; label: string },
+): Promise<{ ok: true; value: import('./feedbackDashboard').FeedbackDashboard } | { ok: false; code: string }> {
+  const empty: { ok: false; code: string } = { ok: false, code: 'unavailable' };
+  if (!supabase) return empty;
+  const { data, error } = await supabase.rpc('feedback_dashboard', feedbackDashboardArgs(filters));
+  if (error || !data) return { ...empty, code: error?.code ?? 'unavailable' };
+  const result = data as import('./feedbackDashboard').FeedbackDashboard;
+  return result.ok
+    ? { ok: true, value: result }
+    : { ok: false, code: result.code ?? 'unavailable' };
+}
 
 /**
  * Receptionist operational dashboard seam (issue #88): aggregate-only RPC

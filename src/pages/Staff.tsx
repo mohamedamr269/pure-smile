@@ -23,6 +23,7 @@ import {
   ClipboardList,
   Activity,
   LayoutDashboard,
+  Star,
 } from 'lucide-react';
 import { supabase, isDemoMode } from '../lib/supabase';
 import { useLanguage, bilingual } from '../lib/language-context';
@@ -33,6 +34,7 @@ import StaffAppointmentDetail from '../components/StaffAppointmentDetail';
 import AdminFinancePanel from '../components/AdminFinancePanel';
 import StaffPatientCrmPanel from '../components/StaffPatientCrmPanel';
 import StaffReceptionDashboard from '../components/StaffReceptionDashboard';
+import StaffFeedbackDashboard from '../components/StaffFeedbackDashboard';
 import StaffWaitlistPanel from '../components/StaffWaitlistPanel';
 import AdminAnalyticsPanel from '../components/AdminAnalyticsPanel';
 import PatientRecordMatchCandidates from '../components/PatientRecordMatchCandidates';
@@ -162,7 +164,7 @@ export default function Staff() {
   const [loginError, setLoginError] = useState<string | null>(null);
 
   // Tab navigation
-  const [currentTab, setCurrentTab] = useState<'dashboard' | 'appointments' | 'patients' | 'waitlist' | 'doctors' | 'weekly' | 'exceptions' | 'services' | 'finance' | 'analytics'>('appointments');
+  const [currentTab, setCurrentTab] = useState<'dashboard' | 'feedback' | 'appointments' | 'patients' | 'waitlist' | 'doctors' | 'weekly' | 'exceptions' | 'services' | 'finance' | 'analytics'>('appointments');
 
   // Shared clinic state
   const [doctors, setDoctors] = useState<DoctorRow[]>([]);
@@ -953,7 +955,7 @@ export default function Staff() {
   // is redirected away from administration tabs even if role state changes;
   // the operational dashboard tab (issue #88) is staff-shared like the
   // roster, and the administrator keeps their analytics/finance tabs.
-  const activeTab: typeof currentTab = isAdmin || currentTab === 'dashboard' || currentTab === 'appointments' || currentTab === 'patients' || currentTab === 'waitlist' ? currentTab : 'appointments';
+  const activeTab: typeof currentTab = isAdmin || currentTab === 'dashboard' || currentTab === 'feedback' || currentTab === 'appointments' || currentTab === 'patients' || currentTab === 'waitlist' ? currentTab : 'appointments';
 
   const rosterTotalPagesLabel = rosterTotalPages(roster.total, STAFF_ROSTER_PAGE_SIZE);
 
@@ -1190,6 +1192,7 @@ export default function Staff() {
                 { id: 'appointments', labelAr: 'المواعيد والحجوزات', labelEn: 'Appointments', icon: Calendar, adminOnly: false },
                 { id: 'patients', labelAr: 'سجلات المرضى', labelEn: 'Patient Records', icon: UserCheck, adminOnly: false },
                 { id: 'waitlist', labelAr: 'قائمة الانتظار', labelEn: 'Waitlist', icon: ClipboardList, adminOnly: false },
+                { id: 'feedback', labelAr: 'تقييمات المرضى', labelEn: 'Patient Feedback', icon: Star, adminOnly: false },
                 { id: 'doctors', labelAr: 'أطباء العيادة', labelEn: 'Doctor Profiles', icon: UserCheck, adminOnly: true },
                 { id: 'weekly', labelAr: 'ساعات العمل الأسبوعية', labelEn: 'Weekly Hours', icon: Clock, adminOnly: true },
                 { id: 'exceptions', labelAr: 'الاستثناءات والإجازات', labelEn: 'Schedule Exceptions', icon: ShieldCheck, adminOnly: true },
@@ -1676,6 +1679,12 @@ export default function Staff() {
             {activeTab === 'dashboard' && (
               <div className="card p-6 rounded-t-none animate-fade-in">
                 <StaffReceptionDashboard />
+              </div>
+            )}
+
+            {activeTab === 'feedback' && (
+              <div className="card p-6 rounded-t-none animate-fade-in">
+                <StaffFeedbackDashboard />
               </div>
             )}
 

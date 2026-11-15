@@ -233,6 +233,31 @@ and settled decisions below; the glossary holds the complete term list.
   storing nothing and calling nothing, not even the limiter. Requests
   without a forwarded IP are refused (`invalid_client`) rather than sharing
   one unbounded bucket.
+- **Issue #164 (staff feedback dashboard)** — the staff panel's feedback tab
+  reads ONLY through the aggregate-only SECURITY DEFINER RPC
+  `feedback_dashboard` (the `reception_operational_dashboard` doctrine,
+  issue #88): the raw `feedback_submissions` and `feedback_analysis`
+  tables stay deny-all even for staff sessions, and the RPC re-verifies
+  `is_staff()` on every call, returning the zeroed `forbidden` verdict to
+  non-staff authenticated users. One server-side filtered row set (visit
+  date window defaulting to the last 30 Cairo days, plus service, doctor,
+  rating, and analysis-label filters that apply to EVERY tab) feeds five
+  tabs: overview (total submissions, average rating, analyzed count,
+  satisfaction rate = positive share of analyzed rows, contact-request
+  rate), per-doctor and per-service breakdowns (submissions, average
+  rating, satisfaction distribution, top issue categories), issue
+  analytics (category counts over the shared seven-value area vocabulary,
+  severity breakdown, per-visit-day negative trend), and the recent
+  negative follow-up list (analysis label `negative`, or an unanalyzed
+  row rated 1-2 — newest first, capped at ten, with severity, summary,
+  and the contact-request highlight carrying the patient's phone). Rates
+  round to four decimals server-side and render as percentages; inverted
+  or oversized date ranges and off-vocabulary filters are refused
+  (`invalid_date_range` / `invalid_rating` / `invalid_label`), never
+  clamped. The frontend binding is the pure `src/lib/feedbackDashboard.ts`
+  (Node-testable), the fetch seam rides `src/lib/clinicOperations.ts`, and
+  the panel is `src/components/StaffFeedbackDashboard.tsx` wired as the
+  staff-shared `feedback` tab in `Staff.tsx` (receptionists see it too).
 - [ADR-0001 â€" Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
   instant confirmation with per-doctor overlap prevention (15-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
@@ -411,6 +436,17 @@ and settled decisions below; the glossary holds the complete term list.
 - `src/lib/feedback.ts` — typed seam to the feedback-submissions Edge
   Function (issue #157): client-generated idempotency token, submission
   marshal, demo-mode guard.
+- `src/lib/feedbackDashboard.ts` — pure domain logic for the staff
+  feedback dashboard (issue #164): filter marshaling into RPC arguments,
+  the bilingual area-category labels, the accessible whole-dashboard
+  summary, and rate formatting. Directly runnable under the Node 22 test
+  runner.
+- `src/components/StaffFeedbackDashboard.tsx` — the staff panel's feedback
+  tab (issue #164): five inner tabs (overview / by doctor / by service /
+  issues / recent negative) fed exclusively by the aggregate-only
+  `feedback_dashboard` RPC, with the filters bar combining server-side
+  across every tab and the contact-request highlight on the follow-up
+  list.
 - `src/pages/Feedback.tsx` — public bilingual (ar RTL / en LTR) feedback
   page: contact + consent + keyboard-accessible 1–5 star rating, then the
   copyable feedback-code confirmation; language persistence rides the
