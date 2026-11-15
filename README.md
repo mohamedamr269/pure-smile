@@ -53,6 +53,7 @@ hours before the visit.
 | Function | Responsibility |
 | --- | --- |
 | `public-clinic-api` | Public clinic, doctor, service, FAQ, availability, booking, and secure patient self-service routes |
+| `staff-agent-api` | Authenticates active staff and brokers private ElevenLabs copilot session tokens |
 | `staff-patient-api` | Receptionist and administrator patient search and profile operations |
 | `staff-appointment-api` | Staff appointment roster and create/update/cancel/status operations |
 | `admin-clinic-api` | Admin-only clinic settings, doctors, services, doctor-service pricing, weekly hours, and exceptions |

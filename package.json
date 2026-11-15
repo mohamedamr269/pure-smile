@@ -17,6 +17,7 @@
     "test:unit": "node --experimental-strip-types --test --test-concurrency=1 \"tests/unit/*.test.mjs\""
   },
   "dependencies": {
+    "@elevenlabs/client": "^1.36.1",
     "@supabase/supabase-js": "^2.57.4",
     "lucide-react": "^0.344.0",
     "react": "^18.3.1",
