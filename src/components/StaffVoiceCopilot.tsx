@@ -3,6 +3,7 @@ import { Conversation, type Conversation as ElevenConversation } from '@elevenla
 import { Loader2, MessageCircle, Mic, MicOff, Save, Search, Send, Sparkles } from 'lucide-react';
 import { supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
 import { bilingual, useLanguage } from '../lib/language-context';
+import { fetchBookingCatalog, fetchBookingPriceQuote, fetchStaffSlots, type PriceQuoteItem } from '../lib/onlineBooking';
 
 type StaffRole = 'receptionist' | 'administrator';
 type PatientSearchResult = {
@@ -22,6 +23,45 @@ type PatientDraft = {
   email: string;
   matches: PatientSearchResult[];
   checkContacts: boolean;
+};
+type AppointmentSearchResult = {
+  id: string;
+  bookingReference: string;
+  patientCode: string | null;
+  patientName: string;
+  doctor: string;
+  services: string[];
+  startsAt: string | null;
+  status: 'pending' | 'confirmed' | 'cancelled' | 'completed';
+  totalPriceEgp: number | null;
+};
+type AppointmentDraft = {
+  id: number;
+  action: 'create' | 'reschedule' | 'cancel' | 'status';
+  appointmentId: string | null;
+  patient: PatientSearchResult | null;
+  target: AppointmentSearchResult | null;
+  doctor: string;
+  doctorLabel: string;
+  services: string[];
+  serviceLabels: string[];
+  start: string | null;
+  label: string | null;
+  quoteItems: PriceQuoteItem[];
+  totalPriceEgp: number | null;
+  nextStatus: 'confirmed' | 'completed' | null;
+  idempotencyKey: string;
+  priceChangedNeedsReview: boolean;
+};
+type AppointmentOptions = {
+  mode: 'create' | 'reschedule';
+  targetId: string | null;
+  doctor: string;
+  services: string[];
+  date: string;
+  slots: { start: string; label: string }[];
+  quoteItems: PriceQuoteItem[];
+  totalPriceEgp: number | null;
 };
 type Message = { id: number; role: 'user' | 'agent'; text: string };
 
@@ -47,6 +87,55 @@ async function staffPatientRequest(path: string, init: RequestInit = {}) {
   });
   const body = await response.json().catch(() => null);
   return { response, body };
+}
+
+async function staffAppointmentRequest(path: string, init: RequestInit = {}, idempotencyKey?: string) {
+  if (!supabase || !supabaseUrl || !supabaseAnonKey) throw new Error('backend_unavailable');
+  const { data, error } = await supabase.auth.getSession();
+  const accessToken = data.session?.access_token;
+  if (error || !accessToken) throw new Error('session_expired');
+  const response = await fetch(`${supabaseUrl.replace(/\/+$/, '')}/functions/v1/staff-appointment-api/v1/staff/appointments${path}`, {
+    ...init,
+    headers: {
+      apikey: supabaseAnonKey,
+      authorization: `Bearer ${accessToken}`,
+      ...(init.body ? { 'content-type': 'application/json' } : {}),
+      ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
+      ...init.headers,
+    },
+    cache: 'no-store',
+  });
+  const body = await response.json().catch(() => null);
+  return { response, body };
+}
+
+function toAppointmentSearchResult(item: Record<string, unknown>): AppointmentSearchResult | null {
+  if (typeof item.id !== 'string' || typeof item.booking_reference !== 'string'
+      || typeof item.full_name !== 'string' || typeof item.doctor !== 'string'
+      || !['pending', 'confirmed', 'cancelled', 'completed'].includes(String(item.status))) return null;
+  const services = Array.isArray(item.services) ? item.services.flatMap((service) => {
+    if (typeof service === 'string') return [service];
+    if (service && typeof service === 'object' && typeof (service as Record<string, unknown>).service === 'string') return [(service as Record<string, unknown>).service as string];
+    return [];
+  }) : (typeof item.service === 'string' ? [item.service] : []);
+  return {
+    id: item.id,
+    bookingReference: item.booking_reference,
+    patientCode: typeof item.patient_code === 'string' ? item.patient_code : null,
+    patientName: item.full_name,
+    doctor: item.doctor,
+    services,
+    startsAt: typeof item.starts_at === 'string' ? item.starts_at : null,
+    status: item.status as AppointmentSearchResult['status'],
+    totalPriceEgp: typeof item.total_price_egp === 'number' ? item.total_price_egp : null,
+  };
+}
+
+function formatAppointmentStart(value: string | null, locale: string): string {
+  if (!value || Number.isNaN(Date.parse(value))) return locale === 'ar' ? 'وقت غير متاح' : 'Time unavailable';
+  return new Intl.DateTimeFormat(locale === 'ar' ? 'ar-EG' : 'en-GB', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).format(new Date(value));
 }
 
 function toPatientSearchResult(item: Record<string, unknown>): PatientSearchResult | null {
@@ -119,9 +208,18 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   const [patientDraftBusy, setPatientDraftBusy] = useState(false);
   const [patientDraftError, setPatientDraftError] = useState('');
   const [patientDraftStatus, setPatientDraftStatus] = useState('');
+  const [appointmentMatches, setAppointmentMatches] = useState<AppointmentSearchResult[]>([]);
+  const [selectedAppointment, setSelectedAppointment] = useState<AppointmentSearchResult | null>(null);
+  const [appointmentDraft, setAppointmentDraft] = useState<AppointmentDraft | null>(null);
+  const [appointmentDraftBusy, setAppointmentDraftBusy] = useState(false);
+  const [appointmentDraftError, setAppointmentDraftError] = useState('');
+  const [appointmentDraftStatus, setAppointmentDraftStatus] = useState('');
+  const [appointmentOptions, setAppointmentOptions] = useState<AppointmentOptions | null>(null);
   const [query, setQuery] = useState('');
   const conversationRef = useRef<ElevenConversation | null>(null);
   const selectedPatientRef = useRef<PatientSearchResult | null>(null);
+  const selectedAppointmentRef = useRef<AppointmentSearchResult | null>(null);
+  const appointmentOptionsRef = useRef<AppointmentOptions | null>(null);
   const draftId = useRef(0);
   const messageId = useRef(0);
 
@@ -247,6 +345,350 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
     }
   };
 
+  const selectAppointment = (appointment: AppointmentSearchResult) => {
+    selectedAppointmentRef.current = appointment;
+    setSelectedAppointment(appointment);
+    setAppointmentDraftStatus(copy(
+      `تم اختيار الحجز ${appointment.bookingReference}.`,
+      `Appointment ${appointment.bookingReference} selected.`,
+    ));
+  };
+
+  const searchStaffAppointments = async (parameters: Record<string, unknown>) => {
+    const search = typeof parameters.query === 'string' ? parameters.query.trim() : '';
+    if (search.length < 2 || search.length > 100) throw new Error('invalid_query');
+    selectedAppointmentRef.current = null;
+    setSelectedAppointment(null);
+    appointmentOptionsRef.current = null;
+    setAppointmentOptions(null);
+    const params = new URLSearchParams({ all_dates: 'true', query: search, limit: '10', offset: '0' });
+    const { response, body } = await staffAppointmentRequest(`?${params.toString()}`);
+    if (!response.ok) throw new Error(body?.error?.code ?? 'search_unavailable');
+    const matches = Array.isArray(body?.data?.items)
+      ? body.data.items.flatMap((item: Record<string, unknown>) => {
+        const appointment = toAppointmentSearchResult(item);
+        return appointment ? [appointment] : [];
+      })
+      : [];
+    setAppointmentMatches(matches);
+    return JSON.stringify({ total: Number(body?.data?.total ?? matches.length), items: matches });
+  };
+
+  const searchAppointmentSlots = async (parameters: Record<string, unknown>) => {
+    const date = typeof parameters.date === 'string' ? parameters.date.trim() : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)
+        || Number.isNaN(Date.parse(`${date}T00:00:00Z`))
+        || new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date) throw new Error('invalid_date');
+
+    const appointmentId = typeof parameters.appointment_id === 'string' ? parameters.appointment_id : null;
+    let mode: AppointmentOptions['mode'] = 'create';
+    let doctor = typeof parameters.doctor === 'string' ? parameters.doctor.trim() : '';
+    let services = Array.isArray(parameters.services) ? parameters.services.filter((value): value is string => typeof value === 'string').map((value) => value.trim()) : [];
+    let excludeId: string | undefined;
+    if (appointmentId) {
+      const selected = selectedAppointmentRef.current;
+      if (!selected || selected.id !== appointmentId) throw new Error('select_appointment_first');
+      if (selected.status !== 'confirmed' && selected.status !== 'pending') throw new Error('appointment_not_reschedulable');
+      mode = 'reschedule';
+      doctor = selected.doctor;
+      services = selected.services;
+      excludeId = selected.id;
+    } else if (!selectedPatientRef.current) {
+      throw new Error('select_patient_first');
+    }
+    if (!doctor || doctor.length > 100 || services.length < 1 || services.length > 10
+        || services.some((service) => !service || service.length > 100)) throw new Error('invalid_services');
+
+    const catalog = await fetchBookingCatalog();
+    if (!catalog) throw new Error('catalog_unavailable');
+    const doctorRow = catalog.doctors.find((entry) => entry.slug === doctor);
+    const offered = catalog.eligibility.services_by_doctor[doctor] ?? [];
+    if (!doctorRow || services.some((service) => !offered.includes(service))) throw new Error('not_offered');
+    const serviceRows = services.map((slug) => catalog.services.find((entry) => entry.slug === slug));
+    if (serviceRows.some((service) => !service)) throw new Error('not_offered');
+    const doctorLabel = language === 'ar' ? doctorRow.name_ar : doctorRow.name_en;
+    const serviceLabels = serviceRows.map((service) => language === 'ar' ? service!.name_ar : service!.name_en);
+
+    const [slots, quote] = await Promise.all([
+      fetchStaffSlots(doctor, services, date, excludeId),
+      mode === 'create' ? fetchBookingPriceQuote(doctor, services) : Promise.resolve(null),
+    ]);
+    if (!slots.ok) throw new Error(slots.code ?? 'availability_unavailable');
+    if (quote && !quote.ok) throw new Error(quote.code ?? 'quote_unavailable');
+    const next: AppointmentOptions = {
+      mode,
+      targetId: excludeId ?? null,
+      doctor,
+      services,
+      date,
+      slots: slots.slots,
+      quoteItems: quote?.items ?? [],
+      totalPriceEgp: mode === 'create' ? quote?.total_price_egp ?? null : selectedAppointmentRef.current?.totalPriceEgp ?? null,
+    };
+    appointmentOptionsRef.current = next;
+    setAppointmentOptions(next);
+    setAppointmentDraft(null);
+    setAppointmentDraftError('');
+    const result = {
+      doctor: { slug: doctor, name: doctorLabel },
+      services: services.map((slug, index) => ({ slug, name: serviceLabels[index] })),
+      date,
+      time_zone: 'Africa/Cairo',
+      slots: slots.slots,
+      ...(quote ? { quote: { items: quote.items ?? [], total_price_egp: quote.total_price_egp ?? null, currency: 'EGP' } } : {}),
+      appointment_id: excludeId,
+      instruction: 'Offer only the returned slots; pass the chosen start string verbatim to prepare_appointment_draft.',
+    };
+    return JSON.stringify(result);
+  };
+
+  const prepareAppointmentDraft = async (parameters: Record<string, unknown>) => {
+    const allowed = new Set(['action', 'patient_id', 'appointment_id', 'doctor', 'services', 'start', 'status']);
+    if (Object.keys(parameters).some((key) => !allowed.has(key))) throw new Error('unknown_field');
+    if (!['create', 'reschedule', 'cancel', 'status'].includes(String(parameters.action))) throw new Error('invalid_action');
+    const action = parameters.action as AppointmentDraft['action'];
+    const patient = selectedPatientRef.current;
+    const selected = selectedAppointmentRef.current;
+    const base: Omit<AppointmentDraft, 'id'> = {
+      action,
+      appointmentId: null,
+      patient: null,
+      target: null,
+      doctor: '',
+      doctorLabel: '',
+      services: [],
+      serviceLabels: [],
+      start: null,
+      label: null,
+      quoteItems: [],
+      totalPriceEgp: null,
+      nextStatus: null,
+      idempotencyKey: globalThis.crypto?.randomUUID?.() ?? `copilot-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      priceChangedNeedsReview: false,
+    };
+
+    if (action === 'create' || action === 'reschedule') {
+      const options = appointmentOptionsRef.current;
+      const expectedMode = action;
+      if (!options || options.mode !== expectedMode) throw new Error('check_availability_first');
+      const start = typeof parameters.start === 'string' ? parameters.start : '';
+      const slot = options.slots.find((candidate) => candidate.start === start);
+      if (!slot) throw new Error('stale_slot');
+      if (action === 'create') {
+        if (!patient || parameters.patient_id !== patient.id) throw new Error('select_patient_first');
+        const catalog = await fetchBookingCatalog();
+        if (!catalog) throw new Error('catalog_unavailable');
+        const doctor = catalog.doctors.find((entry) => entry.slug === options.doctor);
+        const serviceRows = options.services.map((slug) => catalog.services.find((entry) => entry.slug === slug));
+        if (!doctor || serviceRows.some((service) => !service)) throw new Error('not_offered');
+        const [liveSlots, quote] = await Promise.all([
+          fetchStaffSlots(options.doctor, options.services, options.date),
+          fetchBookingPriceQuote(options.doctor, options.services),
+        ]);
+        if (!liveSlots.ok || !liveSlots.slots.some((candidate) => candidate.start === start)) throw new Error('stale_slot');
+        if (!quote.ok) throw new Error(quote.code ?? 'quote_unavailable');
+        const serviceLabels = serviceRows.map((service) => language === 'ar' ? service!.name_ar : service!.name_en);
+        const draft = {
+          ...base,
+          appointmentId: null,
+          patient,
+          doctor: options.doctor,
+          doctorLabel: language === 'ar' ? doctor.name_ar : doctor.name_en,
+          services: options.services,
+          serviceLabels,
+          start,
+          label: slot.label,
+          quoteItems: quote.items ?? [],
+          totalPriceEgp: quote.total_price_egp ?? null,
+        };
+        const next = { ...draft, id: ++draftId.current };
+        setAppointmentDraft(next);
+        setAppointmentDraftError('');
+        setAppointmentDraftStatus('');
+        return JSON.stringify({ status: 'draft_prepared', action, appointment: { patient_code: patient.patient_code, patient_name: patient.full_name, doctor: draft.doctor, services: draft.services, start, label: slot.label, time_zone: 'Africa/Cairo', quote_items: draft.quoteItems, total_price_egp: draft.totalPriceEgp, currency: 'EGP' }, saved: false, requires_explicit_staff_confirmation_in_the_page: true });
+      }
+      if (!selected || parameters.appointment_id !== selected.id || options.targetId !== selected.id) throw new Error('select_appointment_first');
+      if (selected.status !== 'confirmed' && selected.status !== 'pending') throw new Error('appointment_not_reschedulable');
+      const liveSlots = await fetchStaffSlots(options.doctor, options.services, options.date, selected.id);
+      if (!liveSlots.ok || !liveSlots.slots.some((candidate) => candidate.start === start)) throw new Error('stale_slot');
+      const catalog = await fetchBookingCatalog();
+      const doctor = catalog?.doctors.find((entry) => entry.slug === selected.doctor);
+      const serviceLabels = selected.services.map((slug) => {
+        const service = catalog?.services.find((entry) => entry.slug === slug);
+        return service ? (language === 'ar' ? service.name_ar : service.name_en) : slug;
+      });
+      const draft = {
+        ...base,
+        appointmentId: selected.id,
+        target: selected,
+        doctor: selected.doctor,
+        doctorLabel: doctor ? (language === 'ar' ? doctor.name_ar : doctor.name_en) : selected.doctor,
+        services: selected.services,
+        serviceLabels,
+        start,
+        label: slot.label,
+        totalPriceEgp: selected.totalPriceEgp,
+      };
+      const next = { ...draft, id: ++draftId.current };
+      setAppointmentDraft(next);
+      setAppointmentDraftError('');
+      setAppointmentDraftStatus('');
+      return JSON.stringify({ status: 'draft_prepared', action, appointment: { booking_reference: selected.bookingReference, patient_name: selected.patientName, doctor: selected.doctor, services: selected.services, from: selected.startsAt, to: start, label: slot.label, total_price_egp: selected.totalPriceEgp }, saved: false, requires_explicit_staff_confirmation_in_the_page: true });
+    }
+
+    if (!selected || parameters.appointment_id !== selected.id) throw new Error('select_appointment_first');
+    if (selected.status === 'completed'
+        || (selected.status === 'cancelled' && !(action === 'status' && parameters.status === 'confirmed'))) {
+      throw new Error('appointment_not_active');
+    }
+    const doctorCatalog = await fetchBookingCatalog();
+    const doctorRow = doctorCatalog?.doctors.find((entry) => entry.slug === selected.doctor);
+    const services = selected.services;
+    const serviceLabels = services.map((slug) => {
+      const service = doctorCatalog?.services.find((entry) => entry.slug === slug);
+      return service ? (language === 'ar' ? service.name_ar : service.name_en) : slug;
+    });
+    const nextStatus: AppointmentDraft['nextStatus'] = action === 'status' && (parameters.status === 'confirmed' || parameters.status === 'completed') ? parameters.status : null;
+    if (action === 'status' && !nextStatus) throw new Error('invalid_status');
+    const next = {
+      ...base,
+      id: ++draftId.current,
+      appointmentId: selected.id,
+      target: selected,
+      doctor: selected.doctor,
+      doctorLabel: doctorRow ? (language === 'ar' ? doctorRow.name_ar : doctorRow.name_en) : selected.doctor,
+      services,
+      serviceLabels,
+      totalPriceEgp: selected.totalPriceEgp,
+      nextStatus,
+    };
+    setAppointmentDraft(next);
+    setAppointmentDraftError('');
+    setAppointmentDraftStatus('');
+    return JSON.stringify({ status: 'draft_prepared', action, appointment: { booking_reference: selected.bookingReference, patient_name: selected.patientName, doctor: selected.doctor, services, starts_at: selected.startsAt, current_status: selected.status, next_status: nextStatus }, saved: false, requires_explicit_staff_confirmation_in_the_page: true });
+  };
+
+  const discardAppointmentDraft = () => {
+    setAppointmentDraft(null);
+    setAppointmentDraftError('');
+    setAppointmentDraftStatus(copy('تم تجاهل مسودة الموعد دون حفظ أي تغيير.', 'Appointment draft discarded without saving changes.'));
+  };
+
+  const prepareAppointmentFromSlot = async (options: AppointmentOptions, start: string) => {
+    try {
+      await prepareAppointmentDraft({
+        action: options.mode,
+        ...(options.mode === 'create'
+          ? { patient_id: selectedPatientRef.current?.id, doctor: options.doctor, services: options.services }
+          : { appointment_id: options.targetId }),
+        start,
+      });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      const messages: Record<string, [string, string]> = {
+        stale_slot: ['الموعد لم يعد متاحًا. افحص التوفر مرة أخرى.', 'The slot is stale. Check availability again.'],
+        select_patient_first: ['اختر سجل المريض أولًا.', 'Select a patient record first.'],
+        select_appointment_first: ['ابحث عن الحجز واختره أولًا.', 'Search for and select an appointment first.'],
+        check_availability_first: ['افحص المواعيد المتاحة أولًا.', 'Check available times first.'],
+      };
+      const message = messages[code];
+      setAppointmentDraftError(message ? copy(message[0], message[1]) : copy('تعذر تجهيز مسودة الموعد. تحقق من بياناته وحاول مرة أخرى.', 'Could not prepare the appointment draft. Check its details and retry.'));
+    }
+  };
+
+  const confirmAppointmentDraft = async () => {
+    if (!appointmentDraft || appointmentDraftBusy || !appointmentDraft.appointmentId && appointmentDraft.action !== 'create') return;
+    setAppointmentDraftBusy(true);
+    setAppointmentDraftError('');
+    setAppointmentDraftStatus('');
+    try {
+      let response: Response;
+      let body: {
+        data?: { appointment?: { booking_reference?: string } };
+        error?: { code?: string; quote?: { items?: PriceQuoteItem[]; total_price_egp?: number | null } };
+      };
+      if (appointmentDraft.action === 'create') {
+        const result = await staffAppointmentRequest('', {
+          method: 'POST',
+          body: JSON.stringify({
+            patient_id: appointmentDraft.patient?.id,
+            doctor: appointmentDraft.doctor,
+            services: appointmentDraft.services,
+            start: appointmentDraft.start,
+            quote_confirmed: true,
+            expected_total_price_egp: appointmentDraft.totalPriceEgp,
+          }),
+        }, appointmentDraft.idempotencyKey);
+        response = result.response;
+        body = result.body ?? {};
+      } else if (appointmentDraft.action === 'reschedule') {
+        const result = await staffAppointmentRequest(`/${encodeURIComponent(appointmentDraft.appointmentId!)}/reschedule`, {
+          method: 'POST', body: JSON.stringify({ start: appointmentDraft.start }),
+        });
+        response = result.response;
+        body = result.body ?? {};
+      } else if (appointmentDraft.action === 'cancel') {
+        const result = await staffAppointmentRequest(`/${encodeURIComponent(appointmentDraft.appointmentId!)}/cancel`, { method: 'POST' });
+        response = result.response;
+        body = result.body ?? {};
+      } else {
+        const result = await staffAppointmentRequest(`/${encodeURIComponent(appointmentDraft.appointmentId!)}/status`, {
+          method: 'PATCH', body: JSON.stringify({ status: appointmentDraft.nextStatus }),
+        });
+        response = result.response;
+        body = result.body ?? {};
+      }
+      if (response.status === 409 && body?.error?.code === 'price_changed') {
+        const quote = body.error.quote;
+        setAppointmentDraft((current) => current ? {
+          ...current,
+          quoteItems: Array.isArray(quote?.items) ? quote.items : current.quoteItems,
+          totalPriceEgp: typeof quote?.total_price_egp === 'number' ? quote.total_price_egp : null,
+          priceChangedNeedsReview: true,
+        } : current);
+        setAppointmentDraftError(copy('تغير السعر قبل الحفظ. راجع السعر الجديد وأكد مرة أخرى إذا وافق الموظف.', 'The price changed before saving. Review the updated quote and confirm again if approved.'));
+        return;
+      }
+      if (!response.ok) {
+        const code = body?.error?.code ?? 'save_failed';
+        const messages: Record<string, [string, string]> = {
+          conflict: ['الموعد لم يعد متاحًا. افحص الأوقات من جديد واختر موعدًا آخر.', 'That time is no longer available. Check availability again and choose another slot.'],
+          unavailable: ['تعذر التحقق من الموعد الحالي. حدّث النتائج وحاول مرة أخرى.', 'The appointment could not be revalidated. Refresh the results and retry.'],
+          outside_hours: ['الوقت المختار خارج ساعات العمل.', 'The selected time is outside working hours.'],
+          closed: ['العيادة أو الطبيب مغلق في هذا الوقت.', 'The clinic or doctor is closed at this time.'],
+          too_soon: ['الوقت قريب جدًا ولا يمكن الحجز فيه.', 'The requested time is too soon to book.'],
+          session_expired: ['انتهت جلسة الموظف. سجّل الدخول مجددًا.', 'The staff session expired. Sign in again.'],
+          unauthorized: ['انتهت جلسة الموظف. سجّل الدخول مجددًا.', 'The staff session expired. Sign in again.'],
+          forbidden: ['هذا الحساب غير مصرح له بإدارة المواعيد.', 'This account is not authorized to manage appointments.'],
+        };
+        const message = messages[code];
+        setAppointmentDraftError(message ? copy(message[0], message[1]) : copy('تعذر حفظ الموعد. لم يؤكد النظام نجاح العملية؛ تحقق من القائمة قبل إعادة المحاولة.', 'The appointment could not be saved. The API did not confirm success; check the roster before retrying.'));
+        return;
+      }
+      const reference = body?.data?.appointment?.booking_reference;
+      setAppointmentDraft(null);
+      setAppointmentDraftStatus(appointmentDraft.action === 'create'
+        ? copy(`تم إنشاء الموعد بعد التأكيد. رقم الحجز ${reference ?? ''}.`, `Appointment created after confirmation. Booking ID ${reference ?? ''}.`)
+        : appointmentDraft.action === 'reschedule'
+          ? copy(`تم تعديل موعد ${appointmentDraft.target?.bookingReference ?? ''}.`, `Appointment ${appointmentDraft.target?.bookingReference ?? ''} rescheduled.`)
+          : appointmentDraft.action === 'cancel'
+            ? copy(`تم إلغاء موعد ${appointmentDraft.target?.bookingReference ?? ''}.`, `Appointment ${appointmentDraft.target?.bookingReference ?? ''} cancelled.`)
+            : copy(`تم تحديث حالة موعد ${appointmentDraft.target?.bookingReference ?? ''}.`, `Appointment ${appointmentDraft.target?.bookingReference ?? ''} status updated.`));
+      setAppointmentOptions(null);
+      appointmentOptionsRef.current = null;
+      setAppointmentMatches([]);
+      setSelectedAppointment(null);
+      selectedAppointmentRef.current = null;
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      setAppointmentDraftError(code === 'session_expired'
+        ? copy('انتهت جلسة الموظف. سجّل الدخول مجددًا قبل الحفظ.', 'The staff session expired. Sign in again before saving.')
+        : copy('تعذر حفظ الموعد. تحقق من الاتصال ثم راجع قائمة المواعيد قبل إعادة المحاولة.', 'Could not save the appointment. Check the connection and review the roster before retrying.'));
+    } finally {
+      setAppointmentDraftBusy(false);
+    }
+  };
+
   const stopConversation = useCallback(async () => {
     const conversation = conversationRef.current;
     conversationRef.current = null;
@@ -307,6 +749,9 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
             return JSON.stringify({ total: result.total, items: result.items });
           },
           prepare_patient_record_draft: async (parameters: Record<string, unknown>) => preparePatientDraft(parameters),
+          search_staff_appointments: async (parameters: Record<string, unknown>) => searchStaffAppointments(parameters),
+          search_appointment_slots: async (parameters: Record<string, unknown>) => searchAppointmentSlots(parameters),
+          prepare_appointment_draft: async (parameters: Record<string, unknown>) => prepareAppointmentDraft(parameters),
         },
         onConnect: () => {
           setConnected(true);
@@ -435,6 +880,64 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
               <button type="button" className="btn-primary text-sm" onClick={() => void confirmPatientDraft()} disabled={patientDraftBusy || patientDraft.matches.length > 0 || patientDraft.fullName.trim().length < 2 || patientDraft.phone.trim().length < 6}>
                 {patientDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                 {patientDraft.action === 'create' ? copy('تأكيد إنشاء السجل', 'Confirm patient creation') : copy('تأكيد تحديث السجل', 'Confirm patient update')}
+              </button>
+            </section>
+          )}
+          {appointmentMatches.length > 0 && (
+            <div className="rounded-xl border border-neutral-200 p-3" data-testid="staff-copilot-appointment-matches">
+              <h4 className="mb-2 flex items-center gap-2 text-sm font-semibold text-neutral-800"><Search className="h-4 w-4" />{copy('نتائج البحث عن المواعيد — اختر الموعد المطلوب', 'Appointment matches — select the target appointment')}</h4>
+              <ul className="space-y-2">
+                {appointmentMatches.map((appointment) => <li key={appointment.id} className="rounded-lg bg-neutral-50 px-3 py-2 text-sm">
+                  <button type="button" className="w-full text-start" onClick={() => selectAppointment(appointment)} aria-pressed={selectedAppointment?.id === appointment.id}>
+                    <strong>{appointment.bookingReference}</strong><span className="ms-2 text-xs text-neutral-500">{appointment.patientName}{appointment.patientCode ? ` · ${appointment.patientCode}` : ''}</span>
+                    <p className="text-neutral-600">{appointment.doctor} · {appointment.services.join(', ')} · {formatAppointmentStart(appointment.startsAt, language)}</p>
+                    <span className="text-xs text-neutral-500">{appointment.status}</span>
+                    {selectedAppointment?.id === appointment.id && <span className="ms-2 text-xs font-medium text-primary-700">{copy('الموعد المحدد', 'Selected appointment')}</span>}
+                  </button>
+                </li>)}
+              </ul>
+            </div>
+          )}
+          {appointmentDraftStatus && <p role="status" className="text-sm text-emerald-700">{appointmentDraftStatus}</p>}
+          {appointmentDraftError && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{appointmentDraftError}</p>}
+          {appointmentOptions && (
+            <section className="rounded-xl border border-neutral-200 bg-neutral-50 p-3 space-y-2" aria-label={copy('المواعيد المتاحة', 'Available appointment slots')} data-testid="staff-copilot-available-slots">
+              <h4 className="text-sm font-semibold">{copy('المواعيد المتاحة فعليًا بتوقيت القاهرة', 'Currently available times in Cairo')}</h4>
+              {appointmentOptions.slots.length === 0
+                ? <p className="text-sm text-neutral-600">{copy('لا توجد مواعيد متاحة في هذا اليوم.', 'No available appointments on this day.')}</p>
+                : <div className="flex flex-wrap gap-2">{appointmentOptions.slots.map((slot) => <button key={slot.start} type="button" className="btn-outline px-3 py-1.5 text-sm" onClick={() => void prepareAppointmentFromSlot(appointmentOptions, slot.start)}>{slot.label}</button>)}</div>}
+              {appointmentOptions.mode === 'create' && <p className="text-xs text-neutral-500">{copy('السعر المقدر من النظام', 'System quote')}: {appointmentOptions.totalPriceEgp === null ? copy('غير محدد', 'Not set') : `${appointmentOptions.totalPriceEgp} EGP`}</p>}
+            </section>
+          )}
+          {appointmentDraft && (
+            <section className="rounded-xl border border-primary-200 bg-primary-50/40 p-4 space-y-3" aria-label={copy('مسودة الموعد', 'Appointment draft')} data-testid="staff-copilot-appointment-draft">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 className="font-semibold text-sm">{copy('راجع التغيير قبل التأكيد', 'Review the change before confirming')}</h4>
+                  <p className="text-xs text-neutral-600">{copy('لم يُحفظ أي تغيير. لا يتم تنفيذ العملية إلا بعد تأكيد الموظف هنا.', 'Nothing has been saved. The action runs only after staff confirms here.')}</p>
+                </div>
+                <button type="button" className="btn-outline py-1.5 px-2 text-xs" onClick={discardAppointmentDraft}>{copy('تجاهل المسودة', 'Discard draft')}</button>
+              </div>
+              <dl className="grid sm:grid-cols-2 gap-x-4 gap-y-2 text-sm">
+                <div><dt className="text-xs text-neutral-500">{copy('الإجراء', 'Action')}</dt><dd className="font-medium">{appointmentDraft.action === 'create' ? copy('إنشاء موعد', 'Create appointment') : appointmentDraft.action === 'reschedule' ? copy('تغيير الموعد', 'Reschedule') : appointmentDraft.action === 'cancel' ? copy('إلغاء الموعد', 'Cancel appointment') : copy('تغيير الحالة', 'Change status')}</dd></div>
+                {appointmentDraft.patient && <div><dt className="text-xs text-neutral-500">{copy('المريض', 'Patient')}</dt><dd>{appointmentDraft.patient.full_name} · {appointmentDraft.patient.patient_code}</dd></div>}
+                {appointmentDraft.target && <div><dt className="text-xs text-neutral-500">{copy('رقم الحجز والمريض', 'Booking ID and patient')}</dt><dd>{appointmentDraft.target.bookingReference} · {appointmentDraft.target.patientName}</dd></div>}
+                {(appointmentDraft.action === 'create' || appointmentDraft.action === 'reschedule') && <>
+                  <div><dt className="text-xs text-neutral-500">{copy('الطبيب', 'Doctor')}</dt><dd>{appointmentDraft.doctorLabel}</dd></div>
+                  <div><dt className="text-xs text-neutral-500">{copy('الخدمات', 'Services')}</dt><dd>{appointmentDraft.serviceLabels.join('، ')}</dd></div>
+                  {appointmentDraft.action === 'reschedule' && appointmentDraft.target && <div><dt className="text-xs text-neutral-500">{copy('الموعد الحالي', 'Current time')}</dt><dd>{formatAppointmentStart(appointmentDraft.target.startsAt, language)}</dd></div>}
+                  <div><dt className="text-xs text-neutral-500">{copy('الموعد الجديد (القاهرة)', 'New time (Cairo)')}</dt><dd className="font-semibold">{formatAppointmentStart(appointmentDraft.start, language)} · {appointmentDraft.label}</dd></div>
+                  {appointmentDraft.action === 'create' && <div><dt className="text-xs text-neutral-500">{copy('الأسعار', 'Price quote')}</dt><dd>{appointmentDraft.totalPriceEgp === null ? copy('غير محدد', 'Not set') : `${appointmentDraft.totalPriceEgp} EGP`}</dd></div>}
+                  {appointmentDraft.action === 'reschedule' && <div><dt className="text-xs text-neutral-500">{copy('سعر الحجز المحفوظ', 'Saved appointment price')}</dt><dd>{appointmentDraft.totalPriceEgp === null ? copy('غير محدد', 'Not set') : `${appointmentDraft.totalPriceEgp} EGP`}</dd></div>}
+                </>}
+                {appointmentDraft.action === 'cancel' && appointmentDraft.target && <div><dt className="text-xs text-neutral-500">{copy('موعد الإلغاء', 'Appointment to cancel')}</dt><dd>{formatAppointmentStart(appointmentDraft.target.startsAt, language)} · {appointmentDraft.doctorLabel} · {appointmentDraft.serviceLabels.join('، ')}</dd></div>}
+                {appointmentDraft.action === 'status' && appointmentDraft.target && <div><dt className="text-xs text-neutral-500">{copy('الحالة', 'Status')}</dt><dd>{appointmentDraft.target.status} → {appointmentDraft.nextStatus}</dd></div>}
+              </dl>
+              {appointmentDraft.priceChangedNeedsReview && <p className="rounded-lg border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900">{copy('تم تحديث السعر من الخادم. يلزم تأكيدك مرة أخرى على المبلغ الجديد.', 'The server returned a new price. Your confirmation is required again for this amount.')}</p>}
+              {appointmentDraft.action === 'create' && appointmentDraft.quoteItems.length > 0 && <ul className="border-t border-primary-100 pt-2 text-xs text-neutral-600">{appointmentDraft.quoteItems.map((item) => <li key={item.service}>{item.service}: {item.price_egp === null ? copy('غير محدد', 'Not set') : `${item.price_egp} EGP`}</li>)}</ul>}
+              <button type="button" className="btn-primary text-sm" onClick={() => void confirmAppointmentDraft()} disabled={appointmentDraftBusy}>
+                {appointmentDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                {appointmentDraft.action === 'create' ? copy('تأكيد إنشاء الموعد', 'Confirm appointment') : appointmentDraft.action === 'reschedule' ? copy('تأكيد تغيير الموعد', 'Confirm reschedule') : appointmentDraft.action === 'cancel' ? copy('تأكيد إلغاء الموعد', 'Confirm cancellation') : copy('تأكيد تحديث الحالة', 'Confirm status change')}
               </button>
             </section>
           )}

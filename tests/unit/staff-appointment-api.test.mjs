@@ -164,6 +164,124 @@ test('create appointment validates patient record UUID, services, and doctor', a
   assert.deepEqual(calls[1].body, { appointmentId: appointmentRecord.id });
 });
 
+test('copilot appointment creation forwards the accepted quote and idempotency key to the atomic RPC', async () => {
+  const { handler, calls } = setup(() => ({
+    body: { ok: true, id: appointmentRecord.id, booking_reference: '7KQ2XH3M', total_price_egp: 350 },
+  }));
+  const key = 'copilot-draft-appointment-0123456789';
+  const response = await handler(new Request(BASE, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${JWT}`,
+      'content-type': 'application/json',
+      'idempotency-key': key,
+    },
+    body: JSON.stringify({
+      patient_id: appointmentRecord.patient_record_id,
+      doctor: 'dr-mariam-ahmed',
+      services: ['teeth-cleaning'],
+      start: '2026-11-05T08:00:00Z',
+      quote_confirmed: true,
+      expected_total_price_egp: 350,
+    }),
+  }));
+  assert.equal(response.status, 201);
+  assert.equal(calls[0].url.endsWith('/rpc/staff_create_appointment_with_quote'), true);
+  assert.deepEqual(calls[0].body, {
+    p_idempotency_key: key,
+    p_doctor: 'dr-mariam-ahmed',
+    p_services: ['teeth-cleaning'],
+    p_start: '2026-11-05T08:00:00Z',
+    p_patient_record_id: appointmentRecord.patient_record_id,
+    p_expected_total_price_egp: 350,
+    p_quote_confirmed: true,
+  });
+});
+
+test('copilot price changes return a fresh quote without dispatching a booking webhook', async () => {
+  const { handler, calls } = setup(() => ({
+    body: {
+      ok: false,
+      code: 'price_changed',
+      quote: { ok: true, total_price_egp: 400, items: [{ service: 'teeth-cleaning', price_egp: 400 }] },
+    },
+  }));
+  const scheduled = [];
+  const withScheduler = makeHandler({
+    env: ENV,
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
+      return Response.json({ ok: false, code: 'price_changed', quote: { ok: true, total_price_egp: 400, items: [{ service: 'teeth-cleaning', price_egp: 400 }] } });
+    },
+    waitUntil: (promise) => scheduled.push(promise),
+  });
+  const response = await withScheduler(new Request(BASE, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${JWT}`,
+      'content-type': 'application/json',
+      'idempotency-key': 'copilot-draft-price-change-0123456789',
+    },
+    body: JSON.stringify({
+      patient_id: appointmentRecord.patient_record_id,
+      doctor: 'dr-mariam-ahmed', services: ['teeth-cleaning'], start: '2026-11-05T08:00:00Z',
+      quote_confirmed: true, expected_total_price_egp: 350,
+    }),
+  }));
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), {
+    error: { code: 'price_changed', quote: { ok: true, total_price_egp: 400, items: [{ service: 'teeth-cleaning', price_egp: 400 }] } },
+  });
+  assert.equal(scheduled.length, 0);
+  assert.equal(calls.length, 1);
+});
+
+test('an idempotent staff-copilot retry replays the appointment without sending the booking webhook twice', async () => {
+  const scheduled = [];
+  const { handler, calls } = setup(() => ({
+    body: { ok: true, id: appointmentRecord.id, booking_reference: '7KQ2XH3M', total_price_egp: 350, replayed: true },
+  }), { waitUntil: (promise) => scheduled.push(promise) });
+  const response = await handler(new Request(BASE, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${JWT}`,
+      'content-type': 'application/json',
+      'idempotency-key': 'copilot-draft-replayed-0123456789',
+    },
+    body: JSON.stringify({
+      patient_id: appointmentRecord.patient_record_id,
+      doctor: 'dr-mariam-ahmed', services: ['teeth-cleaning'], start: '2026-11-05T08:00:00Z',
+      quote_confirmed: true, expected_total_price_egp: 350,
+    }),
+  }));
+  assert.equal(response.status, 201);
+  assert.deepEqual(await response.json(), {
+    data: {
+      appointment: { id: appointmentRecord.id, booking_reference: '7KQ2XH3M', total_price_egp: 350 },
+      replayed: true,
+    },
+  });
+  assert.equal(scheduled.length, 0);
+  assert.equal(calls.length, 1, 'only the appointment RPC is called; webhook is not duplicated');
+});
+
+test('quote-confirmed copilot creation requires a valid idempotency key and paired quote fields', async () => {
+  const { handler, calls } = setup(() => assert.fail('invalid copilot request must stop before the backend'));
+  const request = (header, extra = {}) => handler(new Request(BASE, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${JWT}`, 'content-type': 'application/json', ...(header ? { 'idempotency-key': header } : {}) },
+    body: JSON.stringify({
+      patient_id: appointmentRecord.patient_record_id,
+      doctor: 'dr-mariam-ahmed', services: ['teeth-cleaning'], start: '2026-11-05T08:00:00Z',
+      quote_confirmed: true, expected_total_price_egp: 350, ...extra,
+    }),
+  }));
+  assert.equal((await request(null)).status, 400);
+  assert.equal((await request('short')).status, 400);
+  assert.equal((await request('copilot-draft-valid-key-0123456789', { quote_confirmed: false })).status, 400);
+  assert.equal(calls.length, 0);
+});
+
 test('create appointment surfaces conflict codes and validation refusals', async () => {
   const { handler, calls } = setup(({ body }) => {
     if (body.p_doctor === 'doctor-conflict') return { body: { ok: false, code: 'conflict' } };
