@@ -60,6 +60,56 @@ Successful profile writes append an actor-attributed `patient_profile_audit`
 row containing the action and changed field names, without copying contact
 values into the audit log.
 
+## Waitlist tools (issue #184)
+
+Reception staff can also ask the copilot to work the waitlist. Add these
+**Client** tools; the names and parameters are case-sensitive:
+
+| Setting | Value |
+| --- | --- |
+| Name | `search_waitlist_entries` |
+| Description | Search the staff waitlist for scheduling/contact fields. Use query for a patient name, phone, or Patient ID; optionally filter by status, doctor, or service. Use the returned entries only, and ask staff to select an entry before proposing any change. |
+| Parameters | `query` (string), `status` (string: `waiting`/`offered`/`booked`/`withdrawn`/`expired`), `doctor` (string), `service` (string) — all optional |
+| Wait for response | Enabled |
+
+| Setting | Value |
+| --- | --- |
+| Name | `prepare_waitlist_draft` |
+| Description | Prepare an editable waitlist draft only — never send a write yourself. For `create`, the staff member must first select a patient from `search_patient_records` results, then supply doctor and services; preferred dates/time and notes are optional. For `update`, the staff member must select a waitlist entry from `search_waitlist_entries`; the only permitted changes are offering a real available slot (from the doctor's published schedule) or withdrawing the request. Never claim the draft is saved. |
+| Parameters | `action` (required string: `create` or `update`), `patient_id` (required for create; copy from the selected search result), `request_id` (required for update; copy from the selected waitlist entry), `doctor` (string), `services` (string array), `preferred_date_start`/`preferred_date_end` (YYYY-MM-DD strings), `preferred_time_of_day` (`any`/`morning`/`afternoon`/`evening`), `notes` (string, <=1000 chars), `status` (`offered` or `withdrawn`), `offered_slot` (ISO timestamp, required when offering) |
+| Wait for response | Enabled |
+
+Waitlist reads and writes go through the existing `staff_list_waitlist_requests`,
+`staff_create_waitlist_request`, and `staff_update_waitlist_status` RPCs, which
+gate every call on `is_staff()` and stamp actor attribution (`created_by`,
+`offered_by`, contact-log `staff_id`). The in-panel confirmation button sends
+the actual create or status change; discarding a draft leaves stored data
+unchanged. Offers must match a currently available slot for the doctor's
+published schedule and the entry's stated preferences, or the server refuses
+the write.
+
+## Feedback and reception summary tools (issue #184)
+
+| Setting | Value |
+| --- | --- |
+| Name | `summarize_feedback_dashboard` |
+| Description | Summarize aggregate patient-feedback metrics for a date window. Use for questions like "how is feedback this week?" or "any negative feedback awaiting a reply?". Read-only; never invents numbers. Direct staff to the feedback tab for the recent-negative list with patient details. |
+| Parameters | `date_from`, `date_to` (YYYY-MM-DD strings, optional), `service`, `doctor` (optional slugs) |
+| Wait for response | Enabled |
+
+| Setting | Value |
+| --- | --- |
+| Name | `summarize_reception_dashboard` |
+| Description | Summarize the receptionist operational dashboard for a date window: attendance, scheduling, doctor workload, and new/returning patient activity. Read-only aggregates; finance and administrator analytics are not available through the copilot. |
+| Parameters | `date_from`, `date_to` (YYYY-MM-DD strings, optional), `service`, `doctor`, `status` (`pending`/`confirmed`/`cancelled`/`completed`; optional) |
+| Wait for response | Enabled |
+
+Both tools call the existing `feedback_dashboard` and
+`reception_operational_dashboard` aggregate RPCs, which gate every call on
+`is_staff()`. Their answers intentionally contain only the aggregate shapes
+those dashboards already show to receptionists — no revenue, ledger, or
+administrator-only KPI fields are included in the tool payload.
+
 ## Agent behavior and context
 
 The session starts with the server-verified `staff_role` and the allowlisted
@@ -67,9 +117,9 @@ The session starts with the server-verified `staff_role` and the allowlisted
 context update naming the active tab. Treat both values as conversational
 context, never as authorization: every data tool is independently checked by
 the staff API and database. Do not ask the agent to expose patient clinical
-records or perform writes. Profile writes require explicit in-page staff
-confirmation; the agent tool only prepares an editable draft and cannot commit
-it.
+records or perform writes. Profile and waitlist writes require explicit
+in-page staff confirmation; the agent tools only prepare editable drafts and
+cannot commit them.
 
 The panel is shared across receptionist and administrator tabs. When secrets
 are missing, the agent is unavailable, the signed-in session ends, or a tool
