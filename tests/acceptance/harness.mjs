@@ -57,13 +57,11 @@ export function loadConfig(env = process.env) {
     testRecipientPhone: env.TEST_RECIPIENT_PHONE || '',
     whatsappWebhookUrl: env.STAGING_WHATSAPP_WEBHOOK_URL || '',
     whatsappWebhookSecret: env.STAGING_WHATSAPP_WEBHOOK_SECRET || '',
-    // OTP retrieval seam (ticket #144): the staging WhatsApp workflow delivers
-    // OTPs through an Evolution API instance. The harness reads the LAST sent
-    // message to the test recipient's JID and extracts the six-digit code.
-    // Values are operator secrets — never commit them.
-    evoApiUrl: (env.EVO_API_URL || '').replace(/\/$/, ''),
-    evoApiKey: env.EVO_API_KEY || '',
-    evoInstance: env.EVO_INSTANCE || '',
+    // OTP retrieval seam (ticket #144): OTPs are read from the execution data
+    // of the staging "Booking Confirmation Message - WhatsApp" workflow —
+    // the API's verification.requested events carry the code in the Webhook
+    // node body. No extra Evolution API integration or credentials needed.
+    stagingWhatsAppWorkflowId: env.STAGING_WHATSAPP_WORKFLOW_ID || '',
     baseUrl: env.ACCEPTANCE_BASE_URL || 'https://pure-smile-clinic-egypt.vercel.app/api/v1',
   };
 }
@@ -139,66 +137,81 @@ export async function chatTurn(cfg, sessionId, chatInput) {
 }
 
 // ---------------------------------------------------------------------------
-// OTP retrieval seam (ticket #144) — polls the Evolution API instance used by
-// the staging WhatsApp workflow for the most recent message delivered to the
-// controlled test recipient and extracts the six-digit verification code.
+// OTP retrieval seam (ticket #144) — reads the six-digit verification code
+// from the n8n execution data of the staging WhatsApp workflow. The public
+// API emits a `verification.requested` webhook event whose body carries
+// `verification.code`; the workflow's Webhook node records it in runData.
 //
-// Requires EVO_API_URL + EVO_API_KEY (+ optional EVO_INSTANCE). Returns null
-// when unconfigured or when no fresh code is found, so callers can BLOCK with
-// a precise reason. Everything returned is already safe to log: only the code
-// digits and a redacted JID are surfaced.
+// Scoping (per ticket review): only executions started after `sinceIso`, only
+// `verification.requested` events, only the controlled test recipient's
+// phone, and (when given) only the named booking reference. Returns null when
+// unconfigured or when no matching execution exists, so callers can BLOCK
+// with a precise reason. The code itself must never be written to evidence —
+// cases use it transiently; redactDeep strips any leaked six-digit value.
 // ---------------------------------------------------------------------------
 
 export function otpRetrieverConfigured(cfg) {
-  return Boolean(cfg.evoApiUrl && cfg.evoApiKey && cfg.testRecipientPhone);
+  return Boolean(cfg.mcpUrl && cfg.mcpToken && cfg.stagingWhatsAppWorkflowId && cfg.testRecipientPhone);
 }
 
-function phoneToJid(phone) {
-  const digits = String(phone).replace(/\D/g, '');
-  return digits.endsWith('@s.whatsapp.net') ? digits : `${digits}@s.whatsapp.net`;
+// Normalized Egyptian mobile number for comparison: digits only, strip the
+// leading 0020 / 20 country code or trunk 0.
+function normalizePhone(phone) {
+  let digits = String(phone ?? '').replace(/\D/g, '');
+  if (digits.startsWith('0020')) digits = digits.slice(4);
+  else if (digits.startsWith('20')) digits = digits.slice(2);
+  else if (digits.startsWith('0')) digits = digits.slice(1);
+  return digits;
 }
 
-function extractCodes(text) {
-  return String(text ?? '').match(/(?<!\d)\d{6}(?!\d)/g) ?? [];
+function phonesMatch(a, b) {
+  const na = normalizePhone(a);
+  const nb = normalizePhone(b);
+  if (!na || !nb) return false;
+  return na === nb || (na.length >= 9 && nb.length >= 9 && na.endsWith(nb));
 }
 
-// Recursively collect message-shaped objects from any Evolution API response
-// shape (v1/v2 differ: {messages:{records:[]}} vs flat arrays).
-function collectMessages(node, out = []) {
-  if (node == null) return out;
-  if (Array.isArray(node)) { for (const n of node) collectMessages(n, out); return out; }
-  if (typeof node !== 'object') return out;
-  if ('key' in node && ('message' in node || 'msg' in node)) out.push(node);
-  for (const v of Object.values(node)) if (v && typeof v === 'object') collectMessages(v, out);
-  return out;
+export async function retrieveLatestOtp(cfg, { sinceIso, bookingRef } = {}) {
+  const body = await retrieveLatestWebhookEvent(cfg, { sinceIso, event: 'verification.requested' });
+  if (!body) return null;
+  if (bookingRef && String(body.booking_reference ?? '') !== String(bookingRef)) return null;
+  const code = String(body.verification?.code ?? '');
+  if (!/^\d{6}$/.test(code)) return null;
+  // The code is returned transiently for the case to submit — never recorded.
+  return { code, executionId: body.__executionId, startedAt: body.__startedAt };
 }
 
-export async function retrieveLatestOtp(cfg, { lookbackMinutes = 15 } = {}) {
-  if (!otpRetrieverConfigured(cfg)) return null;
-  const jid = phoneToJid(cfg.testRecipientPhone);
-  const url = `${cfg.evoApiUrl}/message/find/${encodeURIComponent(cfg.evoInstance || 'default')}?remoteJid=${encodeURIComponent(jid)}`;
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: { accept: 'application/json', apikey: cfg.evoApiKey },
+// Generic webhook-event reader for the staging WhatsApp workflow: returns the
+// sanitized event body (plus execution provenance under __executionId /
+// __startedAt) for the most recent matching event since sinceIso. Used by the
+// OTP seam and by fixture booking confirmation (appointment.created).
+export async function retrieveLatestWebhookEvent(cfg, { sinceIso, event, bookingRef } = {}) {
+  if (!cfg.mcpUrl || !cfg.mcpToken || !cfg.stagingWhatsAppWorkflowId) return null;
+  if (!sinceIso) throw new Error('retrieveLatestWebhookEvent requires sinceIso (case start time)');
+  const startedAfter = new Date(new Date(sinceIso).getTime() - 2000).toISOString();
+  const listed = await mcpCall(cfg, 'search_workflow_executions', {
+    workflowId: cfg.stagingWhatsAppWorkflowId, startedAfter, limit: 20,
   });
-  if (!res.ok) throw new Error(`Evolution API message/find failed: HTTP ${res.status}`);
-  const body = await res.json();
-  const messages = collectMessages(body);
-  const cutoff = Date.now() - lookbackMinutes * 60 * 1000;
-  const candidates = [];
-  for (const m of messages) {
-    const remoteJid = m?.key?.remoteJid ?? m?.key?.remoteJid ?? '';
-    const fromMe = m?.key?.fromMe ?? false;
-    if (fromMe || (remoteJid && remoteJid !== jid)) continue; // only messages TO the test recipient
-    const ts = Number(m?.messageTimestamp ?? 0) * (Number(m?.messageTimestamp) > 1e12 ? 1 : 1000);
-    if (ts && ts < cutoff) continue;
-    const text = m?.message?.conversation ?? m?.message?.extendedTextMessage?.text ??
-      m?.msg?.conversation ?? m?.message?.text ?? '';
-    for (const code of extractCodes(text)) candidates.push({ code, ts: ts || Date.now() });
+  const executions = (listed?.data ?? []).slice()
+    .sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
+  for (const e of executions) {
+    let detail;
+    try {
+      detail = await mcpCall(cfg, 'get_workflow_execution', {
+        workflowId: cfg.stagingWhatsAppWorkflowId, executionId: e.id,
+        includeData: true, nodeNames: ['Webhook'], truncateData: 2,
+      });
+    } catch { continue; }
+    await sleep(1100); // pace MCP endpoint (429 protection)
+    const runData = detail?.data?.resultData?.runData ?? detail?.resultData?.runData ?? null;
+    const trig = runData?.['Webhook']?.[0]?.data?.main?.[0]?.[0]?.json ?? null;
+    const body = trig?.body ?? trig ?? null;
+    if (!body || body.event !== event) continue;
+    if (bookingRef && String(body.booking_reference ?? '') !== String(bookingRef)) continue;
+    if (!phonesMatch(body.patient?.phone, cfg.testRecipientPhone)) continue;
+    return { ...body, __executionId: e.id, __startedAt: e.startedAt };
   }
-  if (!candidates.length) return null;
-  candidates.sort((a, b) => b.ts - a.ts);
-  return candidates[0].code;
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -236,7 +249,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // One paced JSON-RPC call over the n8n MCP streamable-HTTP endpoint.
 // Pacing + one long retry protect against the endpoint's HTTP 429 limit.
-async function mcpCall(cfg, tool, args, attempt = 0) {
+export async function mcpCall(cfg, tool, args, attempt = 0) {
   if (!cfg.mcpUrl || !cfg.mcpToken) throw new Error('MCP credentials not configured');
   const send = async (payload) => {
     const res = await fetch(cfg.mcpUrl, {

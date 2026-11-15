@@ -12,7 +12,7 @@
 // isolated by runId and per-case sessionIds, so running twice is safe and
 // never corrupts prior evidence.
 
-import { loadConfig, EvidenceStore, snapshotCatalog, correlateExecutions, fetchExecutionTrace, classify, retrieveLatestOtp, otpRetrieverConfigured } from './harness.mjs';
+import { loadConfig, EvidenceStore, snapshotCatalog, correlateExecutions, fetchExecutionTrace, classify, retrieveLatestOtp, otpRetrieverConfigured, retrieveLatestWebhookEvent } from './harness.mjs';
 import { CASES } from './cases.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,6 +33,21 @@ const selected = CASES.filter((c) =>
 if (!selected.length) {
   console.error('No cases selected. Available:', CASES.map((c) => c.id).join(', '));
   process.exit(2);
+}
+
+// Chat-seam guard: every non-prereq case drives the staging Chat Trigger.
+// Without it nothing can run — report BLOCKED (environment), never FAIL,
+// so an unconfigured environment is never presented as a failure of the
+// Agent under test.
+if (!cfg.chatWebhookUrl) {
+  const blockedReason = 'STAGING_CHAT_WEBHOOK_URL not configured — staging Chat Trigger seam unavailable (environment), nothing was executed';
+  for (const c of selected) {
+    if (c.prereq) continue;
+    console.log(`[BLOCKED] ${c.id} — ${c.title} (${blockedReason})`);
+  }
+  const blocked = selected.filter((c) => !c.prereq).length;
+  console.log(`\n=== Acceptance run summary ===\nBLOCKED  ${blocked} (environment: no chat seam)\nNo evidence run was started.`);
+  process.exit(0);
 }
 
 const store = new EvidenceStore(join(__dirname, 'evidence'));
@@ -58,11 +73,17 @@ for (const c of selected) {
     };
   }
   const ctx = { cfg, sessionId, snapshot: null, chat: chatFn, redact: (x) => x };
-  // OTP retrieval seam (ticket #144): available to cases when the operator
-  // secrets are present. Cases self-BLOCK when the seam is missing.
+  // OTP retrieval seam (ticket #144): reads the code from the staging
+  // WhatsApp workflow's execution data, scoped to this case's start time so
+  // an old OTP can never be picked up. Cases self-BLOCK when the seam is
+  // missing (STAGING_WHATSAPP_WORKFLOW_ID / MCP token / test recipient).
   ctx.otpCode = otpRetrieverConfigured(cfg)
-    ? () => retrieveLatestOtp(cfg)
+    ? (opts = {}) => retrieveLatestOtp(cfg, { sinceIso: caseStarted, ...opts })
     : null;
+  // Fixture-confirmation seam: the appointment.created webhook event is the
+  // authoritative proof a disposable booking exists (the approval chat turn
+  // can 524 at the gateway while the write still commits server-side).
+  ctx.waitForCreatedEvent = (opts = {}) => retrieveLatestWebhookEvent(cfg, { sinceIso: caseStarted, event: 'appointment.created', ...opts });
 
   let record;
   try {

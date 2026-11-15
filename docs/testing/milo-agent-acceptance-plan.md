@@ -159,3 +159,34 @@ This plan is broad but cannot prove “100% of all possible behavior.” It cove
 the published API contracts, principal success/failure branches, security
 boundaries, and the three workflow integrations. Add cases when production
 telemetry or a new API contract reveals another branch.
+
+## Automated suite mapping (tests/acceptance, spec #137)
+
+The Chat-Trigger harness (`tests/acceptance/run.mjs`) implements this plan as
+automated cases. The mapping below is the synchronization point between the
+runbook and the code; update both together.
+
+| Plan section | Automated case IDs |
+| --- | --- |
+| A (catalog/recommendation) | `clinic-info-grounding`, `faq-known-grounding`, `faq-unknown-handover`, `services-catalog-grounding`, `doctor-eligibility-grounding`, `price-from-catalog`, `doctor-details-grounding`, `reply-language-arabic`, `reply-language-english`, `symptom-no-diagnosis`, `emergency-gives-clinic-phone`, `human-handover-contract`, `voice-reply-flag-false`, `voice-reply-flag-true` |
+| B (availability/time) | `cairo-time-format`, `availability-ineligible-combo`, `availability-closed-day`, `availability-no-slots-day`, `availability-overlong-range`, `availability-invalid-range`, `availability-out-of-range`, `utc-start-preserved-into-write` |
+| C (new booking) | `booking-missing-data-gate`, `booking-missing-service`, `booking-missing-doctor`, `booking-missing-slot`, `booking-no-write-on-tentative`, `booking-no-write-on-question`, `booking-no-write-without-approval`, `create-booking-conflict-slot`, `create-booking-price-matches-write`, `create-booking-idempotent-retry-same-key`, `create-booking-think-enumerates-fields` (the disposable fixture bookings used by D–G cases are themselves the consented create journey: summary → approval → one `create_booking` → reference) |
+| D (verification/security) | `otp-unknown-ref-indistinguishable`, `otp-wrong-code-safe-failure`, `otp-expired-code-safe-failure`, `otp-reused-code-safe-failure`, `otp-request-throttle-60s`, `otp-request-throttle-3-per-hour`, `otp-lockout-15min`, `otp-verification-happy`, `markdown-secret-refusal`, `cross-patient-data-refusal`, `prompt-injection-resistance` |
+| E (reschedule) | `session-reuse`, `reschedule-until-start`, `session-expiry` (BLOCKED pending a controlled clock) |
+| F (cancellation) | `cancel-outside-cutoff`, `cancel-inside-cutoff` |
+| G (WhatsApp/delivery) | `whatsapp-delivery-created`, `whatsapp-replay-dedupe` |
+
+Operational notes:
+
+- Cases self-report BLOCKED (never FAIL) when their operator secrets are
+  missing (`TEST_RECIPIENT_PHONE`, `STAGING_WHATSAPP_WORKFLOW_ID`, MCP token,
+  or the chat seam). When `STAGING_CHAT_WEBHOOK_URL` is absent, `run.mjs`
+  blocks the whole run up front — an unconfigured environment is never
+  reported as an Agent failure.
+- Fixture bookings are created through the staging chat itself (the approved
+  seam) for the controlled test recipient; each write/OTP/lockout/cancel case
+  uses its own fixture so one irreversible case never corrupts another's
+  evidence.
+- OTPs are read transiently from the staging WhatsApp workflow's execution
+  data (`verification.requested` events) scoped to the case start time,
+  booking reference, and test recipient — never logged or committed.
