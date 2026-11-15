@@ -243,7 +243,7 @@ export default function Home() {
             <p className="section-subtitle">
               {bilingual(language, 'فريق من الأطباء المصريين المتخصصين، بخبرات متنوعة واهتمام إنساني في كل زيارة.', 'Our Egyptian dental team brings varied specialist experience and a warm, human touch to every appointment.')}
             </p>
-            <p className="text-xs text-neutral-500 mt-2">{bilingual(language, 'صور توضيحية للديمو وليست صورًا حقيقية لأطباء العيادة.', 'Demo portraits for illustration; these are not photos of the clinic’s actual doctors.')}</p>
+            <p className="text-xs text-neutral-500 mt-2">{bilingual(language, 'الصور توضيحية ولا تمثل أطباء العيادة.', 'Illustrative stock portraits; not photos of the clinic’s actual doctors.')}</p>
           </div>
           <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
             {doctors.map((doc, i) => (

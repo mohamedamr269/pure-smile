@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2, RefreshCw } from 'lucide-react';
+import { CalendarDays, Clock3, Loader2, RefreshCw, X } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language-context';
-import { fetchBookingCatalog, searchPatientRecords, type Catalog, type PatientRecord } from '../lib/onlineBooking';
+import { fetchBookingCatalog, fetchStaffSlots, searchPatientRecords, type Catalog, type PatientRecord, type SlotDay } from '../lib/onlineBooking';
 import {
   createStaffWaitlistRequest, fetchStaffWaitlist, markStaffWaitlistBooked,
   updateStaffWaitlistStatus, type WaitlistRequest, type WaitlistStatus,
@@ -30,6 +30,12 @@ export default function StaffWaitlistPanel() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [offerRequest, setOfferRequest] = useState<WaitlistRequest | null>(null);
+  const [offerDate, setOfferDate] = useState('');
+  const [offerSlots, setOfferSlots] = useState<SlotDay['slots']>([]);
+  const [offerLoading, setOfferLoading] = useState(false);
+  const [offerError, setOfferError] = useState('');
+  const [selectedOffer, setSelectedOffer] = useState('');
 
   // Monotonic request sequence: filtering, status, and search changes can
   // start overlapping fetches. Only the response of the LATEST request may
@@ -69,16 +75,74 @@ export default function StaffWaitlistPanel() {
     await load();
   };
 
-  const offer = async (row: WaitlistRequest) => {
-    const suggested = window.prompt(bilingual(language, 'أدخل وقتًا متاحًا بصيغة ISO، مثل 2026-11-10T09:00:00+02:00. سيتم التحقق من توفره.', 'Enter an available time in ISO format, e.g. 2026-11-10T09:00:00+02:00. Availability is checked.'));
-    if (!suggested) return;
-    const slot = new Date(suggested);
-    if (Number.isNaN(slot.getTime())) { setError(bilingual(language, 'صيغة التاريخ غير صحيحة.', 'Invalid date and time.')); return; }
-    setBusy(true); setError('');
-    const result = await updateStaffWaitlistStatus({ requestId: row.id, status: 'offered', offeredSlot: slot.toISOString() });
+  const cairoToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const openOfferPicker = (row: WaitlistRequest) => {
+    const initialDate = row.preferred_date_start && row.preferred_date_start > cairoToday
+      ? row.preferred_date_start
+      : cairoToday;
+    setOfferRequest(row);
+    setOfferDate(initialDate);
+    setOfferSlots([]);
+    setOfferLoading(false);
+    setSelectedOffer('');
+    setOfferError('');
+  };
+
+  useEffect(() => {
+    let active = true;
+    if (!offerRequest || !offerDate) { setOfferSlots([]); return; }
+    if ((offerRequest.preferred_date_start && offerDate < offerRequest.preferred_date_start)
+      || (offerRequest.preferred_date_end && offerDate > offerRequest.preferred_date_end)) {
+      setOfferSlots([]);
+      setOfferError(bilingual(language, 'اختر يومًا داخل الفترة التي طلبها المريض.', 'Choose a day within the patient’s requested date range.'));
+      setOfferLoading(false);
+      return;
+    }
+    setOfferLoading(true);
+    setOfferError('');
+    setSelectedOffer('');
+    void fetchStaffSlots(offerRequest.doctor_slug, offerRequest.services, offerDate).then((result) => {
+      if (!active) return;
+      const matching = result.slots.filter((slot) => {
+        const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', hourCycle: 'h23' }).format(new Date(slot.start)));
+        return offerRequest.preferred_time_of_day === 'any'
+          || (offerRequest.preferred_time_of_day === 'morning' && hour < 12)
+          || (offerRequest.preferred_time_of_day === 'afternoon' && hour >= 12 && hour < 17)
+          || (offerRequest.preferred_time_of_day === 'evening' && hour >= 17);
+      });
+      setOfferSlots(matching);
+      if (!result.ok) setOfferError(bilingual(language, 'تعذر تحميل الأوقات المتاحة. حاول مرة أخرى.', 'Could not load available times. Try again.'));
+      else if (matching.length === 0) setOfferError(bilingual(language, 'لا توجد أوقات متاحة في هذا اليوم ضمن تفضيلات المريض.', 'No available times on this day match the patient’s preferences.'));
+      setOfferLoading(false);
+    }).catch(() => {
+      if (!active) return;
+      setOfferSlots([]);
+      setOfferError(bilingual(language, 'تعذر تحميل الأوقات المتاحة. حاول مرة أخرى.', 'Could not load available times. Try again.'));
+      setOfferLoading(false);
+    });
+    return () => { active = false; };
+  }, [language, offerDate, offerRequest]);
+
+  useEffect(() => {
+    if (!offerRequest) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOfferRequest(null);
+    };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [offerRequest]);
+
+  const offer = async () => {
+    if (!offerRequest || !selectedOffer) return;
+    setBusy(true); setError(''); setOfferError('');
+    const result = await updateStaffWaitlistStatus({ requestId: offerRequest.id, status: 'offered', offeredSlot: selectedOffer });
     setBusy(false);
-    if (!result.ok) setError(bilingual(language, 'تعذر عرض الموعد؛ قد لا يكون متاحًا أو خارج التفضيلات.', 'Could not offer this time; it may be unavailable or outside the preferences.'));
-    else { setMessage(bilingual(language, 'سُجل العرض والتواصل يدويًا. العرض لا يحجز الموعد.', 'Offer and manual contact were recorded. The offer does not reserve the slot.')); await load(); }
+    if (!result.ok) setOfferError(bilingual(language, 'تعذر عرض الموعد؛ قد يكون حُجز للتو. حدّث الأوقات واختر موعدًا آخر.', 'Could not offer this time; it may have just been booked. Refresh the available times and choose another.'));
+    else {
+      setMessage(bilingual(language, 'سُجل العرض والتواصل يدويًا. العرض لا يحجز الموعد.', 'Offer and manual contact were recorded. The offer does not reserve the slot.'));
+      setOfferRequest(null);
+      await load();
+    }
   };
 
   const markBooked = async (row: WaitlistRequest) => {
@@ -134,8 +198,18 @@ export default function StaffWaitlistPanel() {
     </div>
     {busy ? <p className="text-sm text-neutral-500 flex gap-2"><Loader2 className="w-4 h-4 animate-spin" />{bilingual(language, 'جارٍ التحميل...', 'Loading...')}</p> : rows.length === 0 ? <p className="text-sm text-neutral-500">{bilingual(language, 'لا توجد طلبات مطابقة.', 'No matching requests.')}</p> : <div className="space-y-3">{rows.map((row) => <article key={row.id} className="border border-neutral-200 rounded-xl p-4 space-y-2" data-testid="waitlist-row">
       <div className="flex flex-wrap justify-between gap-2"><div><strong>{row.patient_name}</strong> · {row.patient_code} · {row.phone}<div className="text-xs text-neutral-600">{doctorLabel(row.doctor_slug)} · {(language === 'ar' ? row.service_names_ar : row.service_names_en).join('، ')} · {statusLabel(row.status)}</div><div className="text-xs text-neutral-500">{row.preferred_date_start ?? '—'} – {row.preferred_date_end ?? '—'} · {row.preferred_time_of_day}</div>{['offered', 'booked'].includes(row.status) && row.offered_slot && <div className="text-xs">{bilingual(language, 'الموعد المعروض', 'Offered')}: {new Intl.DateTimeFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { timeZone: 'Africa/Cairo', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(row.offered_slot))}</div>}</div><code className="text-xs">{row.id.slice(0, 8).toUpperCase()}</code></div>
-      <div className="flex flex-wrap gap-2">{['waiting', 'offered'].includes(row.status) && <><button className="btn-primary text-xs" disabled={busy} onClick={() => void offer(row)}>{bilingual(language, 'عرض موعد متاح', 'Offer available time')}</button><button className="btn-outline text-xs" disabled={busy} onClick={() => void transition(row, 'withdrawn')}>{bilingual(language, 'سحب الطلب', 'Withdraw')}</button><button className="btn-outline text-xs" disabled={busy} onClick={() => void transition(row, 'expired')}>{bilingual(language, 'إنهاء الطلب', 'Expire request')}</button></>}{row.status === 'offered' && <button className="btn-outline text-xs" disabled={busy} onClick={() => void markBooked(row)}>{bilingual(language, 'تأكيد الحجز برقم الحجز', 'Confirm using booking ID')}</button>}{row.status === 'offered' && <button className="btn-outline text-xs" disabled={busy} onClick={() => void transition(row, 'waiting')}>{bilingual(language, 'إعادة للانتظار', 'Return to waiting')}</button>}</div>
+      <div className="flex flex-wrap gap-2">{['waiting', 'offered'].includes(row.status) && <><button className="btn-primary text-xs" disabled={busy} onClick={() => openOfferPicker(row)}>{bilingual(language, 'اختيار موعد لعرضه', 'Choose a time to offer')}</button><button className="btn-outline text-xs" disabled={busy} onClick={() => void transition(row, 'withdrawn')}>{bilingual(language, 'سحب الطلب', 'Withdraw')}</button><button className="btn-outline text-xs" disabled={busy} onClick={() => void transition(row, 'expired')}>{bilingual(language, 'إنهاء الطلب', 'Expire request')}</button></>}{row.status === 'offered' && <button className="btn-outline text-xs" disabled={busy} onClick={() => void markBooked(row)}>{bilingual(language, 'تأكيد الحجز برقم الحجز', 'Confirm using booking ID')}</button>}{row.status === 'offered' && <button className="btn-outline text-xs" disabled={busy} onClick={() => void transition(row, 'waiting')}>{bilingual(language, 'إعادة للانتظار', 'Return to waiting')}</button>}</div>
     </article>)}<div className="flex items-center justify-between text-xs"><span>{total} {bilingual(language, 'طلب', 'requests')}</span><div className="flex gap-2"><button className="btn-outline py-1" disabled={page === 0 || busy} onClick={() => setPage(page - 1)}>{bilingual(language, 'السابق', 'Previous')}</button><button className="btn-outline py-1" disabled={(page + 1) * 20 >= total || busy} onClick={() => setPage(page + 1)}>{bilingual(language, 'التالي', 'Next')}</button></div></div></div>}
+    {offerRequest && <div className="fixed inset-0 z-50 flex items-center justify-center bg-neutral-950/50 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setOfferRequest(null); }}>
+      <section role="dialog" aria-modal="true" aria-labelledby="waitlist-offer-title" className="w-full max-w-xl rounded-2xl bg-white p-5 shadow-2xl space-y-4">
+        <header className="flex items-start justify-between gap-4"><div><h4 id="waitlist-offer-title" className="font-bold text-lg">{bilingual(language, 'اختر موعدًا متاحًا لعرضه', 'Choose an available time to offer')}</h4><p className="text-sm text-neutral-600 mt-1">{offerRequest.patient_name} · {doctorLabel(offerRequest.doctor_slug)} · {(language === 'ar' ? offerRequest.service_names_ar : offerRequest.service_names_en).join('، ')}</p></div><button type="button" className="btn-outline p-2" aria-label={bilingual(language, 'إغلاق', 'Close')} onClick={() => setOfferRequest(null)}><X className="w-4 h-4" /></button></header>
+        <label className="block text-sm">{bilingual(language, 'اليوم', 'Day')}<span className="relative block mt-1"><CalendarDays className="absolute left-3 top-3 w-4 h-4 text-neutral-500 pointer-events-none" /><input autoFocus type="date" className="input-field pl-10" min={offerRequest.preferred_date_start && offerRequest.preferred_date_start > cairoToday ? offerRequest.preferred_date_start : cairoToday} max={offerRequest.preferred_date_end ?? undefined} value={offerDate} onChange={(event) => setOfferDate(event.target.value)} /></span></label>
+        <p className="text-xs text-neutral-500">{bilingual(language, 'الأوقات تُحسب مباشرةً من جدول الطبيب وتراعي مدة الخدمات والفواصل والحجوزات والإجازات. العرض لا يحجز الموعد.', 'Times come from the doctor’s live schedule and account for service duration, buffers, bookings, and time off. An offer does not reserve the slot.')}</p>
+        {offerLoading ? <p role="status" className="flex items-center gap-2 text-sm text-neutral-600"><Loader2 className="w-4 h-4 animate-spin" />{bilingual(language, 'جارٍ تحميل الأوقات...', 'Loading available times...')}</p> : <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-64 overflow-y-auto">{offerSlots.map((slot) => <button type="button" key={slot.start} aria-pressed={selectedOffer === slot.start} onClick={() => setSelectedOffer(slot.start)} className={`rounded-lg border p-3 text-sm flex items-center justify-center gap-2 ${selectedOffer === slot.start ? 'border-primary-600 bg-primary-50 text-primary-800' : 'border-neutral-200 hover:border-primary-400'}`}><Clock3 className="w-4 h-4" />{slot.label}</button>)}</div>}
+        {offerError && <p role="status" className="text-sm text-amber-800">{offerError}</p>}
+        <footer className="flex justify-end gap-2"><button type="button" className="btn-outline" onClick={() => setOfferRequest(null)}>{bilingual(language, 'إلغاء', 'Cancel')}</button><button type="button" className="btn-primary" disabled={!selectedOffer || offerLoading || busy} onClick={() => void offer()}>{busy ? <Loader2 className="w-4 h-4 animate-spin" /> : null}{bilingual(language, 'تسجيل العرض', 'Record offer')}</button></footer>
+      </section>
+    </div>}
   </div>;
 }
 
