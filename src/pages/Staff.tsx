@@ -38,6 +38,7 @@ import StaffFeedbackDashboard from '../components/StaffFeedbackDashboard';
 import StaffWaitlistPanel from '../components/StaffWaitlistPanel';
 import AdminAnalyticsPanel from '../components/AdminAnalyticsPanel';
 import PatientRecordMatchCandidates from '../components/PatientRecordMatchCandidates';
+import StaffVoiceCopilot from '../components/StaffVoiceCopilot';
 import { usePatientRecordMatches } from '../hooks/usePatientRecordMatches';
 import {
   cairoToday,
@@ -1220,6 +1221,10 @@ export default function Staff() {
                   );
                 })}
             </div>
+
+            {isStaffAuthorized && staffInfo && (
+              <StaffVoiceCopilot role={staffInfo.role} activeTab={activeTab} />
+            )}
 
             {/* TAB 1: Appointments List — the shared staff workflow, open to
                 both the receptionist and the administrator */}

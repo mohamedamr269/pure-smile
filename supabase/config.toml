@@ -7,6 +7,9 @@ project_id = "DEPI_Graduation"
 [functions.staff-patient-api]
 verify_jwt = true
 
+[functions.staff-agent-api]
+verify_jwt = true
+
 [functions.staff-appointment-api]
 verify_jwt = true
 
