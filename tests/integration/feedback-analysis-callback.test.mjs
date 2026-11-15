@@ -1,5 +1,9 @@
 // Integration coverage for the #163 callback against an isolated local stack.
 // It exercises the actual Edge Function, atomic RPC, RLS, and stored rows.
+// Submissions carry the full valid visit-details body (issue #159) and the
+// required negative-branch answers for the rating-2 patient (issue #161):
+// the callback can only be exercised through a row the current handler
+// would really accept.
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,16 +27,51 @@ const newToken = () => `it-${RUN_TAG}-${crypto.randomBytes(12).toString('hex')}`
 const tokenHash = (token) => crypto.createHash('sha256').update(token).digest('hex');
 const tokens = [];
 
+// Visit-details catalog rows seeded by this suite (issue #159); removed in
+// after(). Slugs carry the run tag so concurrent runs never collide.
+const SEED = {
+  service: `fbc-${RUN_TAG}-cleaning`,
+  doctor: `fbc-${RUN_TAG}-dr`,
+};
+
+// Every submission POST carries a DISTINCT forwarded-for IP (issue #158):
+// the deployed per-IP limiter allows five submissions per ten minutes, so
+// this suite never shares a bucket — with itself or with another suite.
+let forwardedCounter = 0;
+const nextForwardedFor = () => {
+  forwardedCounter += 1;
+  return `198.${parseInt(RUN_TAG.slice(0, 2), 16)}.${Math.floor(forwardedCounter / 256) % 256}.${forwardedCounter % 256}`;
+};
+
 const submit = async (token) => {
   const response = await globalThis.fetch(SUBMISSION_URL, {
     method: 'POST',
-    headers: { authorization: `Bearer ${ANON_KEY}`, 'content-type': 'application/json' },
+    headers: {
+      authorization: `Bearer ${ANON_KEY}`,
+      'content-type': 'application/json',
+      'x-forwarded-for': nextForwardedFor(),
+    },
     body: JSON.stringify({
       submission_token: token,
       patient_name: `Callback test ${RUN_TAG}`,
       patient_phone: '01001234567',
       patient_email: '',
       language: 'en',
+      service_slug: SEED.service,
+      doctor_slug: SEED.doctor,
+      visit_date: '2026-01-15',
+      answers: {
+        staff_satisfaction: 'dissatisfied',
+        waiting_time: 'poor',
+        cleanliness: 'good',
+        doctor_clear_helpful: 'somewhat',
+        recommend: 'probably_not',
+        contact_requested: false,
+        problem_categories: ['waiting_time', 'doctor_communication'],
+        involved_party: 'doctor',
+        problem_description: 'The visit started late and the explanation was unclear.',
+      },
+      free_text: '',
       overall_rating: 2,
       consented: true,
     }),
@@ -60,16 +99,52 @@ const callback = async (body, secret = CALLBACK_SECRET) => {
 
 let service;
 describeHelper('feedback analysis callback (issue #163, isolated Supabase)', () => {
-  before(() => {
+  before(async () => {
     service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+    // Seed the visit-details catalog (issue #159): one active service the
+    // doctor offers; the doctor must exist and be active.
+    const seeded = await service.from('services').upsert({
+      slug: SEED.service,
+      name_ar: 'خدمة اختبار',
+      name_en: 'Test service',
+      is_active: true,
+    });
+    assert.ifError(seeded.error);
+    const doctor = await service.from('doctors').upsert({
+      slug: SEED.doctor,
+      name_ar: 'دكتور تجربة',
+      name_en: 'Test doctor',
+      specialty_ar: 'تخصص تجربة',
+      specialty_en: 'Test specialty',
+      is_active: true,
+    });
+    assert.ifError(doctor.error);
+    const eligibility = await service.from('doctor_services').upsert({
+      doctor_slug: SEED.doctor,
+      service_slug: SEED.service,
+    });
+    assert.ifError(eligibility.error);
   });
 
   after(async () => {
     if (!service) return;
     for (const token of tokens) {
+      // feedback_analysis rows cascade with their submission (issue #163
+      // migration), so deleting by token hash removes both sides.
       const result = await service.from('feedback_submissions').delete().eq('submission_token_hash', tokenHash(token));
       assert.ifError(result.error);
     }
+    // Catalog cleanup is row-addressed and reversed (eligibility first,
+    // because the doctor rows carry the FK).
+    const eligibility = await service.from('doctor_services')
+      .delete()
+      .eq('doctor_slug', SEED.doctor)
+      .eq('service_slug', SEED.service);
+    assert.ifError(eligibility.error);
+    const doctor = await service.from('doctors').delete().eq('slug', SEED.doctor);
+    assert.ifError(doctor.error);
+    const services = await service.from('services').delete().eq('slug', SEED.service);
+    assert.ifError(services.error);
   });
 
   test('authenticated callback writes separate analysis and atomically marks submission analyzed', async () => {
@@ -101,6 +176,7 @@ describeHelper('feedback analysis callback (issue #163, isolated Supabase)', () 
     const token = newToken();
     tokens.push(token);
     const submitted = await submit(token);
+    assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
     const code = submitted.body.data.feedback_code;
     const first = await callback(analysis(code));
     const replay = await callback({ ...analysis(code), sentiment_score: 0.3, severity: 'high' });
@@ -118,6 +194,7 @@ describeHelper('feedback analysis callback (issue #163, isolated Supabase)', () 
     const token = newToken();
     tokens.push(token);
     const submitted = await submit(token);
+    assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
     const code = submitted.body.data.feedback_code;
 
     const unauthorized = await callback(analysis(code), 'wrong-secret');
@@ -129,7 +206,13 @@ describeHelper('feedback analysis callback (issue #163, isolated Supabase)', () 
 
     const row = await service.from('feedback_submissions').select('processing_status').eq('feedback_code', code).single();
     assert.ifError(row.error);
-    assert.equal(row.data.processing_status, 'pending');
+    // The invariant is that no CALLBACK ran: background webhook delivery
+    // (issue #162) may already have moved the row to `sent` or `failed`,
+    // but only `record_feedback_analysis` ever writes `analyzed`.
+    assert.ok(
+      ['pending', 'sent', 'failed'].includes(row.data.processing_status),
+      `expected an unanalyzed status, got ${row.data.processing_status}`,
+    );
     const stored = await service.from('feedback_analysis').select('id').eq('feedback_code', code);
     assert.ifError(stored.error);
     assert.equal(stored.data.length, 0);
