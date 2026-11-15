@@ -1,5 +1,5 @@
 -- Pure Smile showcase data. Safe to rerun; this only adds/updates catalog
--- records and inserts rows with explicit DEMO labels and stable IDs.
+-- records and inserts stable sample rows that remain clearly marked as illustrative.
 -- This script intentionally does not touch auth.users, staff_members,
 -- staff_roles, or any real patient/appointment/finance/feedback rows.
 --
@@ -11,16 +11,16 @@ set local lock_timeout = '10s';
 set local statement_timeout = '90s';
 
 -- Published Egyptian clinic price lists were used only as market references.
--- The website/database descriptions keep these amounts clearly marked DEMO.
+-- The website/database descriptions keep prices clearly marked as indicative.
 update public.services as s
    set duration_minutes = v.duration,
        buffer_minutes = v.buffer,
        price_egp = v.price,
        name_ar = case when v.slug = 'orthodontics' then 'استشارة تقويم الأسنان' else s.name_ar end,
        name_en = case when v.slug = 'orthodontics' then 'Orthodontic consultation' else s.name_en end,
-       description_ar = 'DEMO — سعر ومدة استرشاديان للعرض فقط، وليسا سعرًا أو خطة علاج معتمدة من العيادة. تُحدد الخطة النهائية بعد الكشف.'
+       description_ar = 'سعر ومدة استرشاديان للعرض فقط، وليسا سعرًا أو خطة علاج معتمدة من العيادة. تُحدد الخطة النهائية بعد الكشف.'
                        || case when v.slug = 'orthodontics' then ' السعر للاستشارة الأولية فقط، وليس تكلفة التقويم.' else '' end,
-       description_en = 'DEMO — indicative display price and duration only; not a clinic-approved fee or treatment plan. Final treatment is quoted after examination.'
+       description_en = 'Indicative display price and duration only; not a clinic-approved fee or treatment plan. Final treatment is quoted after examination.'
                        || case when v.slug = 'orthodontics' then ' This is for an initial consultation only, not the cost of braces.' else '' end
   from (values
     ('cosmetic-dentistry', 30, 5, 5000::numeric),
@@ -36,17 +36,17 @@ update public.services as s
   ) as v(slug, duration, buffer, price)
  where s.slug = v.slug;
 
--- Fictional profiles and licensed illustrative stock portraits. DEMO is
--- visible in names and bios so stock images cannot be mistaken for staff.
+-- Fictional profiles and licensed illustrative stock portraits. The bios
+-- clarify that these do not represent actual clinicians.
 update public.doctors as d
-   set name_ar = '[DEMO] ' || regexp_replace(d.name_ar, '^\[DEMO\] ', ''),
-       name_en = '[DEMO] ' || regexp_replace(d.name_en, '^\[DEMO\] ', ''),
-       bio_ar = 'ملف طبيب تجريبي — الاسم والصورة للتوضيح فقط ولا يمثلان طبيبًا حقيقيًا في العيادة.',
-       bio_en = 'DEMO profile — this fictional name and licensed illustrative stock portrait do not represent an actual clinic clinician.',
+   set name_ar = regexp_replace(d.name_ar, '^\[DEMO\] ', ''),
+       name_en = regexp_replace(d.name_en, '^\[DEMO\] ', ''),
+       bio_ar = 'الاسم والصورة للتوضيح فقط ولا يمثلان طبيبًا حقيقيًا في العيادة.',
+       bio_en = 'Illustrative profile — this fictional name and licensed illustrative stock portrait do not represent an actual clinic clinician.',
        years_experience = null,
        image_url = case d.slug
-         when 'dr-demo-05' then 'https://images.pexels.com/photos/19438566/pexels-photo-19438566.jpeg?auto=compress&cs=tinysrgb&w=1000'
-         when 'dr-demo-06' then 'https://images.pexels.com/photos/37272329/pexels-photo-37272329/free-photo-of-portrait-of-confident-female-doctor-with-hijab.png?auto=compress&cs=tinysrgb&w=1000'
+         when 'dr-demo-05' then 'https://images.pexels.com/photos/5722163/pexels-photo-5722163.jpeg?auto=compress&cs=tinysrgb&w=1000'
+         when 'dr-demo-06' then 'https://images.pexels.com/photos/35914331/pexels-photo-35914331/free-photo-of-confident-female-doctor-in-white-coat.jpeg?auto=compress&cs=tinysrgb&w=1000'
          when 'dr-demo-07' then 'https://images.pexels.com/photos/6762862/pexels-photo-6762862.jpeg?auto=compress&cs=tinysrgb&w=1000'
          when 'dr-demo-08' then 'https://images.pexels.com/photos/15752232/pexels-photo-15752232.jpeg?auto=compress&cs=tinysrgb&w=1000'
          when 'dr-demo-09' then 'https://images.pexels.com/photos/5722163/pexels-photo-5722163.jpeg?auto=compress&cs=tinysrgb&w=1000'
@@ -99,33 +99,33 @@ select s.doctor_slug, s.weekday, time '10:00', time '18:00'
   )
 on conflict (doctor_slug, weekday, starts_at_local, ends_at_local) do nothing;
 
--- Stable synthetic patient identities. The .invalid domain and DEMO names
+-- Stable synthetic patient identities. The .invalid domain and Sample prefix
 -- prevent accidental use as real contact details.
 insert into public.patient_records (id, full_name, phone, email) values
- ('60000000-0000-4000-8000-000000000001','[DEMO] Nour El-Din','+201500009001','demo.patient01@example.invalid'),
- ('60000000-0000-4000-8000-000000000002','[DEMO] Salma Adel','+201500009002','demo.patient02@example.invalid'),
- ('60000000-0000-4000-8000-000000000003','[DEMO] Karim Hany','+201500009003','demo.patient03@example.invalid'),
- ('60000000-0000-4000-8000-000000000004','[DEMO] Farida Samir','+201500009004','demo.patient04@example.invalid'),
- ('60000000-0000-4000-8000-000000000005','[DEMO] Omar Tarek','+201500009005','demo.patient05@example.invalid'),
- ('60000000-0000-4000-8000-000000000006','[DEMO] Layla Mostafa','+201500009006','demo.patient06@example.invalid'),
- ('60000000-0000-4000-8000-000000000007','[DEMO] Yassin Mahmoud','+201500009007','demo.patient07@example.invalid'),
- ('60000000-0000-4000-8000-000000000008','[DEMO] Jana Ashraf','+201500009008','demo.patient08@example.invalid'),
- ('60000000-0000-4000-8000-000000000009','[DEMO] Adam Fathy','+201500009009','demo.patient09@example.invalid'),
- ('60000000-0000-4000-8000-000000000010','[DEMO] Malak Sherif','+201500009010','demo.patient10@example.invalid'),
- ('60000000-0000-4000-8000-000000000011','[DEMO] Seif Ibrahim','+201500009011','demo.patient11@example.invalid'),
- ('60000000-0000-4000-8000-000000000012','[DEMO] Hala Mostafa','+201500009012','demo.patient12@example.invalid'),
- ('60000000-0000-4000-8000-000000000013','[DEMO] Ziad Ahmed','+201500009013','demo.patient13@example.invalid'),
- ('60000000-0000-4000-8000-000000000014','[DEMO] Malek Nabil','+201500009014','demo.patient14@example.invalid'),
- ('60000000-0000-4000-8000-000000000015','[DEMO] Dina Wael','+201500009015','demo.patient15@example.invalid'),
- ('60000000-0000-4000-8000-000000000016','[DEMO] Farah Emad','+201500009016','demo.patient16@example.invalid'),
- ('60000000-0000-4000-8000-000000000017','[DEMO] Amir Mostafa','+201500009017','demo.patient17@example.invalid'),
- ('60000000-0000-4000-8000-000000000018','[DEMO] Nada Ashraf','+201500009018','demo.patient18@example.invalid'),
- ('60000000-0000-4000-8000-000000000019','[DEMO] Youssef Adel','+201500009019','demo.patient19@example.invalid'),
- ('60000000-0000-4000-8000-000000000020','[DEMO] Mariam Sameh','+201500009020','demo.patient20@example.invalid'),
- ('60000000-0000-4000-8000-000000000021','[DEMO] Talia Hossam','+201500009021','demo.patient21@example.invalid'),
- ('60000000-0000-4000-8000-000000000022','[DEMO] Hassan Ashraf','+201500009022','demo.patient22@example.invalid'),
- ('60000000-0000-4000-8000-000000000023','[DEMO] Laila Nader','+201500009023','demo.patient23@example.invalid'),
- ('60000000-0000-4000-8000-000000000024','[DEMO] Amr Kamal','+201500009024','demo.patient24@example.invalid')
+ ('60000000-0000-4000-8000-000000000001','Sample — Nour El-Din','+201500009001','sample.patient01@example.invalid'),
+ ('60000000-0000-4000-8000-000000000002','Sample — Salma Adel','+201500009002','sample.patient02@example.invalid'),
+ ('60000000-0000-4000-8000-000000000003','Sample — Karim Hany','+201500009003','sample.patient03@example.invalid'),
+ ('60000000-0000-4000-8000-000000000004','Sample — Farida Samir','+201500009004','sample.patient04@example.invalid'),
+ ('60000000-0000-4000-8000-000000000005','Sample — Omar Tarek','+201500009005','sample.patient05@example.invalid'),
+ ('60000000-0000-4000-8000-000000000006','Sample — Layla Mostafa','+201500009006','sample.patient06@example.invalid'),
+ ('60000000-0000-4000-8000-000000000007','Sample — Yassin Mahmoud','+201500009007','sample.patient07@example.invalid'),
+ ('60000000-0000-4000-8000-000000000008','Sample — Jana Ashraf','+201500009008','sample.patient08@example.invalid'),
+ ('60000000-0000-4000-8000-000000000009','Sample — Adam Fathy','+201500009009','sample.patient09@example.invalid'),
+ ('60000000-0000-4000-8000-000000000010','Sample — Malak Sherif','+201500009010','sample.patient10@example.invalid'),
+ ('60000000-0000-4000-8000-000000000011','Sample — Seif Ibrahim','+201500009011','sample.patient11@example.invalid'),
+ ('60000000-0000-4000-8000-000000000012','Sample — Hala Mostafa','+201500009012','sample.patient12@example.invalid'),
+ ('60000000-0000-4000-8000-000000000013','Sample — Ziad Ahmed','+201500009013','sample.patient13@example.invalid'),
+ ('60000000-0000-4000-8000-000000000014','Sample — Malek Nabil','+201500009014','sample.patient14@example.invalid'),
+ ('60000000-0000-4000-8000-000000000015','Sample — Dina Wael','+201500009015','sample.patient15@example.invalid'),
+ ('60000000-0000-4000-8000-000000000016','Sample — Farah Emad','+201500009016','sample.patient16@example.invalid'),
+ ('60000000-0000-4000-8000-000000000017','Sample — Amir Mostafa','+201500009017','sample.patient17@example.invalid'),
+ ('60000000-0000-4000-8000-000000000018','Sample — Nada Ashraf','+201500009018','sample.patient18@example.invalid'),
+ ('60000000-0000-4000-8000-000000000019','Sample — Youssef Adel','+201500009019','sample.patient19@example.invalid'),
+ ('60000000-0000-4000-8000-000000000020','Sample — Mariam Sameh','+201500009020','sample.patient20@example.invalid'),
+ ('60000000-0000-4000-8000-000000000021','Sample — Talia Hossam','+201500009021','sample.patient21@example.invalid'),
+ ('60000000-0000-4000-8000-000000000022','Sample — Hassan Ashraf','+201500009022','sample.patient22@example.invalid'),
+ ('60000000-0000-4000-8000-000000000023','Sample — Laila Nader','+201500009023','sample.patient23@example.invalid'),
+ ('60000000-0000-4000-8000-000000000024','Sample — Amr Kamal','+201500009024','sample.patient24@example.invalid')
 on conflict (id) do nothing;
 
 -- Synthetic visits: 16 historical (12 completed, 4 cancelled) and 8 future
@@ -178,7 +178,7 @@ select v.appointment_id, v.patient_id, p.full_name, p.phone, p.email,
        to_char(v.local_time, 'HH24:MI'),
        ((v.visit_date + v.local_time) at time zone 'Africa/Cairo'),
        totals.duration, totals.buffer, v.status,
-       '[DEMO] Synthetic showcase appointment; not a real patient or booking.',
+       'Sample — Synthetic showcase appointment; not a real patient or booking.',
        totals.price, v.created_at
   from demo_showcase_visits v
   join public.patient_records p on p.id = v.patient_id
@@ -203,18 +203,18 @@ select v.appointment_id, selected.service_slug, selected.position - 1,
   join public.doctor_services ds on ds.doctor_slug = v.doctor_slug and ds.service_slug = s.slug
 on conflict (appointment_id, service) do nothing;
 
--- Never leave DEMO reminder/feedback rows claimable by the n8n delivery job.
+-- Never leave sample reminder/feedback rows claimable by the n8n delivery job.
 insert into public.appointment_notifications (appointment_id, type, scheduled_for, status, last_reason)
 select v.appointment_id, kind.type,
        case when kind.type = 'reminder' then a.starts_at - interval '2 hours'
             else a.ends_at + interval '2 hours' end,
-       'cancelled', 'demo_data_not_sent'
+       'cancelled', 'sample_data_not_sent'
   from demo_showcase_visits v
   join public.appointments a on a.id = v.appointment_id
  cross join (values ('reminder'), ('feedback_request')) as kind(type)
 on conflict (appointment_id, type) do update
   set status = 'cancelled', sent_at = null, claimed_at = null,
-      next_retry_at = null, last_reason = 'demo_data_not_sent', updated_at = now();
+      next_retry_at = null, last_reason = 'sample_data_not_sent', updated_at = now();
 
 -- Add six synthetic analyzed feedback entries from completed visits only.
 -- These are direct database demo rows; no feedback-analysis webhook is called.
@@ -240,10 +240,10 @@ with feedback_seed as (
     contact_requested, free_text, overall_rating, consented_at, processing_status
   )
   select encode(extensions.digest('pure-smile-demo-feedback-' || seq::text, 'sha256'), 'hex'),
-         '[DEMO] ' || full_name, phone, email, 'en', service_slug, doctor_slug,
+         'Sample — ' || full_name, phone, email, 'en', service_slug, doctor_slug,
          visit_date,
-         '{"staff_satisfaction":"very_satisfied","waiting_time":"good","cleanliness":"excellent","doctor_clear_helpful":"yes_absolutely","recommend":"definitely","contact_requested":false,"liked_most":"[DEMO] Friendly service and clear explanation."}'::jsonb,
-         false, '[DEMO] Synthetic feedback for dashboard demonstration; no patient submitted this.',
+         '{"staff_satisfaction":"very_satisfied","waiting_time":"good","cleanliness":"excellent","doctor_clear_helpful":"yes_absolutely","recommend":"definitely","contact_requested":false,"liked_most":"Sample — Friendly service and clear explanation."}'::jsonb,
+         false, 'Sample — Synthetic feedback for dashboard demonstration; no patient submitted this.',
          case when seq % 3 = 0 then 4 else 5 end,
          now(), 'analyzed'
     from feedback_seed
@@ -256,7 +256,7 @@ insert into public.feedback_analysis (
   satisfaction_label, issue_categories, issue_summary, severity
 )
 select id, feedback_code, 0.94, 'positive', '{}'::text[],
-       '[DEMO] Synthetic positive feedback example for analytics only.', 'none'
+       'Sample — Synthetic positive feedback example for analytics only.', 'none'
   from inserted_feedback
 on conflict (feedback_submission_id) do update
   set sentiment_score = excluded.sentiment_score,
@@ -269,7 +269,7 @@ on conflict (feedback_submission_id) do update
 -- Synthetic ledger examples. They are clearly labeled and never represent
 -- collected real revenue or real clinic expenses.
 insert into public.clinic_finance_entries (kind, amount, entry_date, category, description, appointment_id)
-select seed.kind, seed.amount, seed.entry_date, seed.category, '[DEMO] ' || seed.description, seed.appointment_id
+select seed.kind, seed.amount, seed.entry_date, seed.category, 'Sample — ' || seed.description, seed.appointment_id
   from (values
     ('revenue', 800::numeric, date '2026-09-02', 'consultation', 'sample collected visit', '70000000-0000-4000-8000-000000000001'::uuid),
     ('revenue', 12000::numeric, date '2026-09-05', 'dental-implants', 'sample treatment payment', '70000000-0000-4000-8000-000000000002'::uuid),
@@ -286,7 +286,7 @@ select seed.kind, seed.amount, seed.entry_date, seed.category, '[DEMO] ' || seed
   ) as seed(kind, amount, entry_date, category, description, appointment_id)
  where not exists (
    select 1 from public.clinic_finance_entries existing
-    where existing.description = '[DEMO] ' || seed.description
+    where existing.description = 'Sample — ' || seed.description
       and existing.entry_date = seed.entry_date
   );
 

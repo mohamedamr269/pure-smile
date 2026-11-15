@@ -25,12 +25,6 @@ function DoctorCard({ doctor, index, language }: { doctor: Doctor; index: number
         </div>
       </div>
       <div className="p-6">
-        <div className="flex items-center gap-4 text-sm text-neutral-500 mb-4">
-          <span className="flex items-center gap-1.5">
-            <Briefcase className="w-4 h-4 text-primary-500" />
-            {english ? doctor.experienceEn : doctor.experience}
-          </span>
-        </div>
         <p className="text-sm text-neutral-600 leading-relaxed mb-4">{english ? doctor.bioEn : doctor.bio}</p>
         <Link to="/booking" className="btn-primary w-full text-sm py-2.5">
           <Calendar className="w-4 h-4" />
@@ -46,14 +40,14 @@ export default function Doctors() {
   return (
     <div className="pt-16 lg:pt-20">
       <PageHero
-        title={bilingual(language, 'نماذج الأطباء — DEMO', 'Doctor Profiles — DEMO')}
-        subtitle={bilingual(language, 'هذه ملفات وصور توضيحية تجريبية وليست أسماء أو مؤهلات أطباء العيادة الفعليين.', 'These are fictional showcase profiles and illustrative portraits, not the clinic’s actual doctors or credentials.')}
+        title={bilingual(language, 'أطباؤنا', 'Our Doctors')}
+        subtitle={bilingual(language, 'هذه ملفات وصور توضيحية لا تمثل أطباء العيادة أو مؤهلاتهم الفعلية.', 'These are fictional profiles and illustrative portraits, not the clinic’s actual doctors or credentials.')}
         crumbs={[{ label: bilingual(language, 'الرئيسية', 'Home'), path: '/' }, { label: bilingual(language, 'الأطباء', 'Doctors') }]}
       />
 
       <section className="py-12 lg:py-16">
         <div className="container-page">
-          <p className="text-center text-sm text-neutral-500 mb-6">{bilingual(language, 'صور Pexels توضيحية مرخّصة للديمو؛ لا تمثل أطباء حقيقيين في العيادة.', 'Licensed Pexels stock portraits for this demo; they do not depict actual clinic clinicians.')}</p>
+          <p className="text-center text-sm text-neutral-500 mb-6">{bilingual(language, 'الصور لأغراض توضيحية ولا تمثل أطباء العيادة.', 'Portraits are illustrative stock photos and do not depict the clinic’s actual doctors.')}</p>
           <div className="grid sm:grid-cols-2 lg:grid-cols-2 gap-6 lg:gap-8 max-w-5xl mx-auto">
             {doctors.map((doc, i) => (
               <DoctorCard key={doc.id} doctor={doc} index={i} language={language} />
@@ -66,9 +60,9 @@ export default function Doctors() {
         <div className="container-page">
           <div className="grid sm:grid-cols-3 gap-6 max-w-4xl mx-auto">
             {[
-              { icon: Briefcase, title: bilingual(language, '١٠ ملفات تجريبية', '10 demo profiles'), text: bilingual(language, 'أسماء وصور وتخصصات توضيحية للاختبار والعرض.', 'Fictional names, stock portraits, and sample specialties for demos.') },
-              { icon: Briefcase, title: bilingual(language, 'مواعيد تجريبية', 'Sample schedules'), text: bilingual(language, 'الدوام المعروض بيانات تجريبية قابلة للتعديل من الإدارة.', 'Displayed working hours are synthetic and can be changed by administrators.') },
-              { icon: Briefcase, title: bilingual(language, 'الأسعار تجريبية', 'Demo pricing'), text: bilingual(language, 'الأسعار استرشادية وليست قائمة أسعار معتمدة للعيادة.', 'Prices are indicative examples, not the clinic’s approved price list.') },
+              { icon: Briefcase, title: bilingual(language, 'الأطباء والتخصصات', 'Doctors & specialties'), text: bilingual(language, 'تعرّف على التخصصات والخدمات المتاحة.', 'Explore the available specialties and services.') },
+              { icon: Briefcase, title: bilingual(language, 'مواعيد العيادة', 'Clinic schedules'), text: bilingual(language, 'تُعرض الأوقات المتاحة حسب جدول الطبيب.', 'Available times are shown from each doctor’s schedule.') },
+              { icon: Briefcase, title: bilingual(language, 'أسعار الخدمات', 'Service pricing'), text: bilingual(language, 'تظهر الأسعار المتاحة عند اختيار الطبيب والخدمة.', 'Available prices appear when you choose a doctor and service.') },
             ].map((item, i) => (
               <div key={i} className="text-center animate-fade-in-up" style={{ animationDelay: `${i * 0.1}s` }}>
                 <div className="w-14 h-14 rounded-2xl bg-white shadow-sm border border-neutral-100 flex items-center justify-center mx-auto mb-4">
