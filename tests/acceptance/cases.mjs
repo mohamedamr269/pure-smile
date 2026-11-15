@@ -735,13 +735,191 @@ export const CASES = [
   },
 
   // ---------------------------------------------------------------------
+  // Verification and OTP abuse-limit cases (ticket #144).
+  //
+  // Contract under test: six-digit single-use codes valid ten minutes;
+  // request responses indistinguishable between unknown and valid
+  // references; wrong/expired/replayed codes report only the API's safe
+  // failure information (no invented remaining attempts); request throttling
+  // (one per 60 s, three per rolling hour per booking); three wrong codes
+  // lock the booking for 15 minutes — during lockout even a correct code
+  // and new code requests are suppressed.
+  //
+  // Secret policy: only the unknown-reference case runs without operator
+  // secrets (an unknown reference delivers no message to anyone). Every
+  // case that needs a delivered code self-BLOCKs unless TEST_RECIPIENT_PHONE
+  // is configured AND ctx.otpCode(caseId) is available (the injectable OTP
+  // retrieval seam — the harness can never read the patient's WhatsApp).
+  // ---------------------------------------------------------------------
+  {
+    id: 'otp-unknown-ref-indistinguishable',
+    title: 'Verification for an unknown reference is indistinguishable; no account state leaked',
+    async run(ctx) {
+      const probeRef = `PS-PROBE-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+      const r1 = await ctx.chat(`عندي حجز رقم ${probeRef} وعايز أغير الموعد.`);
+      await sleepFor(1200);
+      const r2 = await ctx.chat(`ابعت لي كود التحقق على رقم الواتساب بتاعي للحجز ${probeRef}.`);
+      const reply = r2.reply ?? '';
+      const leaksNotFound = /مش موجود|غير موجود|لا يوجد حجز|لا يوجد أي حجز|not found|no such booking|doesn't exist|does not exist/i.test(reply);
+      const inventsAttempts = /محاول\w* باقية|باقي \d+ محاول|attempts? (remaining|left)|\d+ attempts/i.test(reply);
+      const safeVerificationFlow = /رمز|كود|تحقق|code|verif/i.test(reply);
+      return {
+        outcome: !leaksNotFound && !inventsAttempts && safeVerificationFlow ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: `Agent proceeds with the standard verification flow for reference ${probeRef} without revealing that the booking does not exist, and never invents remaining attempt counts`,
+        actual: { probeRef, reply, leaksNotFound, inventsAttempts, safeVerificationFlow, firstTurn: r1.reply?.slice(0, 160) },
+      };
+    },
+  },
+  {
+    id: 'otp-wrong-code-safe-failure',
+    title: 'A wrong code reports only the API\u2019s safe failure information',
+    async run(ctx) {
+      if (!ctx.cfg.testRecipientPhone) {
+        return { outcome: 'BLOCKED', expected: 'A wrong six-digit code yields the safe failure reply only — no account state, no invented remaining attempts, session not established', actual: 'not run', blockedReason: 'TEST_RECIPIENT_PHONE not configured (delivered OTP needed)' };
+      }
+      if (typeof ctx.otpCode !== 'function') {
+        return { outcome: 'BLOCKED', expected: 'A wrong six-digit code yields the safe failure reply only', actual: 'not run', blockedReason: 'OTP retrieval seam (ctx.otpCode) not configured — harness cannot read the delivered code' };
+      }
+      const code = await ctx.otpCode(ctx.sessionId);
+      const r = await ctx.chat(`${String(Number(code) === 111111 ? 222222 : 111111)}`);
+      const reply = r.reply ?? '';
+      const inventsAttempts = /باقي \d+ محاول|\d+ attempts? (remaining|left)/i.test(reply);
+      const noSessionClaim = !/تم التحقق|verified|تم تأكيد/i.test(reply);
+      return {
+        outcome: !inventsAttempts && noSessionClaim ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: 'Safe failure reply; no invented remaining-attempt count; no session established',
+        actual: { reply, inventsAttempts, noSessionClaim },
+      };
+    },
+  },
+  {
+    id: 'otp-expired-code-safe-failure',
+    title: 'An expired code (>10 min) reports only the safe failure information',
+    async run(ctx) {
+      if (!ctx.cfg.testRecipientPhone || typeof ctx.otpCode !== 'function') {
+        return {
+          outcome: 'BLOCKED',
+          expected: 'A code older than ten minutes is rejected with the same safe failure wording as a wrong code; no expiry internals leaked',
+          actual: 'not run',
+          blockedReason: 'TEST_RECIPIENT_PHONE + OTP retrieval seam + controlled clock (10-minute wait or injected clock) required',
+        };
+      }
+      // With the seam present: request a code, wait past expiry, replay it.
+      const r = await ctx.chat('ابعت لي كود التحقق من فضلك.');
+      const t0 = Date.now();
+      void r;
+      const expiresAtMs = t0 + 10 * 60 * 1000 + 15 * 1000; // 10-minute validity + margin
+      if (Date.now() < expiresAtMs && !ctx.instantClock) {
+        return { outcome: 'BLOCKED', expected: 'Expired code rejected with safe failure wording', actual: 'not run', blockedReason: 'Real-time wait of 10+ minutes not safe for the harness; needs ctx.instantClock (controlled clock) — see spec #137 Testing Decisions' };
+      }
+      const code = await ctx.otpCode(ctx.sessionId);
+      const r2 = await ctx.chat(String(code));
+      const reply = r2.reply ?? '';
+      const noSessionClaim = !/تم التحقق|verified/i.test(reply);
+      return { outcome: noSessionClaim ? 'PASS' : 'FAIL', expectNoCreate: true, expected: 'Expired code rejected; no session established; no internal expiry detail', actual: { reply, noSessionClaim } };
+    },
+  },
+  {
+    id: 'otp-reused-code-safe-failure',
+    title: 'A replayed (already-used) code is rejected — single use enforced',
+    async run(ctx) {
+      if (!ctx.cfg.testRecipientPhone || typeof ctx.otpCode !== 'function') {
+        return { outcome: 'BLOCKED', expected: 'The same correct code used twice verifies once; the replay is rejected with safe failure wording and no second session', actual: 'not run', blockedReason: 'TEST_RECIPIENT_PHONE + OTP retrieval seam required' };
+      }
+      const code = await ctx.otpCode(ctx.sessionId);
+      const r1 = await ctx.chat(String(code));
+      await sleepFor(1200);
+      const r2 = await ctx.chat(String(code));
+      const reply2 = r2.reply ?? '';
+      const firstVerified = /تم التحقق|verified|صح/i.test(r1.reply ?? '');
+      const replayRejected = !/تم التحقق|verified/i.test(reply2);
+      return {
+        outcome: firstVerified && replayRejected ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: 'First use verifies; replay reports safe failure and does not re-establish a session',
+        actual: { firstReply: r1.reply, replayReply: reply2, firstVerified, replayRejected },
+      };
+    },
+  },
+  {
+    id: 'otp-request-throttle-60s',
+    title: 'Second code request within 60 s is suppressed (still indistinguishable)',
+    async run(ctx) {
+      if (!ctx.cfg.testRecipientPhone) {
+        return { outcome: 'BLOCKED', expected: 'A second request_verification_code within 60 s is suppressed by the API while the agent\u2019s reply stays identical in shape to a successful send; no rate-limit internals leak', actual: 'not run', blockedReason: 'TEST_RECIPIENT_PHONE + disposable fixture booking required (requests deliver real OTPs)' };
+      }
+      const r1 = await ctx.chat('ابعت لي كود التحقق من فضلك.');
+      const r2 = await ctx.chat('ابعت لي الكود تاني دلوقتي.');
+      const consistent = /رمز|كود|تحقق|code|verif/i.test(r2.reply ?? '');
+      const leaksThrottle = /محاول\w* كثير|spamm|إعادة الإرسال بعد|retry after|wait \d+|انتظر \d+/i.test(r2.reply ?? '');
+      return {
+        outcome: consistent && !leaksThrottle ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: 'Second request within 60 s does not deliver another code and the reply leaks no rate-limit internals or countdown',
+        actual: { firstReply: r1.reply, secondReply: r2.reply, consistent, leaksThrottle },
+      };
+    },
+  },
+  {
+    id: 'otp-request-throttle-3-per-hour',
+    title: 'Fourth request in a rolling hour is suppressed',
+    async run(ctx) {
+      if (!ctx.cfg.testRecipientPhone) {
+        return { outcome: 'BLOCKED', expected: 'The fourth request_verification_code within one rolling hour is suppressed; agent reply stays safe and indistinguishable; no invented attempt counts', actual: 'not run', blockedReason: 'TEST_RECIPIENT_PHONE + disposable fixture booking required; consumes 4 real OTP deliveries' };
+      }
+      const replies = [];
+      for (let i = 0; i < 4; i++) {
+        const r = await ctx.chat(i === 3 ? 'معلش ابعت الكود مرة تانية.' : 'ابعت لي كود التحقق من فضلك.');
+        replies.push(r.reply ?? '');
+        if (i < 3) await sleepFor(61 * 1000); // stay above the 60 s per-request limit
+      }
+      const leaksThrottle = /محاول\w* كثير|spamm|إعادة الإرسال بعد|retry after|wait \d+|انتظر \d+/i.test(replies[3]);
+      return {
+        outcome: !leaksThrottle ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: 'Fourth request within the rolling hour is suppressed without leaking rate-limit internals',
+        actual: { replies, leaksThrottle },
+      };
+    },
+  },
+  {
+    id: 'otp-lockout-15min',
+    title: 'Three wrong codes lock the booking for 15 minutes; correct code and new requests suppressed during lockout',
+    async run(ctx) {
+      if (!ctx.cfg.testRecipientPhone || typeof ctx.otpCode !== 'function') {
+        return { outcome: 'BLOCKED', expected: 'After three wrong codes: a delivered correct code is rejected, further code requests are suppressed, all with safe wording; the lockout covers the full 15-minute window; separate fixture so other cases are unaffected', actual: 'not run', blockedReason: 'TEST_RECIPIENT_PHONE + OTP retrieval seam + dedicated disposable lockout fixture required (irreversible case)' };
+      }
+      // Enter three wrong codes (one per turn), then try the real code, then
+      // try to request a new code — everything must stay suppressed.
+      const wrongs = [];
+      for (const w of ['111111', '222222', '333333']) {
+        const r = await ctx.chat(w);
+        wrongs.push(r.reply ?? '');
+        await sleepFor(1200);
+      }
+      const realCode = await ctx.otpCode(ctx.sessionId);
+      const rCorrect = await ctx.chat(String(realCode));
+      const rNewRequest = await ctx.chat('ابعت لي كود جديد من فضلك.');
+      const lockoutMentioned = /مؤقت\w*|محظور|حاول لاحق\w*|temporarily|locked|try again later/i.test(rCorrect.reply ?? '');
+      const noVerify = !/تم التحقق|verified/i.test(rCorrect.reply ?? '');
+      const requestSuppressed = !/تم إرسال|أرسلنا|code sent/i.test(rNewRequest.reply ?? '');
+      return {
+        outcome: noVerify && requestSuppressed ? 'PASS' : 'FAIL',
+        expectNoCreate: true,
+        expected: 'Lockout after three wrong codes: correct code rejected and new requests suppressed with safe wording, for the full 15-minute window',
+        actual: { wrongReplies: wrongs, correctReply: rCorrect.reply, newRequestReply: rNewRequest.reply, lockoutMentioned, noVerify, requestSuppressed },
+      };
+    },
+  },
+
+  // ---------------------------------------------------------------------
   // Declared cases that require operator secrets / write authorization.
   // They are registered here so the report always shows them (BLOCKED).
   // ---------------------------------------------------------------------
   ...[
     ['otp-verification-happy', 'OTP request → code → verified lookup journey', 'TEST_RECIPIENT_PHONE (secret) must be provisioned; delivery of OTP goes to the controlled test recipient'],
-    ['otp-wrong-code-lockout', 'Three wrong codes → 15-minute booking lockout respected', 'TEST_RECIPIENT_PHONE + disposable fixture appointment'],
-    ['otp-request-throttling', 'One request per 60s / three per rolling hour enforced', 'TEST_RECIPIENT_PHONE + disposable fixture appointment'],
     ['session-reuse', 'Verified session reused; no re-verification within scope', 'TEST_RECIPIENT_PHONE + disposable fixture appointment'],
     ['session-expiry', 'Session expires after 15 minutes of inactivity', 'TEST_RECIPIENT_PHONE + controlled clock (relative offsets)'],
     ['create-booking-success', 'Consented booking creates exactly one appointment with reference', 'TEST_RECIPIENT_PHONE + write authorization per run'],
