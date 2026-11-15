@@ -12,6 +12,7 @@ update public.doctors
        image_url = case slug
          when 'dr-demo-05' then 'https://images.pexels.com/photos/5722163/pexels-photo-5722163.jpeg?auto=compress&cs=tinysrgb&w=1000'
          when 'dr-demo-06' then 'https://images.pexels.com/photos/35914331/pexels-photo-35914331/free-photo-of-confident-female-doctor-in-white-coat.jpeg?auto=compress&cs=tinysrgb&w=1000'
+         when 'dr-demo-09' then 'https://images.pexels.com/photos/19438566/pexels-photo-19438566.jpeg?auto=compress&cs=tinysrgb&w=1000'
          else image_url
        end
  where name_ar like '[DEMO] %'
@@ -55,6 +56,13 @@ update public.feedback_analysis
 update public.clinic_finance_entries
    set description = regexp_replace(description, '^\[DEMO\] ', 'Sample — ')
  where description like '[DEMO] %';
+
+update public.clinic_info
+   set phone = '+20 10 18418390',
+       whatsapp = '201018418390',
+       updated_at = now()
+ where id = 1
+   and (phone = '01558629998' or whatsapp = '201558629998');
 
 update public.appointment_notifications
    set last_reason = 'sample_data_not_sent'
