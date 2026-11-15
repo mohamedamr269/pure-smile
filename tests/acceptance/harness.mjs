@@ -57,6 +57,13 @@ export function loadConfig(env = process.env) {
     testRecipientPhone: env.TEST_RECIPIENT_PHONE || '',
     whatsappWebhookUrl: env.STAGING_WHATSAPP_WEBHOOK_URL || '',
     whatsappWebhookSecret: env.STAGING_WHATSAPP_WEBHOOK_SECRET || '',
+    // OTP retrieval seam (ticket #144): the staging WhatsApp workflow delivers
+    // OTPs through an Evolution API instance. The harness reads the LAST sent
+    // message to the test recipient's JID and extracts the six-digit code.
+    // Values are operator secrets — never commit them.
+    evoApiUrl: (env.EVO_API_URL || '').replace(/\/$/, ''),
+    evoApiKey: env.EVO_API_KEY || '',
+    evoInstance: env.EVO_INSTANCE || '',
     baseUrl: env.ACCEPTANCE_BASE_URL || 'https://pure-smile-clinic-egypt.vercel.app/api/v1',
   };
 }
@@ -129,6 +136,69 @@ export async function chatTurn(cfg, sessionId, chatInput) {
   let body = null;
   try { body = await res.json(); } catch { body = { raw: await res.text().catch(() => '') }; }
   return { status, body, reply: body?.output ?? null };
+}
+
+// ---------------------------------------------------------------------------
+// OTP retrieval seam (ticket #144) — polls the Evolution API instance used by
+// the staging WhatsApp workflow for the most recent message delivered to the
+// controlled test recipient and extracts the six-digit verification code.
+//
+// Requires EVO_API_URL + EVO_API_KEY (+ optional EVO_INSTANCE). Returns null
+// when unconfigured or when no fresh code is found, so callers can BLOCK with
+// a precise reason. Everything returned is already safe to log: only the code
+// digits and a redacted JID are surfaced.
+// ---------------------------------------------------------------------------
+
+export function otpRetrieverConfigured(cfg) {
+  return Boolean(cfg.evoApiUrl && cfg.evoApiKey && cfg.testRecipientPhone);
+}
+
+function phoneToJid(phone) {
+  const digits = String(phone).replace(/\D/g, '');
+  return digits.endsWith('@s.whatsapp.net') ? digits : `${digits}@s.whatsapp.net`;
+}
+
+function extractCodes(text) {
+  return String(text ?? '').match(/(?<!\d)\d{6}(?!\d)/g) ?? [];
+}
+
+// Recursively collect message-shaped objects from any Evolution API response
+// shape (v1/v2 differ: {messages:{records:[]}} vs flat arrays).
+function collectMessages(node, out = []) {
+  if (node == null) return out;
+  if (Array.isArray(node)) { for (const n of node) collectMessages(n, out); return out; }
+  if (typeof node !== 'object') return out;
+  if ('key' in node && ('message' in node || 'msg' in node)) out.push(node);
+  for (const v of Object.values(node)) if (v && typeof v === 'object') collectMessages(v, out);
+  return out;
+}
+
+export async function retrieveLatestOtp(cfg, { lookbackMinutes = 15 } = {}) {
+  if (!otpRetrieverConfigured(cfg)) return null;
+  const jid = phoneToJid(cfg.testRecipientPhone);
+  const url = `${cfg.evoApiUrl}/message/find/${encodeURIComponent(cfg.evoInstance || 'default')}?remoteJid=${encodeURIComponent(jid)}`;
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: { accept: 'application/json', apikey: cfg.evoApiKey },
+  });
+  if (!res.ok) throw new Error(`Evolution API message/find failed: HTTP ${res.status}`);
+  const body = await res.json();
+  const messages = collectMessages(body);
+  const cutoff = Date.now() - lookbackMinutes * 60 * 1000;
+  const candidates = [];
+  for (const m of messages) {
+    const remoteJid = m?.key?.remoteJid ?? m?.key?.remoteJid ?? '';
+    const fromMe = m?.key?.fromMe ?? false;
+    if (fromMe || (remoteJid && remoteJid !== jid)) continue; // only messages TO the test recipient
+    const ts = Number(m?.messageTimestamp ?? 0) * (Number(m?.messageTimestamp) > 1e12 ? 1 : 1000);
+    if (ts && ts < cutoff) continue;
+    const text = m?.message?.conversation ?? m?.message?.extendedTextMessage?.text ??
+      m?.msg?.conversation ?? m?.message?.text ?? '';
+    for (const code of extractCodes(text)) candidates.push({ code, ts: ts || Date.now() });
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.ts - a.ts);
+  return candidates[0].code;
 }
 
 // ---------------------------------------------------------------------------

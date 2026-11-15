@@ -12,7 +12,7 @@
 // isolated by runId and per-case sessionIds, so running twice is safe and
 // never corrupts prior evidence.
 
-import { loadConfig, EvidenceStore, snapshotCatalog, correlateExecutions, fetchExecutionTrace, classify } from './harness.mjs';
+import { loadConfig, EvidenceStore, snapshotCatalog, correlateExecutions, fetchExecutionTrace, classify, retrieveLatestOtp, otpRetrieverConfigured } from './harness.mjs';
 import { CASES } from './cases.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -58,6 +58,11 @@ for (const c of selected) {
     };
   }
   const ctx = { cfg, sessionId, snapshot: null, chat: chatFn, redact: (x) => x };
+  // OTP retrieval seam (ticket #144): available to cases when the operator
+  // secrets are present. Cases self-BLOCK when the seam is missing.
+  ctx.otpCode = otpRetrieverConfigured(cfg)
+    ? () => retrieveLatestOtp(cfg)
+    : null;
 
   let record;
   try {
