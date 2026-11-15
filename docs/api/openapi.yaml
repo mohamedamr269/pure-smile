@@ -669,8 +669,14 @@ paths:
       tags: [staff-appointments]
       operationId: createStaffAppointment
       summary: Create an appointment for a selected patient
-      description: The database verifies staff access, service eligibility, schedule and exceptions, the booking horizon, doctor conflicts, and patient overlap atomically. A patient record must be selected explicitly.
+      description: The database verifies staff access, service eligibility, schedule and exceptions, the booking horizon, doctor conflicts, and patient overlap atomically. A patient record must be selected explicitly. Staff copilot drafts also send an accepted price quote and Idempotency-Key; those fields are revalidated and successful retries replay the same appointment.
       security: [{ StaffBearer: [], anonKey: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Required when quote_confirmed is true. Reusing the key with the same payload replays the successful appointment; a different payload is rejected.
+          schema: { type: string, minLength: 16, maxLength: 200, pattern: '^[A-Za-z0-9._~-]+$' }
       requestBody:
         required: true
         content:
@@ -686,7 +692,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409':
-          description: Appointment or patient overlap conflict.
+          description: Appointment or patient overlap conflict, or the current price differs from the reviewed quote. price_changed includes the current quote and never creates the appointment.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/StaffApiError' }
@@ -2307,6 +2313,8 @@ components:
         full_name: { type: [string, 'null'], minLength: 2, maxLength: 200 }
         phone: { type: [string, 'null'], minLength: 10, maxLength: 32, pattern: '^\+?[0-9][0-9\s().-]*$' }
         email: { type: [string, 'null'], maxLength: 200, format: email }
+        quote_confirmed: { type: boolean, const: true, description: Set true when staff reviewed a server quote; requires expected_total_price_egp and Idempotency-Key. }
+        expected_total_price_egp: { type: [number, 'null'], minimum: 0, description: Exact server quote accepted in the review draft; null means at least one selected service is unpriced. }
     StaffAppointmentCreatedResponse:
       type: object
       required: [data]
@@ -2321,6 +2329,7 @@ components:
               properties:
                 id: { type: string, format: uuid }
                 booking_reference: { type: string }
+                total_price_egp: { type: [number, 'null'] }
     StaffAppointmentRescheduleRequest:
       type: object
       additionalProperties: false

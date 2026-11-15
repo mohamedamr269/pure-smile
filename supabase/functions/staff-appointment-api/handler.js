@@ -29,7 +29,7 @@ const APPOINTMENT_FIELDS = [
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, PATCH, OPTIONS',
-  'access-control-allow-headers': 'authorization, apikey, content-type',
+  'access-control-allow-headers': 'authorization, apikey, content-type, idempotency-key',
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
 };
@@ -55,6 +55,11 @@ const VERDICT_STATUSES = {
   invalid_name: 422,
   invalid_phone: 422,
   invalid_email: 422,
+  price_changed: 409,
+  idempotency_key_reuse: 409,
+  invalid_idempotency_key: 400,
+  invalid_price_quote: 400,
+  price_confirmation_required: 400,
 };
 
 class ApiError extends Error {
@@ -280,8 +285,26 @@ export function makeHandler(deps = {}) {
 
         if (req.method === 'POST') {
           const body = await readBody(req);
-          const allowed = ['patient_id', 'patient_record_id', 'doctor', 'services', 'service', 'start', 'full_name', 'phone', 'email'];
+          const allowed = ['patient_id', 'patient_record_id', 'doctor', 'services', 'service', 'start', 'full_name', 'phone', 'email', 'quote_confirmed', 'expected_total_price_egp'];
           if (Object.keys(body).some((k) => !allowed.includes(k))) throw new ApiError('unknown_field', 400);
+
+          const hasQuote = Object.hasOwn(body, 'quote_confirmed') || Object.hasOwn(body, 'expected_total_price_egp');
+          let idempotencyKey = null;
+          if (hasQuote) {
+            if (body.quote_confirmed !== true
+                || !Object.hasOwn(body, 'expected_total_price_egp')
+                || (body.expected_total_price_egp !== null
+                  && (typeof body.expected_total_price_egp !== 'number'
+                    || !Number.isFinite(body.expected_total_price_egp)
+                    || body.expected_total_price_egp < 0))) {
+              throw new ApiError('invalid_price_quote', 400);
+            }
+            idempotencyKey = req.headers.get('idempotency-key')?.trim() ?? '';
+            if (idempotencyKey.length < 16 || idempotencyKey.length > 200
+                || !/^[A-Za-z0-9._~-]+$/.test(idempotencyKey)) {
+              throw new ApiError('invalid_idempotency_key', 400);
+            }
+          }
 
           const patientId = body.patient_id ?? body.patient_record_id;
           if (!patientId || typeof patientId !== 'string' || !UUID.test(patientId)) {
@@ -336,7 +359,15 @@ export function makeHandler(deps = {}) {
             email = body.email.trim();
           }
 
-          const result = await rpc('staff_create_appointment', {
+          const result = await rpc(hasQuote ? 'staff_create_appointment_with_quote' : 'staff_create_appointment', hasQuote ? {
+            p_idempotency_key: idempotencyKey,
+            p_doctor: body.doctor.trim(),
+            p_services: services,
+            p_start: body.start,
+            p_patient_record_id: patientId,
+            p_expected_total_price_egp: body.expected_total_price_egp,
+            p_quote_confirmed: true,
+          } : {
             p_doctor: body.doctor.trim(),
             p_services: services,
             p_start: body.start,
@@ -345,15 +376,20 @@ export function makeHandler(deps = {}) {
             p_phone: phone,
             p_email: email,
           }, token);
+          if (result?.ok !== true && result?.code === 'price_changed') {
+            return send({ error: { code: 'price_changed', quote: result.quote ?? null } }, 409);
+          }
           verdict(result);
-          dispatchBookingWebhook(result.id, token);
+          if (result.replayed !== true) dispatchBookingWebhook(result.id, token);
 
           return send({
             data: {
               appointment: {
                 id: result.id,
                 booking_reference: result.booking_reference,
+                ...(Object.hasOwn(result, 'total_price_egp') ? { total_price_egp: result.total_price_egp } : {}),
               },
+              ...(result.replayed === true ? { replayed: true } : {}),
             },
           }, 201);
         }
