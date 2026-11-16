@@ -42,6 +42,13 @@ and settled decisions below; the glossary holds the complete term list.
   #132,
   [ADR-0009](docs/adr/0009-phone-verification-self-service-recovery.md));
   recovery only â booking creation stays verification-free.
+- **Public chat voice** â€” the visitor chat starts an ElevenLabs conversation
+  in the existing chat panel. `chat-voice-session` reads a separate
+  `ELEVENLABS_CHAT_API_KEY` and `ELEVENLABS_CHAT_AGENT_ID` from Supabase,
+  enforces exact allowed origins and bounded server-side rate limits, and
+  returns only a short-lived signed URL. The API key is never sent to the
+  browser; these secrets remain separate from the staff copilot credentials.
+  Voice transcripts render in the chat, and closing the panel ends the session.
 - **Patient record** â€” a staff-only record containing a patient's booking
   contact details (name, phone, email) and optional demographics (date of
   birth, gender), accompanied by append-only administrative notes and contact
@@ -461,9 +468,11 @@ and settled decisions below; the glossary holds the complete term list.
   self-service, patient records, staff actions; bilingual code-to-message map.
 - `src/lib/bookingFlow.ts` â€” pure orchestration of the final booking step
   (confirmed outcome surfaces before the optional webhook event resolves).
-- `src/lib/voiceCall.ts` — the chat's link-based ElevenLabs voice-call
-  seam (issue #135): exact Milo Talk To URL, activation-only new-tab open,
-  bilingual entry copy.
+- `src/lib/voiceCall.ts` — bilingual copy for the chat's in-panel ElevenLabs
+  voice choice; session management stays in `src/components/ChatWidget.tsx`.
+- `supabase/functions/chat-voice-session/` — origin-checked and rate-limited
+  signed-session endpoint for the public visitor chat; its API key stays in
+  Supabase Edge Function secrets.
 - `src/pages/Booking.tsx`, `src/pages/AppointmentSelfService.tsx` â€” patient
   flows; `src/pages/Staff.tsx` â€” staff scheduling panel (role-aware:
   receptionists render the shared appointment & patient workflow, administrators
