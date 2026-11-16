@@ -82,6 +82,22 @@ and settled decisions below; the glossary holds the complete term list.
   unbookable), zero is a configured value (free price, no buffer), and an
   eligibility pair shows its effective price as override, inherited, or unset.
 
+- **Issue #186 (copilot administrator schedule)** - the copilot may read a
+  doctor's recurring weekly hours and dated schedule exceptions and prepare
+  editable drafts (weekly-hours window add/remove, dated closure/leave or
+  adjusted-hours exception set/remove), but never writes; the administrator
+  confirms in the page and each write re-runs the existing
+  `admin_add_weekly_hours`, `admin_delete_weekly_hours`,
+  `admin_set_schedule_exception`, and `admin_delete_schedule_exception`
+  SECURITY DEFINER RPCs, which recheck `is_clinic_administrator()`,
+  revalidate time ranges, overlaps, exception rules, and doctor identity
+  server-side, and append `clinic_admin_audit` rows attributed to the
+  confirming administrator. Weekly drafts anchor to the searched snapshot so
+  a removal reviews the exact stored window (weekday 0 = Sunday, strict
+  Cairo-local HH:MM), a closure takes no time window while adjusted hours
+  require `ends` after `starts`, and exception reasons stay within 500
+  characters.
+
 - **Issue #85 (doctor-specific service pricing)** â€” services gain an
   administrator-configured **base EGP price** (`services.price_egp`) and
   doctor/service pairs an optional **override**

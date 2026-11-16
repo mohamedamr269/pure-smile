@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Conversation, type Conversation as ElevenConversation } from '@elevenlabs/client';
-import { Loader2, ListChecks, MessageCircle, Mic, MicOff, Save, Search, Send, Sparkles, Stethoscope, Tag } from 'lucide-react';
+import { CalendarX, CalendarClock, Loader2, ListChecks, MessageCircle, Mic, MicOff, Save, Search, Send, Sparkles, Stethoscope, Tag } from 'lucide-react';
 import { supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
 import { bilingual, useLanguage } from '../lib/language-context';
 import {
@@ -34,6 +34,16 @@ import {
   type EligibilityItem,
   type ServiceCatalogItem,
 } from '../lib/copilotAdminCatalog';
+import {
+  SCHEDULE_SLUG_PATTERN,
+  SCHEDULE_WEEKDAY_NAMES,
+  mapScheduleExceptionRows,
+  mapWeeklyHoursRows,
+  parseScheduleExceptionDraftParameters,
+  parseWeeklyHoursDraftParameters,
+  type ScheduleExceptionItem,
+  type WeeklyHoursItem,
+} from '../lib/copilotAdminSchedule';
 
 type StaffRole = 'receptionist' | 'administrator';
 type PatientSearchResult = {
@@ -149,6 +159,29 @@ type EligibilityDraft = {
   priceText: string;
 };
 type EligibilitySelection = { doctorSlug: string; eligibility: EligibilityItem };
+type WeeklyHoursSelection = { doctorSlug: string; weeklyHours: WeeklyHoursItem[] };
+type ScheduleExceptionsSelection = { doctorSlug: string; exceptions: ScheduleExceptionItem[] };
+type WeeklyHoursDraft = {
+  id: number;
+  action: 'create' | 'delete';
+  doctorSlug: string;
+  weekday: number;
+  startsText: string;
+  endsText: string;
+  removed: WeeklyHoursItem | null;
+};
+type ScheduleExceptionDraft = {
+  id: number;
+  action: 'set' | 'delete';
+  doctorSlug: string;
+  exceptionDateText: string;
+  kind: 'closed' | 'hours';
+  startsText: string;
+  endsText: string;
+  reasonAr: string;
+  reasonEn: string;
+  replaced: ScheduleExceptionItem | null;
+};
 type Message = { id: number; role: 'user' | 'agent'; text: string };
 
 const STAFF_TABS = new Set([
@@ -377,12 +410,26 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   const [eligibilityDraftBusy, setEligibilityDraftBusy] = useState(false);
   const [eligibilityDraftError, setEligibilityDraftError] = useState('');
   const [eligibilityDraftStatus, setEligibilityDraftStatus] = useState('');
+  const [weeklyHoursSelection, setWeeklyHoursSelection] = useState<WeeklyHoursSelection | null>(null);
+  const [weeklyHoursDraft, setWeeklyHoursDraft] = useState<WeeklyHoursDraft | null>(null);
+  const [weeklyHoursDraftBusy, setWeeklyHoursDraftBusy] = useState(false);
+  const [weeklyHoursDraftError, setWeeklyHoursDraftError] = useState('');
+  const [weeklyHoursDraftStatus, setWeeklyHoursDraftStatus] = useState('');
+  const [scheduleExceptionSelection, setScheduleExceptionSelection] = useState<ScheduleExceptionsSelection | null>(null);
+  const [scheduleExceptionDraft, setScheduleExceptionDraft] = useState<ScheduleExceptionDraft | null>(null);
+  const [scheduleExceptionDraftBusy, setScheduleExceptionDraftBusy] = useState(false);
+  const [scheduleExceptionDraftError, setScheduleExceptionDraftError] = useState('');
+  const [scheduleExceptionDraftStatus, setScheduleExceptionDraftStatus] = useState('');
   const selectedDoctorRef = useRef<DoctorCatalogItem | null>(null);
   const selectedServiceRef = useRef<ServiceCatalogItem | null>(null);
   const selectedEligibilityRef = useRef<EligibilitySelection | null>(null);
+  const selectedWeeklyHoursRef = useRef<WeeklyHoursSelection | null>(null);
+  const selectedScheduleExceptionRef = useRef<ScheduleExceptionsSelection | null>(null);
   const lastDoctorSearchRef = useRef<string | null>(null);
   const lastServiceSearchRef = useRef<string | null>(null);
   const lastEligibilitySearchRef = useRef<string | null>(null);
+  const lastWeeklyHoursSearchRef = useRef<string | null>(null);
+  const lastScheduleExceptionSearchRef = useRef<string | null>(null);
   const draftId = useRef(0);
   const messageId = useRef(0);
 
@@ -1104,6 +1151,17 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
     select_doctor_first: ['اختر طبيبًا من نتائج البحث أولًا.', 'Select a doctor from the search results first.'],
     select_service_first: ['اختر خدمة من نتائج البحث أولًا.', 'Select a service from the search results first.'],
     select_eligibility_first: ['اختر زوج الطبيب والخدمة أولًا.', 'Select the doctor/service pair first.'],
+    invalid_weekday: ['اليوم يجب أن يكون رقمًا من 0 (الأحد) إلى 6 (السبت).', 'The weekday must be a number from 0 (Sunday) through 6 (Saturday).'],
+    invalid_time: ['الأوقات يجب أن تكون بصيغة ساعة:دقيقة مثل 09:30.', 'Times must be in hour:minute format such as 09:30.'],
+    invalid_window: ['نهاية الفترة يجب أن تكون بعد بدايتها (وإغلاق اليوم لا يقبل فترة زمنية).', 'The end time must be after the start time (and a full-day closure takes no window).'],
+    invalid_date: ['التاريخ يجب أن يكون بصيغة سنة-شهر-يوم مثل 2026-12-25.', 'The date must be in year-month-day format such as 2026-12-25.'],
+    invalid_kind: ['نوع الاستثناء يجب أن يكون إغلاقًا كامل اليوم أو ساعات معدلة.', 'The exception kind must be a full-day closure or adjusted hours.'],
+    invalid_reason: ['سبب الاستثناء أطول من المسموح (500 حرف).', 'The exception reason exceeds the 500-character limit.'],
+    invalid_id: ['لم يُعثر على هذه الفترة في نتائج البحث؛ ابحث عن الطبيب وحاول مرة أخرى.', 'That window was not found in the search results; search the doctor and retry.'],
+    overlapping_window: ['الفترة تتعارض مع فترة أخرى لنفس الطبيب في اليوم نفسه.', 'This window overlaps another window for the same doctor on that day.'],
+    select_weekly_hours_first: ['ابحث عن ساعات هذا الطبيب الأسبوعية أولًا ثم أعد المحاولة.', "Search this doctor's weekly hours first, then retry."],
+    unsupported_weekly_hours_field: ['أحد حقول الساعات الأسبوعية غير مسموح به.', 'One of the weekly-hours fields is not allowed.'],
+    unsupported_schedule_exception_field: ['أحد حقول استثناء الجدولة غير مسموح به.', 'One of the schedule-exception fields is not allowed.'],
     admin_access_required: ['هذه العملية مخصصة لمدير العيادة بعد تسجيل الدخول.', 'This action requires a signed-in clinic administrator.'],
   };
   const catalogErrorText = (code: string) => {
@@ -1502,6 +1560,266 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
     }
   };
 
+  // ---------------------------------------------------------------------
+  // Administrator schedule tools (issue #186): weekly hours + exceptions.
+  // ---------------------------------------------------------------------
+
+  const doctorDisplayName = (slug: string): string | null => {
+    if (selectedDoctorRef.current?.slug === slug) return selectedDoctorRef.current.name_en;
+    return doctorMatches.find((doctor) => doctor.slug === slug)?.name_en ?? null;
+  };
+
+  const searchAdminWeeklyHours = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    if (Object.keys(parameters).some((key) => key !== 'doctor_slug')) throw new Error('unsupported_weekly_hours_field');
+    const slug = typeof parameters.doctor_slug === 'string' ? parameters.doctor_slug.trim() : '';
+    if (!SCHEDULE_SLUG_PATTERN.test(slug) || slug.length > 120) throw new Error('invalid_slug');
+    const result = await adminCatalogRpc('admin_list_weekly_hours', { p_doctor: slug });
+    if (!result.ok) throw new Error(typeof result.code === 'string' ? result.code : 'catalog_unavailable');
+    const selection: WeeklyHoursSelection = {
+      doctorSlug: slug,
+      weeklyHours: mapWeeklyHoursRows(Array.isArray(result.weekly_hours) ? result.weekly_hours : []),
+    };
+    lastWeeklyHoursSearchRef.current = slug;
+    setWeeklyHoursSelection(selection);
+    selectedWeeklyHoursRef.current = selection;
+    return JSON.stringify({
+      doctor: slug,
+      doctor_name_en: doctorDisplayName(slug),
+      weekly_hours: selection.weeklyHours,
+      weekday_note: 'weekday 0 is Sunday through 6 Saturday; times are Cairo-local HH:MM.',
+      note: 'Administrator-only read. Use prepare_weekly_hours_draft to prepare an add or remove draft; nothing saves until the administrator confirms in the page.',
+    });
+  };
+
+  const prepareWeeklyHoursDraft = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    const parsed = parseWeeklyHoursDraftParameters(parameters, selectedWeeklyHoursRef.current);
+    if (!parsed.ok) throw new Error(parsed.code);
+    const spec = parsed.value;
+    const nextDraft: WeeklyHoursDraft = spec.action === 'create'
+      ? {
+          id: ++draftId.current,
+          action: 'create',
+          doctorSlug: spec.doctorSlug,
+          weekday: spec.weekday,
+          startsText: spec.startsAtLocal,
+          endsText: spec.endsAtLocal,
+          removed: null,
+        }
+      : {
+          id: ++draftId.current,
+          action: 'delete',
+          doctorSlug: spec.doctorSlug,
+          weekday: spec.weeklyHours.weekday,
+          startsText: spec.weeklyHours.starts_at_local,
+          endsText: spec.weeklyHours.ends_at_local,
+          removed: spec.weeklyHours,
+        };
+    setWeeklyHoursDraft(nextDraft);
+    setWeeklyHoursDraftError('');
+    setWeeklyHoursDraftStatus('');
+    return JSON.stringify({
+      status: 'draft_prepared',
+      action: spec.action,
+      doctor: { slug: spec.doctorSlug, name_en: doctorDisplayName(spec.doctorSlug) },
+      proposed_values: spec.action === 'create'
+        ? { weekday: spec.weekday, starts_at_local: spec.startsAtLocal, ends_at_local: spec.endsAtLocal }
+        : { weekday: spec.weeklyHours.weekday, starts_at_local: spec.weeklyHours.starts_at_local, ends_at_local: spec.weeklyHours.ends_at_local, weekly_hours_id: spec.weeklyHours.id },
+      saved: false,
+      requires_explicit_staff_confirmation_in_the_page: true,
+    });
+  };
+
+  const discardWeeklyHoursDraft = () => {
+    setWeeklyHoursDraft(null);
+    setWeeklyHoursDraftError('');
+    setWeeklyHoursDraftStatus(copy('تم تجاهل مسودة الساعات دون حفظ أي تغيير.', 'Weekly-hours draft discarded without saving changes.'));
+  };
+
+  const confirmWeeklyHoursDraft = async () => {
+    if (!weeklyHoursDraft || weeklyHoursDraftBusy) return;
+    setWeeklyHoursDraftBusy(true);
+    setWeeklyHoursDraftError('');
+    setWeeklyHoursDraftStatus('');
+    try {
+      const parsed = parseWeeklyHoursDraftParameters(
+        weeklyHoursDraft.action === 'create'
+          ? {
+              action: 'create',
+              doctor_slug: weeklyHoursDraft.doctorSlug,
+              weekday: weeklyHoursDraft.weekday,
+              starts_at_local: weeklyHoursDraft.startsText.trim(),
+              ends_at_local: weeklyHoursDraft.endsText.trim(),
+            }
+          : {
+              action: 'delete',
+              doctor_slug: weeklyHoursDraft.doctorSlug,
+              weekly_hours_id: weeklyHoursDraft.removed?.id ?? '',
+            },
+        selectedWeeklyHoursRef.current,
+      );
+      if (!parsed.ok) throw new Error(parsed.code);
+      const spec = parsed.value;
+      const result = spec.action === 'create'
+        ? await adminCatalogRpc('admin_add_weekly_hours', {
+            p_doctor: spec.doctorSlug,
+            p_patch: { weekday: spec.weekday, starts_at_local: spec.startsAtLocal, ends_at_local: spec.endsAtLocal },
+          })
+        : await adminCatalogRpc('admin_delete_weekly_hours', {
+            p_doctor: spec.doctorSlug,
+            p_id: spec.weeklyHours.id,
+          });
+      if (!result.ok) throw new Error(typeof result.code === 'string' ? result.code : 'catalog_unavailable');
+      setWeeklyHoursDraft(null);
+      setWeeklyHoursDraftStatus(spec.action === 'create'
+        ? copy(`تمت إضافة فترة العمل ${spec.startsAtLocal}–${spec.endsAtLocal} بعد تأكيدك.`, `The ${spec.startsAtLocal}–${spec.endsAtLocal} window was added after your confirmation.`)
+        : copy(`تم حذف فترة العمل بعد تأكيدك.`, 'The recurring window was removed after your confirmation.'));
+      if (lastWeeklyHoursSearchRef.current !== null) {
+        const refreshed = await adminCatalogRpc('admin_list_weekly_hours', { p_doctor: spec.doctorSlug });
+        if (refreshed.ok) {
+          const selection: WeeklyHoursSelection = {
+            doctorSlug: spec.doctorSlug,
+            weeklyHours: mapWeeklyHoursRows(Array.isArray(refreshed.weekly_hours) ? refreshed.weekly_hours : []),
+          };
+          setWeeklyHoursSelection(selection);
+          selectedWeeklyHoursRef.current = selection;
+        }
+      }
+    } catch (error) {
+      setWeeklyHoursDraftError(catalogErrorText(error instanceof Error ? error.message : 'catalog_unavailable'));
+    } finally {
+      setWeeklyHoursDraftBusy(false);
+    }
+  };
+
+  const searchAdminScheduleExceptions = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    if (Object.keys(parameters).some((key) => key !== 'doctor_slug')) throw new Error('unsupported_schedule_exception_field');
+    const slug = typeof parameters.doctor_slug === 'string' ? parameters.doctor_slug.trim() : '';
+    if (!SCHEDULE_SLUG_PATTERN.test(slug) || slug.length > 120) throw new Error('invalid_slug');
+    const result = await adminCatalogRpc('admin_list_schedule_exceptions', { p_doctor: slug });
+    if (!result.ok) throw new Error(typeof result.code === 'string' ? result.code : 'catalog_unavailable');
+    const selection: ScheduleExceptionsSelection = {
+      doctorSlug: slug,
+      exceptions: mapScheduleExceptionRows(Array.isArray(result.exceptions) ? result.exceptions : []),
+    };
+    lastScheduleExceptionSearchRef.current = slug;
+    setScheduleExceptionSelection(selection);
+    selectedScheduleExceptionRef.current = selection;
+    return JSON.stringify({
+      doctor: slug,
+      doctor_name_en: doctorDisplayName(slug),
+      exceptions: selection.exceptions,
+      note: 'Administrator-only read, newest first. Use prepare_schedule_exception_draft to prepare a closure/adjusted-hours draft or a deletion; nothing saves until the administrator confirms in the page.',
+    });
+  };
+
+  const prepareScheduleExceptionDraft = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    const parsed = parseScheduleExceptionDraftParameters(parameters);
+    if (!parsed.ok) throw new Error(parsed.code);
+    const spec = parsed.value;
+    const replaced = spec.action === 'set'
+      ? selectedScheduleExceptionRef.current?.exceptions.find((row) => row.exception_date === spec.exceptionDate) ?? null
+      : selectedScheduleExceptionRef.current?.exceptions.find((row) => row.exception_date === spec.exceptionDate) ?? null;
+    const nextDraft: ScheduleExceptionDraft = {
+      id: ++draftId.current,
+      action: spec.action,
+      doctorSlug: spec.doctorSlug,
+      exceptionDateText: spec.exceptionDate,
+      kind: spec.action === 'set' ? spec.kind : 'closed',
+      startsText: spec.action === 'set' ? spec.startsAtLocal ?? '' : '',
+      endsText: spec.action === 'set' ? spec.endsAtLocal ?? '' : '',
+      reasonAr: spec.action === 'set' ? spec.reasonAr : replaced?.reason_ar ?? '',
+      reasonEn: spec.action === 'set' ? spec.reasonEn : replaced?.reason_en ?? '',
+      replaced,
+    };
+    setScheduleExceptionDraft(nextDraft);
+    setScheduleExceptionDraftError('');
+    setScheduleExceptionDraftStatus('');
+    return JSON.stringify({
+      status: 'draft_prepared',
+      action: spec.action,
+      doctor: { slug: spec.doctorSlug, name_en: doctorDisplayName(spec.doctorSlug) },
+      exception_date: spec.exceptionDate,
+      proposed_values: spec.action === 'set'
+        ? { kind: spec.kind, starts_at_local: spec.startsAtLocal, ends_at_local: spec.endsAtLocal, reason_ar: spec.reasonAr, reason_en: spec.reasonEn }
+        : { exception_date: spec.exceptionDate },
+      replaces_existing: replaced !== null,
+      saved: false,
+      requires_explicit_staff_confirmation_in_the_page: true,
+    });
+  };
+
+  const discardScheduleExceptionDraft = () => {
+    setScheduleExceptionDraft(null);
+    setScheduleExceptionDraftError('');
+    setScheduleExceptionDraftStatus(copy('تم تجاهل مسودة الاستثناء دون حفظ أي تغيير.', 'Schedule-exception draft discarded without saving changes.'));
+  };
+
+  const confirmScheduleExceptionDraft = async () => {
+    if (!scheduleExceptionDraft || scheduleExceptionDraftBusy) return;
+    setScheduleExceptionDraftBusy(true);
+    setScheduleExceptionDraftError('');
+    setScheduleExceptionDraftStatus('');
+    try {
+      const parsed = parseScheduleExceptionDraftParameters(
+        scheduleExceptionDraft.action === 'set'
+          ? {
+              action: 'set',
+              doctor_slug: scheduleExceptionDraft.doctorSlug,
+              exception_date: scheduleExceptionDraft.exceptionDateText.trim(),
+              kind: scheduleExceptionDraft.kind,
+              ...(scheduleExceptionDraft.kind === 'hours'
+                ? { starts_at_local: scheduleExceptionDraft.startsText.trim(), ends_at_local: scheduleExceptionDraft.endsText.trim() }
+                : {}),
+              reason_ar: scheduleExceptionDraft.reasonAr,
+              reason_en: scheduleExceptionDraft.reasonEn,
+            }
+          : {
+              action: 'delete',
+              doctor_slug: scheduleExceptionDraft.doctorSlug,
+              exception_date: scheduleExceptionDraft.exceptionDateText.trim(),
+            },
+      );
+      if (!parsed.ok) throw new Error(parsed.code);
+      const spec = parsed.value;
+      const result = spec.action === 'set'
+        ? await adminCatalogRpc('admin_set_schedule_exception', {
+            p_doctor: spec.doctorSlug,
+            p_date: spec.exceptionDate,
+            p_patch: spec.kind === 'hours'
+              ? { kind: spec.kind, starts_at_local: spec.startsAtLocal, ends_at_local: spec.endsAtLocal, reason_ar: spec.reasonAr, reason_en: spec.reasonEn }
+              : { kind: spec.kind, reason_ar: spec.reasonAr, reason_en: spec.reasonEn },
+          })
+        : await adminCatalogRpc('admin_delete_schedule_exception', {
+            p_doctor: spec.doctorSlug,
+            p_date: spec.exceptionDate,
+          });
+      if (!result.ok) throw new Error(typeof result.code === 'string' ? result.code : 'catalog_unavailable');
+      setScheduleExceptionDraft(null);
+      setScheduleExceptionDraftStatus(spec.action === 'set'
+        ? copy(`تم حفظ استثناء ${spec.exceptionDate} للطبيب ${spec.doctorSlug} بعد تأكيدك.`, `The ${spec.exceptionDate} exception for doctor ${spec.doctorSlug} was saved after your confirmation.`)
+        : copy(`تم حذف استثناء ${spec.exceptionDate} للطبيب ${spec.doctorSlug} بعد تأكيدك.`, `The ${spec.exceptionDate} exception for doctor ${spec.doctorSlug} was removed after your confirmation.`));
+      if (lastScheduleExceptionSearchRef.current !== null) {
+        const refreshed = await adminCatalogRpc('admin_list_schedule_exceptions', { p_doctor: spec.doctorSlug });
+        if (refreshed.ok) {
+          const selection: ScheduleExceptionsSelection = {
+            doctorSlug: spec.doctorSlug,
+            exceptions: mapScheduleExceptionRows(Array.isArray(refreshed.exceptions) ? refreshed.exceptions : []),
+          };
+          setScheduleExceptionSelection(selection);
+          selectedScheduleExceptionRef.current = selection;
+        }
+      }
+    } catch (error) {
+      setScheduleExceptionDraftError(catalogErrorText(error instanceof Error ? error.message : 'catalog_unavailable'));
+    } finally {
+      setScheduleExceptionDraftBusy(false);
+    }
+  };
+
   const stopConversation = useCallback(async () => {
     const conversation = conversationRef.current;
     conversationRef.current = null;
@@ -1575,6 +1893,10 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
           prepare_service_draft: async (parameters: Record<string, unknown>) => prepareServiceDraft(parameters),
           search_doctor_service_eligibility: async (parameters: Record<string, unknown>) => searchDoctorServiceEligibility(parameters),
           prepare_doctor_service_draft: async (parameters: Record<string, unknown>) => prepareEligibilityDraft(parameters),
+          search_admin_weekly_hours: async (parameters: Record<string, unknown>) => searchAdminWeeklyHours(parameters),
+          prepare_weekly_hours_draft: async (parameters: Record<string, unknown>) => prepareWeeklyHoursDraft(parameters),
+          search_admin_schedule_exceptions: async (parameters: Record<string, unknown>) => searchAdminScheduleExceptions(parameters),
+          prepare_schedule_exception_draft: async (parameters: Record<string, unknown>) => prepareScheduleExceptionDraft(parameters),
         },
         onConnect: () => {
           setConnected(true);
@@ -1652,7 +1974,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
           {!connected && <p className="text-xs text-neutral-500">{copy('يتطلب بدء المساعد السماح باستخدام الميكروفون. الجلسة الصوتية خاصة بحساب الموظف الحالي.', 'Starting the assistant requests microphone access. The voice session is issued for the signed-in staff account.')}</p>}
           {errorMessage && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{errorMessage}</p>}
           <div className="max-h-64 space-y-2 overflow-y-auto rounded-xl bg-neutral-50 p-3" aria-live="polite">
-            {messages.length === 0 && <p className="text-sm text-neutral-500">{copy('يمكنك البحث عن سجل مريض أو طلبات قائمة الانتظار، وتجهيز مسودة تغيير، ومراجعة ملخص الملاحظات أو لوحة الاستقبال. يمكن لمدير العيادة أيضًا تجهيز مسودات الأطباء والخدمات وأسعار الأهلية. لا يُحفظ أي تغيير قبل تأكيدك من داخل الصفحة.', 'Search patient records or waitlist requests, prepare a change draft, and review feedback or reception summaries. Administrators can also prepare doctor, service, and eligibility price drafts. Changes are not saved until you confirm them here.')}</p>}
+            {messages.length === 0 && <p className="text-sm text-neutral-500">{copy('يمكنك البحث عن سجل مريض أو طلبات قائمة الانتظار، وتجهيز مسودة تغيير، ومراجعة ملخص الملاحظات أو لوحة الاستقبال. يمكن لمدير العيادة أيضًا تجهيز مسودات الأطباء والخدمات وأسعار الأهلية. لا يُحفظ أي تغيير قبل تأكيدك من داخل الصفحة.', 'Search patient records or waitlist requests, prepare a change draft, and review feedback or reception summaries. Administrators can also prepare doctor, service, eligibility price, and schedule drafts. Changes are not saved until you confirm them here.')}</p>}
             {messages.map((message) => <p key={message.id} className={`max-w-[90%] rounded-xl px-3 py-2 text-sm ${message.role === 'user' ? 'ms-auto bg-primary-100 text-primary-950' : 'me-auto bg-white text-neutral-800 shadow-sm'}`}>{message.text}</p>)}
           </div>
           <form className="flex gap-2" onSubmit={submitMessage}>
@@ -2008,6 +2330,137 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
               <button type="button" className="btn-primary text-sm" onClick={() => void confirmEligibilityDraft()} disabled={eligibilityDraftBusy}>
                 {eligibilityDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                 {eligibilityDraft.action === 'create' ? copy('تأكيد إتاحة الخدمة', 'Confirm eligibility') : copy('تأكيد تحديث السعر', 'Confirm price update')}
+              </button>
+            </section>
+          )}
+          {weeklyHoursSelection && weeklyHoursSelection.weeklyHours.length > 0 && (
+            <div className="rounded-xl border border-neutral-200 p-3" data-testid="staff-copilot-weekly-hours-matches">
+              <h4 className="mb-2 flex items-center gap-2 text-sm font-semibold text-neutral-800"><CalendarClock className="h-4 w-4" />{copy('ساعات العمل الأسبوعية', 'Recurring weekly hours')} — <span className="text-xs text-neutral-500">{weeklyHoursSelection.doctorSlug}</span></h4>
+              <ul className="space-y-2">
+                {weeklyHoursSelection.weeklyHours.map((row) => {
+                  const weekdayNames = SCHEDULE_WEEKDAY_NAMES[row.weekday] ?? ['', ''];
+                  return (
+                    <li key={row.id} className="rounded-lg bg-neutral-50 px-3 py-2 text-sm">
+                      <strong>{copy(weekdayNames[0], weekdayNames[1])}</strong>
+                      <span className="ms-2 text-neutral-600">{row.starts_at_local} – {row.ends_at_local}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+          {weeklyHoursDraftStatus && <p role="status" className="text-sm text-emerald-700">{weeklyHoursDraftStatus}</p>}
+          {weeklyHoursDraftError && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{weeklyHoursDraftError}</p>}
+          {weeklyHoursDraft && (
+            <section className="rounded-xl border border-primary-200 bg-primary-50/40 p-4 space-y-3" aria-label={copy('مسودة الساعات الأسبوعية', 'Weekly-hours draft')} data-testid="staff-copilot-weekly-hours-draft">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 className="font-semibold text-sm">{weeklyHoursDraft.action === 'create' ? copy('مسودة إضافة فترة عمل', 'New recurring window draft') : copy('مسودة حذف فترة عمل', 'Remove recurring window draft')}</h4>
+                  <p className="text-xs text-neutral-600">{copy('لم يُحفظ أي تغيير بعد. راجع اليوم والأوقات وأكد الحفظ.', 'Nothing has been saved yet. Review the day and times and confirm to save.')}</p>
+                </div>
+                <button type="button" className="btn-outline py-1.5 px-2 text-xs" onClick={discardWeeklyHoursDraft}>{copy('تجاهل المسودة', 'Discard draft')}</button>
+              </div>
+              <p className="text-sm text-neutral-700">{copy('الطبيب', 'Doctor')}: <strong>{weeklyHoursDraft.doctorSlug}</strong></p>
+              {weeklyHoursDraft.action === 'create' ? (
+                <div className="grid sm:grid-cols-3 gap-3">
+                  <label className="text-xs text-neutral-600">{copy('اليوم', 'Weekday')}
+                    <select className="input-field mt-1" value={weeklyHoursDraft.weekday} onChange={(event) => setWeeklyHoursDraft((current) => current ? { ...current, weekday: Number(event.target.value) } : current)}>
+                      {SCHEDULE_WEEKDAY_NAMES.map(([nameAr, nameEn], index) => (
+                        <option key={index} value={index}>{copy(nameAr, nameEn)}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="text-xs text-neutral-600">{copy('من (وقت محلي)', 'Starts (local time)')}<input className="input-field mt-1" type="time" value={weeklyHoursDraft.startsText} onChange={(event) => setWeeklyHoursDraft((current) => current ? { ...current, startsText: event.target.value } : current)} /></label>
+                  <label className="text-xs text-neutral-600">{copy('إلى (وقت محلي)', 'Ends (local time)')}<input className="input-field mt-1" type="time" value={weeklyHoursDraft.endsText} onChange={(event) => setWeeklyHoursDraft((current) => current ? { ...current, endsText: event.target.value } : current)} /></label>
+                </div>
+              ) : (
+                weeklyHoursDraft.removed && (
+                  <p className="text-sm text-neutral-700">
+                    {copy('الفترة التي ستُحذف', 'Window to remove')}:
+                    {' '}<strong>{copy(SCHEDULE_WEEKDAY_NAMES[weeklyHoursDraft.removed.weekday]?.[0] ?? '', SCHEDULE_WEEKDAY_NAMES[weeklyHoursDraft.removed.weekday]?.[1] ?? '')}</strong>
+                    {' '}{weeklyHoursDraft.removed.starts_at_local} – {weeklyHoursDraft.removed.ends_at_local}
+                  </p>
+                )
+              )}
+              <button type="button" className="btn-primary text-sm" onClick={() => void confirmWeeklyHoursDraft()} disabled={weeklyHoursDraftBusy}>
+                {weeklyHoursDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                {weeklyHoursDraft.action === 'create' ? copy('تأكيد إضافة الفترة', 'Confirm window') : copy('تأكيد حذف الفترة', 'Confirm window removal')}
+              </button>
+            </section>
+          )}
+          {scheduleExceptionSelection && scheduleExceptionSelection.exceptions.length > 0 && (
+            <div className="rounded-xl border border-neutral-200 p-3" data-testid="staff-copilot-schedule-exception-matches">
+              <h4 className="mb-2 flex items-center gap-2 text-sm font-semibold text-neutral-800"><CalendarX className="h-4 w-4" />{copy('استثناءات الجدولة', 'Schedule exceptions')} — <span className="text-xs text-neutral-500">{scheduleExceptionSelection.doctorSlug}</span></h4>
+              <ul className="space-y-2">
+                {scheduleExceptionSelection.exceptions.map((row) => (
+                  <li key={row.id} className="rounded-lg bg-neutral-50 px-3 py-2 text-sm">
+                    <strong>{row.exception_date}</strong>
+                    <span className="ms-2 text-xs text-neutral-500">{row.kind === 'closed' ? copy('إغلاق كامل اليوم', 'Full-day closure') : copy('ساعات معدلة', 'Adjusted hours')}</span>
+                    <p className="text-neutral-600">
+                      {row.kind === 'hours' ? `${row.starts_at_local} – ${row.ends_at_local} · ` : ''}
+                      {row.reason_en || row.reason_ar || copy('بدون سبب مدوّن', 'No recorded reason')}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {scheduleExceptionDraftStatus && <p role="status" className="text-sm text-emerald-700">{scheduleExceptionDraftStatus}</p>}
+          {scheduleExceptionDraftError && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{scheduleExceptionDraftError}</p>}
+          {scheduleExceptionDraft && (
+            <section className="rounded-xl border border-primary-200 bg-primary-50/40 p-4 space-y-3" aria-label={copy('مسودة استثناء الجدولة', 'Schedule-exception draft')} data-testid="staff-copilot-schedule-exception-draft">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 className="font-semibold text-sm">{scheduleExceptionDraft.action === 'set'
+                    ? (scheduleExceptionDraft.replaced ? copy('مسودة تعديل استثناء', 'Exception update draft') : copy('مسودة إضافة استثناء', 'New exception draft'))
+                    : copy('مسودة حذف استثناء', 'Exception removal draft')}</h4>
+                  <p className="text-xs text-neutral-600">{copy('لم يُحفظ أي تغيير بعد. راجع التاريخ والأوقات والسبب وأكد الحفظ.', 'Nothing has been saved yet. Review the date, times, and reason and confirm to save.')}</p>
+                </div>
+                <button type="button" className="btn-outline py-1.5 px-2 text-xs" onClick={discardScheduleExceptionDraft}>{copy('تجاهل المسودة', 'Discard draft')}</button>
+              </div>
+              <p className="text-sm text-neutral-700">{copy('الطبيب', 'Doctor')}: <strong>{scheduleExceptionDraft.doctorSlug}</strong></p>
+              {scheduleExceptionDraft.action === 'delete' ? (
+                <p className="text-sm text-neutral-700">
+                  {copy('الاستثناء الذي سيُحذف', 'Exception to remove')}: <strong>{scheduleExceptionDraft.exceptionDateText}</strong>
+                  {scheduleExceptionDraft.replaced && (
+                    <span className="ms-2 text-xs text-neutral-500">
+                      {scheduleExceptionDraft.replaced.kind === 'closed' ? copy('إغلاق كامل اليوم', 'Full-day closure') : `${scheduleExceptionDraft.replaced.starts_at_local} – ${scheduleExceptionDraft.replaced.ends_at_local}`}
+                    </span>
+                  )}
+                </p>
+              ) : (
+                <>
+                  {scheduleExceptionDraft.replaced && (
+                    <p className="text-xs text-neutral-600">
+                      {copy('استثناء موجود بنفس التاريخ سيُستبدل', 'An existing exception on this date will be replaced')}: {scheduleExceptionDraft.replaced.kind === 'closed'
+                        ? copy('إغلاق كامل اليوم', 'Full-day closure')
+                        : `${scheduleExceptionDraft.replaced.starts_at_local} – ${scheduleExceptionDraft.replaced.ends_at_local}`}
+                    </p>
+                  )}
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <label className="text-xs text-neutral-600">{copy('التاريخ', 'Date')}<input className="input-field mt-1" type="date" value={scheduleExceptionDraft.exceptionDateText} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, exceptionDateText: event.target.value } : current)} /></label>
+                    <label className="text-xs text-neutral-600">{copy('النوع', 'Kind')}
+                      <select className="input-field mt-1" value={scheduleExceptionDraft.kind} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, kind: event.target.value as 'closed' | 'hours' } : current)}>
+                        <option value="closed">{copy('إغلاق كامل اليوم (عطلة/مرض)', 'Full-day closure (leave/sick)')}</option>
+                        <option value="hours">{copy('ساعات معدلة', 'Adjusted hours')}</option>
+                      </select>
+                    </label>
+                    {scheduleExceptionDraft.kind === 'hours' && (
+                      <>
+                        <label className="text-xs text-neutral-600">{copy('من (وقت محلي)', 'Starts (local time)')}<input className="input-field mt-1" type="time" value={scheduleExceptionDraft.startsText} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, startsText: event.target.value } : current)} /></label>
+                        <label className="text-xs text-neutral-600">{copy('إلى (وقت محلي)', 'Ends (local time)')}<input className="input-field mt-1" type="time" value={scheduleExceptionDraft.endsText} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, endsText: event.target.value } : current)} /></label>
+                      </>
+                    )}
+                  </div>
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <label className="text-xs text-neutral-600">{copy('السبب بالعربية (حتى 500 حرف)', 'Arabic reason (up to 500 chars)')}<input className="input-field mt-1" maxLength={500} value={scheduleExceptionDraft.reasonAr} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, reasonAr: event.target.value } : current)} /></label>
+                    <label className="text-xs text-neutral-600">{copy('السبب بالإنجليزية (حتى 500 حرف)', 'English reason (up to 500 chars)')}<input className="input-field mt-1" maxLength={500} value={scheduleExceptionDraft.reasonEn} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, reasonEn: event.target.value } : current)} /></label>
+                  </div>
+                </>
+              )}
+              <button type="button" className="btn-primary text-sm" onClick={() => void confirmScheduleExceptionDraft()} disabled={scheduleExceptionDraftBusy}>
+                {scheduleExceptionDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                {scheduleExceptionDraft.action === 'set' ? copy('تأكيد حفظ الاستثناء', 'Confirm exception') : copy('تأكيد حذف الاستثناء', 'Confirm exception removal')}
               </button>
             </section>
           )}
