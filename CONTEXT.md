@@ -98,6 +98,21 @@ and settled decisions below; the glossary holds the complete term list.
   require `ends` after `starts`, and exception reasons stay within 500
   characters.
 
+- **Issue #187 (copilot administrator finance and analytics)** - the copilot
+  may answer administrator questions about clinic finance and analytics from
+  the existing server-calculated reads, but is strictly read-only: it never
+  computes, infers, or fabricates authoritative totals, and it never creates
+  or modifies revenue, expense, or ledger entries. The
+  `summarize_admin_finance` and `summarize_admin_kpis` tools call the
+  `admin_clinic_analytics` and `admin_kpi_analytics` SECURITY DEFINER RPCs,
+  which recheck `is_clinic_administrator()` per request so receptionists,
+  patients, anonymous callers, and expired sessions stay denied server-side.
+  Payloads keep the two amount families visibly separate — recorded ledger
+  entries (ADR-0005, date-range-only filters) versus booked appointment
+  values from price snapshots (#85) — carry the server filter note when the
+  ledger scope differs from the applied filters, and include no
+  patient-identifying details.
+
 - **Issue #85 (doctor-specific service pricing)** â€” services gain an
   administrator-configured **base EGP price** (`services.price_egp`) and
   doctor/service pairs an optional **override**
