@@ -100,7 +100,7 @@ the write.
 | Setting | Value |
 | --- | --- |
 | Name | `summarize_reception_dashboard` |
-| Description | Summarize the receptionist operational dashboard for a date window: attendance, scheduling, doctor workload, and new/returning patient activity. Read-only aggregates; finance and administrator analytics are not available through the copilot. |
+| Description | Summarize the receptionist operational dashboard for a date window: attendance, scheduling, doctor workload, and new/returning patient activity. Read-only aggregates; finance and administrator analytics are administrator-only and live in the issue #187 summary tools, not this one. |
 | Parameters | `date_from`, `date_to` (YYYY-MM-DD strings, optional), `service`, `doctor`, `status` (`pending`/`confirmed`/`cancelled`/`completed`; optional) |
 | Wait for response | Enabled |
 
@@ -188,6 +188,28 @@ revalidates the time ranges, overlaps, exception rules, and doctor identity,
 and appends a `clinic_admin_audit` row stamped with the caller's identity,
 so receptionist and patient tokens are denied regardless of what the
 assistant requests and attribution never depends on the browser.
+
+## Administrator finance and analytics summary tools (issue #187)
+
+Add these **Client** tools to the private staff agent. Set **Wait for
+response** to enabled for each. They are read-only summarizers: every figure
+comes from the server-calculated payloads, and the tools cannot create or
+modify revenue, expense, or other ledger entries.
+
+| Name | Description | Parameters |
+| --- | --- | --- |
+| `summarize_admin_finance` | Summarize clinic finance for the administrator from `admin_clinic_analytics`: recorded ledger revenue/expenses/net versus booked appointment value from price snapshots, daily/monthly ledger series, appointment status breakdown, completed visits per doctor, and service volumes for cross-doctor and cross-service comparisons. State clearly whether an amount is a recorded ledger entry or a booked value; the two families are reported separately and never combined. Omit patient-identifying details. | `date_from`, `date_to` (`YYYY-MM-DD`, default the last 30 Cairo days), `doctor`, `service`, `status` (`pending`, `confirmed`, `cancelled`, or `completed`) |
+| `summarize_admin_kpis` | Summarize administrator KPI analytics from `admin_kpi_analytics`: attendance/no-show rates, retention and waitlist conversion, schedule utilization, money (price snapshots versus recorded ledger, reported as distinct families), and operational patterns (lead time, reschedules, busiest weekday/hour, notifications). Omit patient-identifying details. | same as `summarize_admin_finance` |
+
+Reads go through the existing `admin_clinic_analytics` and
+`admin_kpi_analytics` RPCs. Both are SECURITY DEFINER functions that recheck
+`is_clinic_administrator()` on every call, so receptionist, patient,
+anonymous, and expired sessions stay denied server-side. The ledger money
+family follows `entry_date` only: when the administrator passes doctor,
+service, or status filters, the payload carries the server's ledger filter
+note (and the booked-value note separately) so the answer explains why
+ledger amounts did not change. The copilot never asserts a figure the
+payloads do not contain.
 
 ## Agent behavior and context
 

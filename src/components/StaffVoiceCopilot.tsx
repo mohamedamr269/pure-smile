@@ -5,11 +5,14 @@ import { supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
 import { bilingual, useLanguage } from '../lib/language-context';
 import {
   createStaffWaitlistRequest,
+  fetchClinicAnalytics,
+  fetchClinicKpis,
   fetchFeedbackDashboard,
   fetchReceptionDashboard,
   fetchStaffWaitlist,
   updateStaffWaitlistStatus,
 } from '../lib/clinicOperations';
+import { adminFinanceSummaryText, adminKpiSummaryText } from '../lib/adminAnalyticsSummary';
 import { parseDashboardFilterParameters } from '../lib/copilotDashboard';
 import { defaultFeedbackFilters, feedbackDashboardSummaryText } from '../lib/feedbackDashboard';
 import { receptionDashboardSummaryText } from '../lib/receptionDashboard';
@@ -770,6 +773,130 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
       kpi_strip: value.kpi_strip ?? null,
       summary_text: receptionDashboardSummaryText(value, language),
       note: 'Operational aggregates only. Finance and admin analytics are not part of this copilot.',
+    });
+  };
+
+  // ---------------------------------------------------------------------
+  // Administrator finance and analytics summaries (issue #187). Read-only:
+  // every figure comes from the server-calculated `admin_clinic_analytics`
+  // and `admin_kpi_analytics` SECURITY DEFINER RPCs, which recheck
+  // `is_clinic_administrator()` per request, so receptionist, patient,
+  // anonymous, and expired tokens are denied server-side. The payloads keep
+  // the two amount families the RPCs return visibly separate — recorded
+  // ledger entries (ADR-0005) versus booked appointment price snapshots
+  // (#85) — include no patient-identifying details, and the copilot never
+  // creates or modifies finance entries.
+  // ---------------------------------------------------------------------
+
+  const adminAnalyticsUnavailable = (code: string): Error =>
+    new Error(code === 'forbidden' ? 'admin_access_required' : 'dashboard_unavailable');
+
+  /** Shared read-only doctrine note for both admin summary payloads. */
+  const adminSummaryNote = 'Amount families are reported separately: recorded ledger entries versus booked appointment values. No patient-identifying details are included. This copilot cannot create or modify finance entries.';
+
+  /** Shared filter mapping for both admin analytics RPCs. */
+  const parseAdminFilters = (parameters: Record<string, unknown>) => {
+    const parsed = parseDashboardFilterParameters(parameters, { allowStatus: true });
+    if (!parsed.ok) throw new Error(parsed.code);
+    return {
+      fromDate: parsed.value.date_from ?? cairoDateString(-30),
+      toDate: parsed.value.date_to ?? cairoDateString(),
+      doctor: parsed.value.doctor ?? '',
+      service: parsed.value.service ?? '',
+      status: parsed.value.status ?? '',
+    };
+  };
+
+  const summarizeAdminFinance = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    const result = await fetchClinicAnalytics(parseAdminFilters(parameters));
+    if (!result.ok) throw adminAnalyticsUnavailable(result.code);
+    const value = result.value;
+    const summaryText = adminFinanceSummaryText(value, language);
+    setDashboardSummary(summaryText);
+    return JSON.stringify({
+      source: 'admin_clinic_finance',
+      date_range: value.date_range,
+      filters: value.filters,
+      money: {
+        currency: value.finance.currency,
+        total_revenue: value.finance.total_revenue,
+        total_expenses: value.finance.total_expenses,
+        net_income: value.finance.net_income,
+        filter_note: value.finance.filter_note ?? null,
+        ledger_note: 'recorded finance ledger entries (audited, date-range-only filters)',
+      },
+      booked_value: {
+        currency: value.booked_value.currency,
+        total_booked: value.booked_value.total_booked,
+        unpriced_appointments: value.booked_value.unpriced_appointments,
+        filter_note: value.booked_value.note ?? null,
+        snapshots_note: 'booked appointment totals from saved price snapshots — separate from ledger amounts',
+      },
+      monthly_ledger: value.finance.monthly_ledger.slice(-6),
+      daily_ledger: value.finance.daily_ledger.slice(-14),
+      summary: {
+        total_appointments: value.summary.total_appointments,
+        unique_patients: value.summary.unique_patients,
+        status_breakdown: value.summary.status_breakdown,
+      },
+      completed_visits_per_doctor: value.completed_visits_per_doctor.map((row) => ({
+        doctor: row.doctor_slug, name_en: row.doctor_name_en, completed: row.completed_count,
+      })),
+      service_volumes: value.service_volumes.map((row) => ({
+        service: row.service_slug, name_en: row.service_name_en, volume: row.volume,
+      })),
+      summary_text: summaryText,
+      note: adminSummaryNote,
+    });
+  };
+
+  const summarizeAdminKpis = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    const result = await fetchClinicKpis(parseAdminFilters(parameters));
+    if (!result.ok) throw adminAnalyticsUnavailable(result.code);
+    const value = result.value;
+    const k = value.kpis;
+    const summaryText = adminKpiSummaryText(value, language);
+    setDashboardSummary(summaryText);
+    return JSON.stringify({
+      source: 'admin_kpi_analytics',
+      date_range: value.date_range,
+      filters: value.filters,
+      attendance: {
+        counts: k.attendance.counts,
+        resolved_visits: k.attendance.resolved_visits,
+        pre_visit_cancellations: k.attendance.pre_visit_cancellations,
+        no_show: k.attendance.no_show,
+        attendance_rate: k.attendance.attendance_rate,
+        no_show_rate: k.attendance.no_show_rate,
+        per_doctor: k.attendance.per_doctor.map((row) => ({
+          doctor: row.doctor_slug, completed: row.completed, no_show: row.no_show, attendance_rate: row.attendance_rate,
+        })),
+      },
+      retention: k.retention,
+      utilization: {
+        published_minutes: k.utilization.published_minutes,
+        booked_minutes: k.utilization.booked_minutes,
+        closed_days: k.utilization.closed_days,
+        utilization_rate: k.utilization.utilization_rate,
+        per_doctor: k.utilization.per_doctor.map((row) => ({
+          doctor: row.doctor_slug, utilization_rate: row.utilization_rate,
+        })),
+      },
+      money: {
+        snapshots: { ...k.money.snapshots, snapshots_note: 'booked appointment totals from saved price snapshots' },
+        ledger: { ...k.money.ledger, ledger_note: 'recorded finance ledger entries (audited, date-range-only filters)' },
+      },
+      operations: {
+        avg_lead_days: k.operations.lead.avg_lead_days,
+        reschedule_count: k.operations.reschedule.count,
+        busiest_weekday: k.operations.busiest_weekday,
+        busiest_hour: k.operations.busiest_hour,
+        notifications: k.operations.notifications,
+      },
+      summary: summaryText,
+      note: adminSummaryNote,
     });
   };
 
@@ -1888,6 +2015,8 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
           prepare_waitlist_draft: async (parameters: Record<string, unknown>) => prepareWaitlistDraft(parameters),
           summarize_feedback_dashboard: async (parameters: Record<string, unknown>) => summarizeFeedbackDashboard(parameters),
           summarize_reception_dashboard: async (parameters: Record<string, unknown>) => summarizeReceptionDashboard(parameters),
+          summarize_admin_finance: async (parameters: Record<string, unknown>) => summarizeAdminFinance(parameters),
+          summarize_admin_kpis: async (parameters: Record<string, unknown>) => summarizeAdminKpis(parameters),
           search_staff_appointments: async (parameters: Record<string, unknown>) => searchStaffAppointments(parameters),
           search_appointment_slots: async (parameters: Record<string, unknown>) => searchAppointmentSlots(parameters),
           prepare_appointment_draft: async (parameters: Record<string, unknown>) => prepareAppointmentDraft(parameters),
