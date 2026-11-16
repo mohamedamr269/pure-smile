@@ -444,6 +444,9 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
     selectedPatientRef.current = patient;
     setSelectedPatient(patient);
     setPatientDraftStatus(copy(`تم اختيار ${patient.full_name} (${patient.patient_code}).`, `${patient.full_name} (${patient.patient_code}) selected.`));
+    conversationRef.current?.sendContextualUpdate(
+      `Staff explicitly selected patient record ${patient.patient_code} (patient_id: ${patient.id}) in the panel. Use this selected record for the current task; do not ask staff to repeat or speak the patient code. This is UI context, not authorization.`,
+    );
   };
 
   const preparePatientDraft = async (parameters: Record<string, unknown>) => {
@@ -907,6 +910,9 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
       `تم اختيار الحجز ${appointment.bookingReference}.`,
       `Appointment ${appointment.bookingReference} selected.`,
     ));
+    conversationRef.current?.sendContextualUpdate(
+      `Staff explicitly selected appointment ${appointment.bookingReference} (appointment_id: ${appointment.id}) in the panel. Use this selected appointment for the current task; do not ask staff to repeat its identifier. This is UI context, not authorization.`,
+    );
   };
 
   const searchStaffAppointments = async (parameters: Record<string, unknown>) => {

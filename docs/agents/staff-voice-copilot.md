@@ -222,6 +222,24 @@ records or perform writes. Profile, appointment, and waitlist writes require exp
 confirmation; the agent tools only prepare editable drafts and cannot commit
 them.
 
+When staff selects a patient or appointment in the panel, the browser sends a
+context update containing that selected record's identifier. Treat this as the
+staff's explicit selection: do not ask them to repeat or speak the patient or
+booking code, and use the selected identifier in the next relevant tool call.
+Selection context is not authorization; the client handlers and staff APIs
+still validate the active selection and role. If multiple patients match,
+wait for a panel selection before preparing an appointment or profile update.
+
+The agent prompt must follow this booking sequence: search patient records;
+when more than one result appears, ask staff to click the correct row in the
+panel; after selection, continue from the selection context without requesting
+the patient code again; ask for the doctor, service(s), and Cairo date; search
+availability; offer only returned labels; prepare the appointment draft with
+the selected `patient_id` and exact returned `start`; then wait for in-page
+staff confirmation. Never offer creating a new profile as a way around contact
+matches. If draft preparation fails, state that no draft was created and do
+not claim the booking or profile was saved.
+
 The panel is shared across receptionist and administrator tabs. When secrets
 are missing, the agent is unavailable, the signed-in session ends, or a tool
 call is denied, the assistant reports the issue and leaves the existing staff
