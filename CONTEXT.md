@@ -70,6 +70,18 @@ and settled decisions below; the glossary holds the complete term list.
   role-scoped RPCs only — the copilot payload never gains finance or
   administrator-only analytics fields.
 
+- **Issue #185 (copilot administrator catalog)** - the copilot may search the
+  administrator catalog (doctor profiles, services with duration/buffer/price,
+  doctor/service eligibility with effective prices) and prepare editable
+  drafts (doctor create/update, service create/update, eligibility add/price
+  override change), but never writes; the administrator confirms in the page
+  and each write re-runs the existing `admin_*` SECURITY DEFINER RPCs, which
+  recheck `is_clinic_administrator()` server-side and append
+  `clinic_admin_audit` rows attributed to the confirming administrator.
+  Unset values stay explicit: a blank draft field is NULL (unpriced /
+  unbookable), zero is a configured value (free price, no buffer), and an
+  eligibility pair shows its effective price as override, inherited, or unset.
+
 - **Issue #85 (doctor-specific service pricing)** â€” services gain an
   administrator-configured **base EGP price** (`services.price_egp`) and
   doctor/service pairs an optional **override**

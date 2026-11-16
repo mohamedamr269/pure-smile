@@ -141,6 +141,31 @@ existing staff mutation RPCs, which revalidate the current appointment state
 and business rules. Conflict results leave the draft unsaved and ask staff to
 refresh availability or review the current target.
 
+## Administrator catalog tools (issue #185)
+
+Add these **Client** tools to the private staff agent. Set **Wait for
+response** to enabled for each. They prepare drafts only; the administrator
+confirms every write in the page.
+
+| Name | Description | Parameters |
+| --- | --- | --- |
+| `search_admin_doctors` | Read the administrator doctor catalog. Use `query` for a slug, name, or specialty; a blank query lists the first 20. Ask the administrator to select a doctor before proposing an update. | `query` (optional string, <=100 chars) |
+| `prepare_doctor_draft` | Prepare an editable doctor draft only. `create` requires `slug` (lowercase letters, numbers, dashes), `name_ar`, `name_en`, `specialty_ar`, and `specialty_en`; `update` requires the doctor selected in the panel plus at least one changed field. Years of experience is 0–80 or null; image URLs must be http(s). Never claim the draft is saved. | `action` (`create` or `update`), `slug` (required; identity), `name_ar`, `name_en`, `specialty_ar`, `specialty_en`, `bio_ar`, `bio_en`, `years_experience` (integer or null), `image_url` (http(s) or null), `is_active` (boolean) |
+| `search_admin_services` | Read the administrator service catalog. The answer distinguishes `duration_minutes`/`buffer_minutes`/`price_egp` unset (null) from configured zero (e.g. a free price or no buffer). | `query` (optional string, <=100 chars) |
+| `prepare_service_draft` | Prepare an editable service draft only. `create` requires `slug`, `name_ar`, and `name_en`. Duration must be 1–1440 minutes or unset; buffer 0–1440; price is a non-negative number, null (unpriced), or zero (free). Never claim the draft is saved. | `action`, `slug`, `name_ar`, `name_en`, `description_ar`, `description_en`, `duration_minutes`, `buffer_minutes`, `price_egp`, `pain_level` (`painless`/`mild`/`moderate`/null), `is_active` |
+| `search_doctor_service_eligibility` | Read what services one doctor may offer, with the effective price per pair: `override` (per-doctor price), `inherited` (the service price), or `unset`. | `doctor_slug` (required slug), `query` (optional string) |
+| `prepare_doctor_service_draft` | Prepare an eligibility draft only. `create` adds a doctor/service pair, optionally with an EGP override price; `update` changes the selected pair's override price, where null clears the override so the pair inherits the service price again. Zero is a configured free override, never "unset". Never claim the draft is saved. | `action` (`create` or `update`), `doctor_slug` (required), `service_slug` (required), `price_egp` (non-negative number, null, or omitted on create) |
+
+Reads and writes go through the existing `admin_list_doctors`,
+`admin_list_services`, `admin_list_doctor_services`, `admin_create_doctor`,
+`admin_update_doctor`, `admin_create_service`, `admin_update_service`,
+`admin_add_doctor_service`, and `admin_update_doctor_service` RPCs. Every one
+of them is a SECURITY DEFINER function that rechecks
+`is_clinic_administrator()` on the call and appends a
+`clinic_admin_audit` row stamped with the caller's identity, so receptionist
+and patient tokens are denied regardless of what the assistant requests and
+attribution never depends on the browser.
+
 ## Agent behavior and context
 
 The session starts with the server-verified `staff_role` and the allowlisted
