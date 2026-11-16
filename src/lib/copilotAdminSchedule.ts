@@ -57,7 +57,6 @@ export const SCHEDULE_TIME_PATTERN = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
 export const SCHEDULE_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 /** 0 = Sunday … 6 = Saturday, matching the `doctor_weekly_hours` check. */
-export const SCHEDULE_WEEKDAYS = [0, 1, 2, 3, 4, 5, 6] as const;
 
 /** Bilingual weekday names keyed by the 0–6 numbering above. */
 export const SCHEDULE_WEEKDAY_NAMES: ReadonlyArray<readonly [string, string]> = [
@@ -88,9 +87,14 @@ export function isValidScheduleDate(value: unknown): value is string {
   return probe.getUTCFullYear() === year
     && probe.getUTCMonth() === month - 1
     && probe.getUTCDate() === day;
-};
+}
 
 const isDate = (value: unknown): value is string => isValidScheduleDate(value);
+
+const slugFrom = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim().length <= 120 && SLUG.test(value.trim())
+    ? value.trim()
+    : null;
 
 /** Map one `admin_list_weekly_hours` snapshot row. Malformed rows are dropped
  *  rather than rendered. */
@@ -139,23 +143,28 @@ export function mapScheduleExceptionRows(rows: readonly unknown[]): ScheduleExce
 
 /** Look up a doctor's stored windows from the latest search selection, used
  *  by `prepare_weekly_hours_draft` delete drafts so the administrator reviews
- *  the exact stored window before confirming. */
+ *  the exact stored window before confirming. The match spec is either an id
+ *  or a weekday + both times, as spoken back from the snapshot. */
+export type WeeklyHoursMatchSpec = {
+  weeklyHoursId: unknown;
+  weekday: unknown;
+  startsAtLocal: unknown;
+  endsAtLocal: unknown;
+};
+
 export function findWeeklyHoursRow(
   selection: WeeklyHoursSelection | null,
-  weeklyHoursId: unknown,
-  weekday: unknown,
-  startsAtLocal: unknown,
-  endsAtLocal: unknown,
+  match: WeeklyHoursMatchSpec,
 ): WeeklyHoursItem | null {
   if (!selection) return null;
   const rows = selection.weeklyHours;
-  if (typeof weeklyHoursId === 'string' && weeklyHoursId.length > 0) {
-    return rows.find((row) => row.id === weeklyHoursId) ?? null;
+  if (typeof match.weeklyHoursId === 'string' && match.weeklyHoursId.length > 0) {
+    return rows.find((row) => row.id === match.weeklyHoursId) ?? null;
   }
-  if (isInteger(weekday, 0, 6) && isTime(startsAtLocal) && isTime(endsAtLocal)) {
-    return rows.find((row) => row.weekday === weekday
-      && row.starts_at_local === startsAtLocal
-      && row.ends_at_local === endsAtLocal) ?? null;
+  if (isInteger(match.weekday, 0, 6) && isTime(match.startsAtLocal) && isTime(match.endsAtLocal)) {
+    return rows.find((row) => row.weekday === match.weekday
+      && row.starts_at_local === match.startsAtLocal
+      && row.ends_at_local === match.endsAtLocal) ?? null;
   }
   return null;
 }
@@ -194,16 +203,11 @@ export function parseWeeklyHoursDraftParameters(
   if (parameters.action !== 'create' && parameters.action !== 'delete') {
     return { ok: false, code: 'invalid_action' };
   }
-  const doctorSlug = typeof parameters.doctor_slug === 'string'
-    && parameters.doctor_slug.trim().length <= 120
-    && SLUG.test(parameters.doctor_slug.trim())
-    ? parameters.doctor_slug.trim()
-    : null;
+  const doctorSlug = slugFrom(parameters.doctor_slug);
 
   if (parameters.action === 'create') {
     if (!doctorSlug) return { ok: false, code: 'invalid_slug' };
-    if (!isInteger(parameters.weekday, 0, 6)) return { ok: false, code: 'invalid_weekday' };
-    if (!isTime(parameters.starts_at_local)) return { ok: false, code: 'invalid_time' };
+    if (!isInteger(parameters.weekday, 0, 6)) return { ok: false, code: 'invalid_weekday' };    if (!isTime(parameters.starts_at_local)) return { ok: false, code: 'invalid_time' };
     if (!isTime(parameters.ends_at_local)) return { ok: false, code: 'invalid_time' };
     if (parameters.ends_at_local <= parameters.starts_at_local) {
       return { ok: false, code: 'invalid_window' };
@@ -224,7 +228,12 @@ export function parseWeeklyHoursDraftParameters(
   if (!selection || (doctorSlug !== null && doctorSlug !== selection.doctorSlug)) {
     return { ok: false, code: 'select_weekly_hours_first' };
   }
-  const row = findWeeklyHoursRow(selection, parameters.weekly_hours_id, parameters.weekday, parameters.starts_at_local, parameters.ends_at_local);
+  const row = findWeeklyHoursRow(selection, {
+    weeklyHoursId: parameters.weekly_hours_id,
+    weekday: parameters.weekday,
+    startsAtLocal: parameters.starts_at_local,
+    endsAtLocal: parameters.ends_at_local,
+  });
   if (!row) return { ok: false, code: 'invalid_id' };
   return { ok: true, value: { action: 'delete', doctorSlug: selection.doctorSlug, weeklyHours: row } };
 }
@@ -272,11 +281,7 @@ export function parseScheduleExceptionDraftParameters(
   if (parameters.action !== 'set' && parameters.action !== 'delete') {
     return { ok: false, code: 'invalid_action' };
   }
-  const doctorSlug = typeof parameters.doctor_slug === 'string'
-    && parameters.doctor_slug.trim().length <= 120
-    && SLUG.test(parameters.doctor_slug.trim())
-    ? parameters.doctor_slug.trim()
-    : null;
+  const doctorSlug = slugFrom(parameters.doctor_slug);
   if (!doctorSlug) return { ok: false, code: 'invalid_slug' };
   if (!isDate(parameters.exception_date)) return { ok: false, code: 'invalid_date' };
 

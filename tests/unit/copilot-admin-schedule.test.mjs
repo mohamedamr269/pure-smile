@@ -94,11 +94,11 @@ describe('schedule exception row mappers', () => {
 
 describe('findWeeklyHoursRow delete lookup', () => {
   test('finds by id, by weekday+times, and returns null otherwise', () => {
-    assert.equal(findWeeklyHoursRow(selection(), '11111111-1111-1111-1111-111111111111', null, null, null)?.weekday, 0);
-    assert.equal(findWeeklyHoursRow(selection(), null, 0, '09:00', '17:00')?.id, '11111111-1111-1111-1111-111111111111');
-    assert.equal(findWeeklyHoursRow(selection(), 'no-such-id', null, null, null), null);
-    assert.equal(findWeeklyHoursRow(selection(), null, 1, '09:00', '17:00'), null);
-    assert.equal(findWeeklyHoursRow(null, '11111111-1111-1111-1111-111111111111', null, null, null), null);
+    assert.equal(findWeeklyHoursRow(selection(), { weeklyHoursId: '11111111-1111-1111-1111-111111111111', weekday: null, startsAtLocal: null, endsAtLocal: null })?.weekday, 0);
+    assert.equal(findWeeklyHoursRow(selection(), { weeklyHoursId: null, weekday: 0, startsAtLocal: '09:00', endsAtLocal: '17:00' })?.id, '11111111-1111-1111-1111-111111111111');
+    assert.equal(findWeeklyHoursRow(selection(), { weeklyHoursId: 'no-such-id', weekday: null, startsAtLocal: null, endsAtLocal: null }), null);
+    assert.equal(findWeeklyHoursRow(selection(), { weeklyHoursId: null, weekday: 1, startsAtLocal: '09:00', endsAtLocal: '17:00' }), null);
+    assert.equal(findWeeklyHoursRow(null, { weeklyHoursId: '11111111-1111-1111-1111-111111111111', weekday: null, startsAtLocal: null, endsAtLocal: null }), null);
   });
 });
 

@@ -42,7 +42,9 @@ import {
   parseScheduleExceptionDraftParameters,
   parseWeeklyHoursDraftParameters,
   type ScheduleExceptionItem,
+  type ScheduleExceptionsSelection,
   type WeeklyHoursItem,
+  type WeeklyHoursSelection,
 } from '../lib/copilotAdminSchedule';
 
 type StaffRole = 'receptionist' | 'administrator';
@@ -159,12 +161,11 @@ type EligibilityDraft = {
   priceText: string;
 };
 type EligibilitySelection = { doctorSlug: string; eligibility: EligibilityItem };
-type WeeklyHoursSelection = { doctorSlug: string; weeklyHours: WeeklyHoursItem[] };
-type ScheduleExceptionsSelection = { doctorSlug: string; exceptions: ScheduleExceptionItem[] };
 type WeeklyHoursDraft = {
   id: number;
   action: 'create' | 'delete';
   doctorSlug: string;
+  doctorNameEn: string | null;
   weekday: number;
   startsText: string;
   endsText: string;
@@ -174,6 +175,7 @@ type ScheduleExceptionDraft = {
   id: number;
   action: 'set' | 'delete';
   doctorSlug: string;
+  doctorNameEn: string | null;
   exceptionDateText: string;
   kind: 'closed' | 'hours';
   startsText: string;
@@ -1602,6 +1604,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
           id: ++draftId.current,
           action: 'create',
           doctorSlug: spec.doctorSlug,
+          doctorNameEn: doctorDisplayName(spec.doctorSlug),
           weekday: spec.weekday,
           startsText: spec.startsAtLocal,
           endsText: spec.endsAtLocal,
@@ -1611,6 +1614,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
           id: ++draftId.current,
           action: 'delete',
           doctorSlug: spec.doctorSlug,
+          doctorNameEn: doctorDisplayName(spec.doctorSlug),
           weekday: spec.weeklyHours.weekday,
           startsText: spec.weeklyHours.starts_at_local,
           endsText: spec.weeklyHours.ends_at_local,
@@ -1720,13 +1724,13 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
     const parsed = parseScheduleExceptionDraftParameters(parameters);
     if (!parsed.ok) throw new Error(parsed.code);
     const spec = parsed.value;
-    const replaced = spec.action === 'set'
-      ? selectedScheduleExceptionRef.current?.exceptions.find((row) => row.exception_date === spec.exceptionDate) ?? null
-      : selectedScheduleExceptionRef.current?.exceptions.find((row) => row.exception_date === spec.exceptionDate) ?? null;
+    const replaced = selectedScheduleExceptionRef.current?.exceptions
+      .find((row) => row.exception_date === spec.exceptionDate) ?? null;
     const nextDraft: ScheduleExceptionDraft = {
       id: ++draftId.current,
       action: spec.action,
       doctorSlug: spec.doctorSlug,
+      doctorNameEn: doctorDisplayName(spec.doctorSlug),
       exceptionDateText: spec.exceptionDate,
       kind: spec.action === 'set' ? spec.kind : 'closed',
       startsText: spec.action === 'set' ? spec.startsAtLocal ?? '' : '',
@@ -2360,7 +2364,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
                 </div>
                 <button type="button" className="btn-outline py-1.5 px-2 text-xs" onClick={discardWeeklyHoursDraft}>{copy('تجاهل المسودة', 'Discard draft')}</button>
               </div>
-              <p className="text-sm text-neutral-700">{copy('الطبيب', 'Doctor')}: <strong>{weeklyHoursDraft.doctorSlug}</strong></p>
+              <p className="text-sm text-neutral-700">{copy('الطبيب', 'Doctor')}: <strong>{weeklyHoursDraft.doctorNameEn ?? weeklyHoursDraft.doctorSlug}</strong><span className="ms-2 text-xs text-neutral-500">{weeklyHoursDraft.doctorSlug}</span></p>
               {weeklyHoursDraft.action === 'create' ? (
                 <div className="grid sm:grid-cols-3 gap-3">
                   <label className="text-xs text-neutral-600">{copy('اليوم', 'Weekday')}
@@ -2418,7 +2422,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
                 </div>
                 <button type="button" className="btn-outline py-1.5 px-2 text-xs" onClick={discardScheduleExceptionDraft}>{copy('تجاهل المسودة', 'Discard draft')}</button>
               </div>
-              <p className="text-sm text-neutral-700">{copy('الطبيب', 'Doctor')}: <strong>{scheduleExceptionDraft.doctorSlug}</strong></p>
+              <p className="text-sm text-neutral-700">{copy('الطبيب', 'Doctor')}: <strong>{scheduleExceptionDraft.doctorNameEn ?? scheduleExceptionDraft.doctorSlug}</strong><span className="ms-2 text-xs text-neutral-500">{scheduleExceptionDraft.doctorSlug}</span></p>
               {scheduleExceptionDraft.action === 'delete' ? (
                 <p className="text-sm text-neutral-700">
                   {copy('الاستثناء الذي سيُحذف', 'Exception to remove')}: <strong>{scheduleExceptionDraft.exceptionDateText}</strong>

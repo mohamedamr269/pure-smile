@@ -303,7 +303,14 @@ describeLocal('staff copilot administrator schedule flows on isolated Supabase',
       assert.ok(deniedAnonymous.error, `anonymous callers cannot execute ${name}`);
     }
 
+    // An expired (signed-out) administrator session is refused too: the RPC
+    // sees no authenticated caller and fails closed.
     await admin.client.auth.signOut();
+    const expiredWrite = await admin.client.rpc('admin_add_weekly_hours', { p_doctor: DOCTOR_SLUG, p_patch: WINDOW });
+    assert.ok(expiredWrite.error ?? expiredWrite.data?.code === 'forbidden', 'an expired session cannot write schedule RPCs');
+    const expiredRead = await admin.client.rpc('admin_list_weekly_hours', { p_doctor: DOCTOR_SLUG });
+    assert.ok(expiredRead.error ?? expiredRead.data?.code === 'forbidden', 'an expired session cannot read schedule RPCs');
+
     await receptionist.client.auth.signOut();
     await ordinary.client.auth.signOut();
     await inactive.client.auth.signOut();
