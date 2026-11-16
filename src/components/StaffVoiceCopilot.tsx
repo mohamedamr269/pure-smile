@@ -788,21 +788,29 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   // creates or modifies finance entries.
   // ---------------------------------------------------------------------
 
-  const adminFinanceUnavailable = (code: string): Error =>
+  const adminAnalyticsUnavailable = (code: string): Error =>
     new Error(code === 'forbidden' ? 'admin_access_required' : 'dashboard_unavailable');
 
-  const summarizeAdminFinance = async (parameters: Record<string, unknown>) => {
-    requireAdministrator();
+  /** Shared read-only doctrine note for both admin summary payloads. */
+  const adminSummaryNote = 'Amount families are reported separately: recorded ledger entries versus booked appointment values. No patient-identifying details are included. This copilot cannot create or modify finance entries.';
+
+  /** Shared filter mapping for both admin analytics RPCs. */
+  const parseAdminFilters = (parameters: Record<string, unknown>) => {
     const parsed = parseDashboardFilterParameters(parameters, { allowStatus: true });
     if (!parsed.ok) throw new Error(parsed.code);
-    const result = await fetchClinicAnalytics({
+    return {
       fromDate: parsed.value.date_from ?? cairoDateString(-30),
       toDate: parsed.value.date_to ?? cairoDateString(),
       doctor: parsed.value.doctor ?? '',
       service: parsed.value.service ?? '',
       status: parsed.value.status ?? '',
-    });
-    if (!result.ok) throw adminFinanceUnavailable(result.code);
+    };
+  };
+
+  const summarizeAdminFinance = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    const result = await fetchClinicAnalytics(parseAdminFilters(parameters));
+    if (!result.ok) throw adminAnalyticsUnavailable(result.code);
     const value = result.value;
     const summaryText = adminFinanceSummaryText(value, language);
     setDashboardSummary(summaryText);
@@ -826,23 +834,27 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
         snapshots_note: 'booked appointment totals from saved price snapshots — separate from ledger amounts',
       },
       monthly_ledger: value.finance.monthly_ledger.slice(-6),
-      summary: summaryText,
-      note: 'Amount families are reported separately: recorded ledger entries versus booked appointment values. No patient-identifying details are included. This copilot cannot create or modify finance entries.',
+      daily_ledger: value.finance.daily_ledger.slice(-14),
+      summary: {
+        total_appointments: value.summary.total_appointments,
+        unique_patients: value.summary.unique_patients,
+        status_breakdown: value.summary.status_breakdown,
+      },
+      completed_visits_per_doctor: value.completed_visits_per_doctor.map((row) => ({
+        doctor: row.doctor_slug, name_en: row.doctor_name_en, completed: row.completed_count,
+      })),
+      service_volumes: value.service_volumes.map((row) => ({
+        service: row.service_slug, name_en: row.service_name_en, volume: row.volume,
+      })),
+      summary_text: summaryText,
+      note: adminSummaryNote,
     });
   };
 
   const summarizeAdminKpis = async (parameters: Record<string, unknown>) => {
     requireAdministrator();
-    const parsed = parseDashboardFilterParameters(parameters, { allowStatus: true });
-    if (!parsed.ok) throw new Error(parsed.code);
-    const result = await fetchClinicKpis({
-      fromDate: parsed.value.date_from ?? cairoDateString(-30),
-      toDate: parsed.value.date_to ?? cairoDateString(),
-      doctor: parsed.value.doctor ?? '',
-      service: parsed.value.service ?? '',
-      status: parsed.value.status ?? '',
-    });
-    if (!result.ok) throw adminFinanceUnavailable(result.code);
+    const result = await fetchClinicKpis(parseAdminFilters(parameters));
+    if (!result.ok) throw adminAnalyticsUnavailable(result.code);
     const value = result.value;
     const k = value.kpis;
     const summaryText = adminKpiSummaryText(value, language);
@@ -884,7 +896,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
         notifications: k.operations.notifications,
       },
       summary: summaryText,
-      note: 'Amount families are reported separately: price snapshots (booked values) versus recorded ledger entries. No patient-identifying details are included. This copilot cannot create or modify finance entries.',
+      note: adminSummaryNote,
     });
   };
 

@@ -82,7 +82,7 @@ describe('adminFinanceSummaryText', () => {
     assert.ok(text.includes('2 unpriced appointments'), text);
     assert.ok(text.includes('separate'), text);
     assert.ok(text.includes('no patient-identifying details'), text);
-    assert.ok(text.includes('Booked values cover appointments'), text);
+    assert.ok(text.includes('Booked-value filter note: Booked values cover appointments'), text);
   });
 
   test('restates the same figures in Arabic', () => {
@@ -97,14 +97,22 @@ describe('adminFinanceSummaryText', () => {
     const report = financeReport();
     report.booked_value.note = undefined;
     const text = adminFinanceSummaryText(report, 'en');
-    assert.ok(!text.includes('Filter note'), text);
+    assert.ok(!text.includes('Ledger filter note'), text);
+    assert.ok(!text.includes('Booked-value filter note'), text);
+  });
+
+  test('presents ledger and booked-value notes as independent sentences', () => {
+    const report = financeReport({ finance: { ...financeReport().finance, filter_note: 'Ledger amounts follow entry_date only.' } });
+    const text = adminFinanceSummaryText(report, 'en');
+    assert.ok(text.includes('Ledger filter note: Ledger amounts follow entry_date only.'), text);
+    assert.ok(text.includes('Booked-value filter note: Booked values cover appointments'), text);
   });
 });
 
 describe('adminKpiSummaryText', () => {
   test('restates attendance, utilization, and both money families in English', () => {
     const text = adminKpiSummaryText(kpiReport(), 'en');
-    assert.ok(text.includes('20 appointments'), text);
+    assert.ok(text.includes('13 resolved visits'), text);
     assert.ok(text.includes('attendance 84.6%'), text);
     assert.ok(text.includes('no-show 7.7%'), text);
     assert.ok(text.includes('utilization 65.0%'), text);
@@ -118,7 +126,7 @@ describe('adminKpiSummaryText', () => {
 
   test('restates the same KPIs in Arabic', () => {
     const text = adminKpiSummaryText(kpiReport(), 'ar');
-    assert.ok(text.includes('20'), text);
+    assert.ok(text.includes('١٣'), text);
     assert.ok(text.includes('عائلتان منفصلتان'), text);
     assert.ok(text.includes('لا تتضمن تفاصيل تعريف المرضى'), text);
   });
@@ -129,7 +137,7 @@ describe('adminKpiSummaryText', () => {
     report.kpis.attendance.no_show_rate = null;
     report.kpis.utilization.utilization_rate = null;
     const text = adminKpiSummaryText(report, 'en');
-    assert.ok(!text.includes('%'), text);
-    assert.ok(text.includes('not available'), text);
+    assert.equal(text.split('not available').length - 1, 3, 'each null rate is reported as not available');
+    assert.ok(!text.includes('NaN'), text);
   });
 });

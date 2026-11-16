@@ -37,8 +37,10 @@ export function adminFinanceSummaryText(
       `booked appointment value from price snapshots ${egp(booked_value.total_booked, language)} (${booked_value.unpriced_appointments} unpriced appointments) — a separate source never mixed with the ledger.`,
     ),
   ];
-  const filterNote = finance.filter_note ?? booked_value.note;
-  if (filterNote) parts.push(m(`ملاحظة الفلترة: ${filterNote}.`, `Filter note: ${filterNote}.`));
+  const filterNote = finance.filter_note;
+  if (filterNote) parts.push(m(`ملاحظة نطاق قيود الدفتر: ${filterNote}.`, `Ledger filter note: ${filterNote}.`));
+  const bookedNote = booked_value.note;
+  if (bookedNote) parts.push(m(`ملاحظة نطاق قيمة الحجوزات: ${bookedNote}.`, `Booked-value filter note: ${bookedNote}.`));
   parts.push(m('أرقام محسوبة على الخادم ولا تتضمن تفاصيل تعريف المرضى.', 'Figures are server-calculated and contain no patient-identifying details.'));
   return parts.join(' ');
 }
@@ -53,16 +55,14 @@ export function adminKpiSummaryText(
   const m = (ar: string, en: string) => (language === 'ar' ? ar : en);
   const { attendance, utilization, money } = report.kpis;
   const { date_range } = report;
-  const totalAppointments = attendance.counts.pending + attendance.counts.confirmed
-    + attendance.counts.cancelled + attendance.counts.completed;
   const parts: string[] = [
     m(
       `مؤشرات الإدارة من ${date_range.from} إلى ${date_range.to}:`,
       `Administrator KPIs ${date_range.from} to ${date_range.to}:`,
     ),
     m(
-      `${totalAppointments.toLocaleString(language === 'ar' ? 'ar-EG' : 'en-US')} موعدًا بنسبة حضور ${pct(attendance.attendance_rate, language)} وعدم حضور ${pct(attendance.no_show_rate, language)}.`,
-      `${totalAppointments.toLocaleString('en-US')} appointments, attendance ${pct(attendance.attendance_rate, language)}, no-show ${pct(attendance.no_show_rate, language)}.`,
+      `زيارات مكتملة الحسم ${attendance.resolved_visits.toLocaleString(language === 'ar' ? 'ar-EG' : 'en-US')} بنسبة حضور ${pct(attendance.attendance_rate, language)} وعدم حضور ${pct(attendance.no_show_rate, language)}.`,
+      `${attendance.resolved_visits.toLocaleString('en-US')} resolved visits, attendance ${pct(attendance.attendance_rate, language)}, no-show ${pct(attendance.no_show_rate, language)}.`,
     ),
     m(
       `استغلال الساعات ${pct(utilization.utilization_rate, language)}.`,
@@ -74,7 +74,13 @@ export function adminKpiSummaryText(
     ),
   ];
   const filterNote = money.ledger.filter_note;
-  if (filterNote) parts.push(m(`ملاحظة الفلترة: ${filterNote}.`, `Filter note: ${filterNote}.`));
+  if (filterNote) parts.push(m(`ملاحظة نطاق قيود الدفتر: ${filterNote}.`, `Ledger filter note: ${filterNote}.`));
+  const retention = report.kpis.retention;
+  const operations = report.kpis.operations;
+  parts.push(m(
+    `الإعادة خلال ٣٠ يومًا ${retention.rebooked_30} وخلال ٩٠ يومًا ${retention.rebooked_90}، وتحويل قائمة الانتظار ${pct(retention.waitlist_conversion_rate, language)}، ومتوسط زمن الحجز المسبق ${operations.lead.avg_lead_days ?? 'غير متاح'} يومًا.`,
+    `30-day rebooking ${retention.rebooked_30}, 90-day ${retention.rebooked_90}, waitlist conversion ${pct(retention.waitlist_conversion_rate, language)}, average lead time ${operations.lead.avg_lead_days ?? 'not available'} days.`,
+  ));
   parts.push(m('أرقام محسوبة على الخادم ولا تتضمن تفاصيل تعريف المرضى.', 'Figures are server-calculated and contain no patient-identifying details.'));
   return parts.join(' ');
 }
