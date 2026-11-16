@@ -34,6 +34,10 @@
       "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/notification-delivery"
     },
     {
+      "source": "/api/v1/feedback-analysis-callback",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/feedback-analysis-callback"
+    },
+    {
       "source": "/api/v1",
       "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/public-clinic-api/v1"
     },

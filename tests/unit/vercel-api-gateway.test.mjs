@@ -19,7 +19,7 @@ const SPA_FALLBACK = { source: '/(.*)', destination: '/index.html' };
 
 const rewrites = vercel.rewrites;
 const functions = (destination) =>
-  /(public-clinic-api|staff-patient-api|staff-appointment-api|admin-clinic-api|notification-delivery)/.exec(destination)?.[1] ?? null;
+  /(public-clinic-api|staff-patient-api|staff-appointment-api|admin-clinic-api|notification-delivery|feedback-analysis-callback)/.exec(destination)?.[1] ?? null;
 
 // Route-group function each documented path is expected to resolve to.
 const groupFunction = (path) => {
@@ -40,6 +40,7 @@ test('vercel.json is a rewrite map with the specific staff/admin routes before t
   const admin = find((r) => r.source.startsWith('/api/v1/admin'));
   const publicCatchAll = find((r) => r.source === '/api/v1/:path*');
   const notificationDelivery = find((r) => r.source === '/api/v1/notification-delivery');
+  const feedbackCallback = find((r) => r.source === '/api/v1/feedback-analysis-callback');
   const spa = find((r) => r.source === SPA_FALLBACK.source);
 
   assert.notEqual(staffPatients, -1, 'staff patient routes must be rewritten');
@@ -48,6 +49,7 @@ test('vercel.json is a rewrite map with the specific staff/admin routes before t
   assert.notEqual(admin, -1, 'admin routes must be rewritten');
   assert.notEqual(publicCatchAll, -1, 'a remaining /api/v1 catch-all rewrite must exist');
   assert.notEqual(notificationDelivery, -1, 'notification delivery must have a stable Vercel URL');
+  assert.notEqual(feedbackCallback, -1, 'the feedback analysis callback must have a stable Vercel URL');
   assert.notEqual(spa, -1, 'the SPA fallback must stay after the API rewrites');
 
   // Priority: specific groups before the public catch-all, API before SPA.
@@ -56,6 +58,7 @@ test('vercel.json is a rewrite map with the specific staff/admin routes before t
   assert.ok(staffFallback < admin, 'staff routes stay before admin and public fallback');
   assert.ok(admin < publicCatchAll, 'specific rewrites come before the public catch-all');
   assert.ok(notificationDelivery < publicCatchAll, 'notification delivery must not fall through to the public API');
+  assert.ok(feedbackCallback < publicCatchAll, 'the feedback analysis callback must not fall through to the public API');
   assert.ok(publicCatchAll < spa, 'API rewrites come before the SPA fallback');
   assert.equal(rewrites.at(-1).source, SPA_FALLBACK.source, 'the SPA fallback stays last');
   assert.equal(rewrites.at(-1).destination, SPA_FALLBACK.destination, 'the SPA fallback stays unchanged');
@@ -77,6 +80,11 @@ test('rewrite destinations target the documented Pure Smile project from the can
       assert.equal(destination.pathname, '/functions/v1/notification-delivery');
       continue;
     }
+    if (rewrite.source === '/api/v1/feedback-analysis-callback') {
+      assert.equal(fn, 'feedback-analysis-callback');
+      assert.equal(destination.pathname, '/functions/v1/feedback-analysis-callback');
+      continue;
+    }
     // Suffix preservation: the upstream pathname mirrors the source path
     // after the /api/v1 gateway prefix, keeping the /v1 version prefix.
     const sourceSuffix = rewrite.source.slice('/api/v1'.length);
@@ -90,6 +98,7 @@ test('rewrite destinations target the documented Pure Smile project from the can
   assert.equal(functions(bare('/api/v1/admin/:path*').destination), 'admin-clinic-api');
   assert.equal(functions(bare('/api/v1/:path*').destination), 'public-clinic-api');
   assert.equal(functions(bare('/api/v1/notification-delivery').destination), 'notification-delivery');
+  assert.equal(functions(bare('/api/v1/feedback-analysis-callback').destination), 'feedback-analysis-callback');
 
   assert.match(rewrites.find((r) => r.source === '/api/v1/staff/patients').destination,
     /\/functions\/v1\/staff-patient-api\/v1\/staff\/patients$/);
