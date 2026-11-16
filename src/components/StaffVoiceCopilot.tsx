@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Conversation, type Conversation as ElevenConversation } from '@elevenlabs/client';
-import { Loader2, ListChecks, MessageCircle, Mic, MicOff, Save, Search, Send, Sparkles } from 'lucide-react';
+import { Loader2, ListChecks, MessageCircle, Mic, MicOff, Save, Search, Send, Sparkles, Stethoscope, Tag } from 'lucide-react';
 import { supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
 import { bilingual, useLanguage } from '../lib/language-context';
 import {
@@ -20,6 +20,20 @@ import {
   type WaitlistSearchResult,
 } from '../lib/copilotWaitlist';
 import { fetchBookingCatalog, fetchBookingPriceQuote, fetchStaffSlots, type PriceQuoteItem } from '../lib/onlineBooking';
+import {
+  CATALOG_SLUG_PATTERN,
+  catalogRowMatchesQuery,
+  mapDoctorRows,
+  mapEligibilityRows,
+  mapServiceRows,
+  parseDoctorDraftParameters,
+  parseDoctorServiceDraftParameters,
+  parsePriceText,
+  parseServiceDraftParameters,
+  type DoctorCatalogItem,
+  type EligibilityItem,
+  type ServiceCatalogItem,
+} from '../lib/copilotAdminCatalog';
 
 type StaffRole = 'receptionist' | 'administrator';
 type PatientSearchResult = {
@@ -94,6 +108,47 @@ type AppointmentOptions = {
   quoteItems: PriceQuoteItem[];
   totalPriceEgp: number | null;
 };
+type DoctorDraft = {
+  id: number;
+  action: 'create' | 'update';
+  slug: string;
+  slugText: string;
+  nameAr: string;
+  nameEn: string;
+  specialtyAr: string;
+  specialtyEn: string;
+  bioAr: string;
+  bioEn: string;
+  yearsText: string;
+  imageUrl: string;
+  isActive: boolean;
+};
+type ServiceDraft = {
+  id: number;
+  action: 'create' | 'update';
+  slug: string;
+  slugText: string;
+  nameAr: string;
+  nameEn: string;
+  descriptionAr: string;
+  descriptionEn: string;
+  durationText: string;
+  bufferText: string;
+  priceText: string;
+  painLevel: string;
+  isActive: boolean;
+};
+type EligibilityDraft = {
+  id: number;
+  action: 'create' | 'update';
+  doctorSlug: string;
+  serviceSlug: string;
+  serviceNameEn: string | null;
+  servicePriceEgp: number | null;
+  currentOverride: number | null;
+  priceText: string;
+};
+type EligibilitySelection = { doctorSlug: string; eligibility: EligibilityItem };
 type Message = { id: number; role: 'user' | 'agent'; text: string };
 
 const STAFF_TABS = new Set([
@@ -138,6 +193,39 @@ async function staffAppointmentRequest(path: string, init: RequestInit = {}, ide
   });
   const body = await response.json().catch(() => null);
   return { response, body };
+}
+
+/** Administrator catalog RPC seam (issue #185). Every `admin_*` RPC is a
+ *  SECURITY DEFINER function that rechecks `is_clinic_administrator()` on
+ *  the server and stamps `clinic_admin_audit` with the caller's identity, so
+ *  authorization and audit stay authoritative regardless of what the copilot
+ *  requested. Receptionist tokens fail the internal check with
+ *  `code: 'forbidden'`; anonymous callers are refused at PostgREST level. */
+async function adminCatalogRpc(name: string, args: Record<string, unknown> = {}) {
+  if (!supabase) throw new Error('backend_unavailable');
+  const { data, error } = await supabase.rpc(name, args);
+  if (error) {
+    const status = (error as { code?: string }).code;
+    if (status === '42501') throw new Error('admin_access_required');
+    throw new Error('catalog_unavailable');
+  }
+  if (data && typeof data === 'object' && data.ok === false && data.code === 'forbidden') {
+    throw new Error('admin_access_required');
+  }
+  return data as { ok: boolean; code?: string | null } & Record<string, unknown>;
+}
+
+/** Blank / non-numeric optional text falls back to "unset" (null); a valid
+ *  non-negative integer string stays the configured value, so the draft
+ *  never confuses unset with a configured zero. */
+function parseCatalogNumberText(text: string, min: number): number | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < min) {
+    throw new Error(min === 0 ? 'invalid_buffer' : 'invalid_duration');
+  }
+  return value;
 }
 
 function toAppointmentSearchResult(item: Record<string, unknown>): AppointmentSearchResult | null {
@@ -271,6 +359,30 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   const [appointmentOptions, setAppointmentOptions] = useState<AppointmentOptions | null>(null);
   const selectedAppointmentRef = useRef<AppointmentSearchResult | null>(null);
   const appointmentOptionsRef = useRef<AppointmentOptions | null>(null);
+  const [doctorMatches, setDoctorMatches] = useState<DoctorCatalogItem[]>([]);
+  const [selectedDoctor, setSelectedDoctor] = useState<DoctorCatalogItem | null>(null);
+  const [doctorDraft, setDoctorDraft] = useState<DoctorDraft | null>(null);
+  const [doctorDraftBusy, setDoctorDraftBusy] = useState(false);
+  const [doctorDraftError, setDoctorDraftError] = useState('');
+  const [doctorDraftStatus, setDoctorDraftStatus] = useState('');
+  const [serviceMatches, setServiceMatches] = useState<ServiceCatalogItem[]>([]);
+  const [selectedService, setSelectedService] = useState<ServiceCatalogItem | null>(null);
+  const [serviceDraft, setServiceDraft] = useState<ServiceDraft | null>(null);
+  const [serviceDraftBusy, setServiceDraftBusy] = useState(false);
+  const [serviceDraftError, setServiceDraftError] = useState('');
+  const [serviceDraftStatus, setServiceDraftStatus] = useState('');
+  const [eligibilityMatches, setEligibilityMatches] = useState<EligibilitySelection[]>([]);
+  const [selectedEligibility, setSelectedEligibility] = useState<EligibilitySelection | null>(null);
+  const [eligibilityDraft, setEligibilityDraft] = useState<EligibilityDraft | null>(null);
+  const [eligibilityDraftBusy, setEligibilityDraftBusy] = useState(false);
+  const [eligibilityDraftError, setEligibilityDraftError] = useState('');
+  const [eligibilityDraftStatus, setEligibilityDraftStatus] = useState('');
+  const selectedDoctorRef = useRef<DoctorCatalogItem | null>(null);
+  const selectedServiceRef = useRef<ServiceCatalogItem | null>(null);
+  const selectedEligibilityRef = useRef<EligibilitySelection | null>(null);
+  const lastDoctorSearchRef = useRef<string | null>(null);
+  const lastServiceSearchRef = useRef<string | null>(null);
+  const lastEligibilitySearchRef = useRef<string | null>(null);
   const draftId = useRef(0);
   const messageId = useRef(0);
 
@@ -956,6 +1068,440 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
     }
   };
 
+  // --- Administrator catalog (issue #185) -----------------------------------
+  // Doctor, service, and eligibility drafts. Reads and writes go through the
+  // admin_* SECURITY DEFINER RPCs, so the server rechecks the administrator
+  // role on every call — a receptionist or patient token is denied even if
+  // the assistant tries these tools. The client-side role guard below only
+  // spares non-administrators a pointless round trip; it is never the
+  // authorization boundary.
+
+  const requireAdministrator = () => {
+    if (role !== 'administrator') throw new Error('admin_access_required');
+  };
+
+  const catalogErrorCodeCopy: Record<string, [string, string]> = {
+    duplicate: ['يوجد سجل بنفس المعرّف بالفعل.', 'A record with this identifier already exists.'],
+    not_found: ['لم يُعد العنصر موجودًا؛ حدّث نتائج البحث وحاول مرة أخرى.', 'The record no longer exists; refresh the search and retry.'],
+    invalid_slug: ['المعرّف يجب أن يكون أحرفًا إنجليزية صغيرة وأرقامًا وشرطات فقط.', 'The identifier must be lowercase letters, numbers, and dashes only.'],
+    invalid_price: ['السعر غير صالح؛ استخدم رقمًا غير سالب.', 'The price is invalid; use a non-negative number.'],
+    invalid_duration: ['المدة يجب أن تكون دقيقة واحدة على الأقل.', 'The duration must be at least one minute.'],
+    invalid_buffer: ['الفاصل الزمني غير صالح.', 'The buffer time is invalid.'],
+    invalid_bio_ar: ['النبذة العربية غير صالحة.', 'The Arabic bio is invalid.'],
+    invalid_bio_en: ['النبذة الإنجليزية غير صالحة.', 'The English bio is invalid.'],
+    invalid_years_experience: ['سنوات الخبرة يجب أن تكون رقمًا بين 0 و80.', 'Years of experience must be a number between 0 and 80.'],
+    invalid_image_url: ['رابط الصورة يجب أن يكون رابط http(s) صالحًا.', 'The image URL must be a valid http(s) link.'],
+    unsupported_doctor_field: ['أحد حقول الطبيب غير مسموح بها.', 'One of the doctor fields is not allowed.'],
+    unsupported_service_field: ['أحد حقول الخدمة غير مسموح بها.', 'One of the service fields is not allowed.'],
+    unsupported_eligibility_field: ['أحد حقول الأهلية غير مسموح بها.', 'One of the eligibility fields is not allowed.'],
+    unknown_field: ['أحد الحقول غير مسموح بها.', 'One of the fields is not allowed.'],
+    empty_update: ['لا يوجد أي تغيير للحفظ.', 'There is no change to save.'],
+    no_doctor_changes: ['لا يوجد أي تغيير في بيانات الطبيب.', 'There is no change to the doctor profile.'],
+    no_service_changes: ['لا يوجد أي تغيير في بيانات الخدمة.', 'There is no change to the service.'],
+    missing_doctor_fields: ['أكمل اسمي الطبيب وتخصصيه قبل التأكيد.', 'Complete the doctor names and specialties before confirming.'],
+    missing_service_fields: ['أكمل اسمي الخدمة قبل التأكيد.', 'Complete the service names before confirming.'],
+    missing_price: ['أدخل سعر الأهلية أو اتركه فارغًا للوراثة.', 'Enter an eligibility price or leave it blank to inherit.'],
+    select_doctor_first: ['اختر طبيبًا من نتائج البحث أولًا.', 'Select a doctor from the search results first.'],
+    select_service_first: ['اختر خدمة من نتائج البحث أولًا.', 'Select a service from the search results first.'],
+    select_eligibility_first: ['اختر زوج الطبيب والخدمة أولًا.', 'Select the doctor/service pair first.'],
+    admin_access_required: ['هذه العملية مخصصة لمدير العيادة بعد تسجيل الدخول.', 'This action requires a signed-in clinic administrator.'],
+  };
+  const catalogErrorText = (code: string) => {
+    const entry = catalogErrorCodeCopy[code];
+    if (entry) return copy(entry[0], entry[1]);
+    return copy('تعذر حفظ التغيير. تحقق من البيانات وحاول مجددًا.', 'Could not save the change. Check the details and retry.');
+  };
+
+  const selectDoctor = (doctor: DoctorCatalogItem) => {
+    selectedDoctorRef.current = doctor;
+    setSelectedDoctor(doctor);
+    setDoctorDraftStatus(copy(`تم اختيار الطبيب ${doctor.name_en} (${doctor.slug}).`, `Doctor ${doctor.name_en} (${doctor.slug}) selected.`));
+  };
+
+  const searchAdminDoctors = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    if (Object.keys(parameters).some((key) => key !== 'query')) throw new Error('unsupported_doctor_field');
+    const search = typeof parameters.query === 'string' ? parameters.query.trim() : '';
+    if (search.length > 100) throw new Error('invalid_query');
+    const result = await adminCatalogRpc('admin_list_doctors');
+    const rows = mapDoctorRows(Array.isArray(result.doctors) ? result.doctors : [])
+      .filter((doctor) => catalogRowMatchesQuery(search, [
+        { value: doctor.slug }, { value: doctor.name_ar }, { value: doctor.name_en }, { value: doctor.specialty_en },
+      ]))
+      .slice(0, 20);
+    lastDoctorSearchRef.current = search;
+    setDoctorMatches(rows);
+    setSelectedDoctor(null);
+    selectedDoctorRef.current = null;
+    return JSON.stringify({
+      total: rows.length,
+      items: rows.map((doctor) => ({
+        slug: doctor.slug, name_ar: doctor.name_ar, name_en: doctor.name_en,
+        specialty_en: doctor.specialty_en, years_experience: doctor.years_experience, is_active: doctor.is_active,
+      })),
+      note: 'Administrator-only catalog read. Use prepare_doctor_draft to prepare a create or update draft; nothing saves until the administrator confirms in the page.',
+    });
+  };
+
+  const prepareDoctorDraft = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    const parsed = parseDoctorDraftParameters(parameters, selectedDoctorRef.current);
+    if (!parsed.ok) throw new Error(parsed.code);
+    const spec = parsed.value;
+    const patch = spec.patch;
+    const nextDraft: DoctorDraft = {
+      id: ++draftId.current,
+      action: spec.action,
+      slug: spec.slug,
+      slugText: spec.slug,
+      nameAr: String(patch.name_ar ?? ''),
+      nameEn: String(patch.name_en ?? ''),
+      specialtyAr: String(patch.specialty_ar ?? ''),
+      specialtyEn: String(patch.specialty_en ?? ''),
+      bioAr: typeof patch.bio_ar === 'string' ? patch.bio_ar : '',
+      bioEn: typeof patch.bio_en === 'string' ? patch.bio_en : '',
+      yearsText: patch.years_experience === null || patch.years_experience === undefined ? '' : String(patch.years_experience),
+      imageUrl: typeof patch.image_url === 'string' ? patch.image_url : '',
+      isActive: patch.is_active !== false,
+    };
+    setDoctorDraft(nextDraft);
+    setDoctorDraftError('');
+    setDoctorDraftStatus('');
+    return JSON.stringify({
+      status: 'draft_prepared',
+      action: spec.action,
+      doctor: { slug: spec.slug, ...(spec.action === 'update' ? { current: selectedDoctorRef.current?.name_en ?? null } : {}) },
+      proposed_values: patch,
+      saved: false,
+      requires_explicit_staff_confirmation_in_the_page: true,
+    });
+  };
+
+  const discardDoctorDraft = () => {
+    setDoctorDraft(null);
+    setDoctorDraftError('');
+    setDoctorDraftStatus(copy('تم تجاهل مسودة الطبيب دون حفظ أي تغيير.', 'Doctor draft discarded without saving changes.'));
+  };
+
+  const confirmDoctorDraft = async () => {
+    if (!doctorDraft || doctorDraftBusy) return;
+    setDoctorDraftBusy(true);
+    setDoctorDraftError('');
+    setDoctorDraftStatus('');
+    try {
+      // Re-validate the edited draft through the same pure parser used at
+      // prepare time; the server revalidates everything again authoritatively.
+      const parsed = parseDoctorDraftParameters({
+        action: doctorDraft.action,
+        ...(doctorDraft.action === 'create'
+          ? { slug: doctorDraft.slugText }
+          : { slug: doctorDraft.slug }),
+        name_ar: doctorDraft.nameAr,
+        name_en: doctorDraft.nameEn,
+        specialty_ar: doctorDraft.specialtyAr,
+        specialty_en: doctorDraft.specialtyEn,
+        bio_ar: doctorDraft.bioAr,
+        bio_en: doctorDraft.bioEn,
+        years_experience: doctorDraft.yearsText.trim() === '' ? null : Number(doctorDraft.yearsText.trim()),
+        image_url: doctorDraft.imageUrl.trim() === '' ? null : doctorDraft.imageUrl.trim(),
+        is_active: doctorDraft.isActive,
+      }, selectedDoctorRef.current);
+      if (!parsed.ok) throw new Error(parsed.code);
+      const spec = parsed.value;
+      const result = spec.action === 'create'
+        ? await adminCatalogRpc('admin_create_doctor', { p_patch: { ...spec.patch, slug: spec.slug } })
+        : await adminCatalogRpc('admin_update_doctor', { p_doctor: spec.slug, p_patch: spec.patch });
+      if (!result.ok) throw new Error(typeof result.code === 'string' ? result.code : 'catalog_unavailable');
+      setDoctorDraft(null);
+      setDoctorDraftStatus(spec.action === 'create'
+        ? copy(`تم إنشاء ملف الطبيب ${spec.slug} بعد تأكيدك.`, `Doctor profile ${spec.slug} created after your confirmation.`)
+        : copy(`تم تحديث ملف الطبيب ${spec.slug} بعد تأكيدك.`, `Doctor profile ${spec.slug} updated after your confirmation.`));
+      if (lastDoctorSearchRef.current !== null) {
+        const refreshed = await adminCatalogRpc('admin_list_doctors');
+        setDoctorMatches(mapDoctorRows(Array.isArray(refreshed.doctors) ? refreshed.doctors : [])
+          .filter((doctor) => catalogRowMatchesQuery(lastDoctorSearchRef.current ?? '', [
+            { value: doctor.slug }, { value: doctor.name_ar }, { value: doctor.name_en }, { value: doctor.specialty_en },
+          ])).slice(0, 20));
+      }
+    } catch (error) {
+      setDoctorDraftError(catalogErrorText(error instanceof Error ? error.message : 'catalog_unavailable'));
+    } finally {
+      setDoctorDraftBusy(false);
+    }
+  };
+
+  const selectService = (service: ServiceCatalogItem) => {
+    selectedServiceRef.current = service;
+    setSelectedService(service);
+    setServiceDraftStatus(copy(`تم اختيار الخدمة ${service.name_en} (${service.slug}).`, `Service ${service.name_en} (${service.slug}) selected.`));
+  };
+
+  const searchAdminServices = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    if (Object.keys(parameters).some((key) => key !== 'query')) throw new Error('unsupported_service_field');
+    const search = typeof parameters.query === 'string' ? parameters.query.trim() : '';
+    if (search.length > 100) throw new Error('invalid_query');
+    const result = await adminCatalogRpc('admin_list_services');
+    const rows = mapServiceRows(Array.isArray(result.services) ? result.services : [])
+      .filter((service) => catalogRowMatchesQuery(search, [
+        { value: service.slug }, { value: service.name_ar }, { value: service.name_en },
+      ]))
+      .slice(0, 20);
+    lastServiceSearchRef.current = search;
+    setServiceMatches(rows);
+    setSelectedService(null);
+    selectedServiceRef.current = null;
+    return JSON.stringify({
+      total: rows.length,
+      items: rows.map((service) => ({
+        slug: service.slug, name_ar: service.name_ar, name_en: service.name_en,
+        duration_minutes: service.duration_minutes, buffer_minutes: service.buffer_minutes,
+        price_egp: service.price_egp, is_active: service.is_active,
+      })),
+      note: 'price_egp null means unpriced and zero means free. Use prepare_service_draft to prepare a create or update draft; nothing saves until the administrator confirms in the page.',
+    });
+  };
+
+  const prepareServiceDraft = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    const parsed = parseServiceDraftParameters(parameters, selectedServiceRef.current);
+    if (!parsed.ok) throw new Error(parsed.code);
+    const spec = parsed.value;
+    const patch = spec.patch;
+    const nextDraft: ServiceDraft = {
+      id: ++draftId.current,
+      action: spec.action,
+      slug: spec.slug,
+      slugText: spec.slug,
+      nameAr: String(patch.name_ar ?? ''),
+      nameEn: String(patch.name_en ?? ''),
+      descriptionAr: typeof patch.description_ar === 'string' ? patch.description_ar : '',
+      descriptionEn: typeof patch.description_en === 'string' ? patch.description_en : '',
+      durationText: patch.duration_minutes === null || patch.duration_minutes === undefined ? '' : String(patch.duration_minutes),
+      bufferText: patch.buffer_minutes === null || patch.buffer_minutes === undefined ? '' : String(patch.buffer_minutes),
+      priceText: patch.price_egp === null || patch.price_egp === undefined ? '' : String(patch.price_egp),
+      painLevel: typeof patch.pain_level === 'string' ? patch.pain_level : '',
+      isActive: patch.is_active !== false,
+    };
+    setServiceDraft(nextDraft);
+    setServiceDraftError('');
+    setServiceDraftStatus('');
+    return JSON.stringify({
+      status: 'draft_prepared',
+      action: spec.action,
+      service: { slug: spec.slug },
+      proposed_values: patch,
+      unset_vs_zero: 'duration/buffer/price text empty means unset (null); zero is a configured value such as a free price or no buffer.',
+      saved: false,
+      requires_explicit_staff_confirmation_in_the_page: true,
+    });
+  };
+
+  const discardServiceDraft = () => {
+    setServiceDraft(null);
+    setServiceDraftError('');
+    setServiceDraftStatus(copy('تم تجاهل مسودة الخدمة دون حفظ أي تغيير.', 'Service draft discarded without saving changes.'));
+  };
+
+  const confirmServiceDraft = async () => {
+    if (!serviceDraft || serviceDraftBusy) return;
+    setServiceDraftBusy(true);
+    setServiceDraftError('');
+    setServiceDraftStatus('');
+    try {
+      let duration: number | null;
+      try {
+        duration = parseCatalogNumberText(serviceDraft.durationText, 1);
+      } catch {
+        throw new Error('invalid_duration');
+      }
+      let buffer: number | null;
+      try {
+        buffer = parseCatalogNumberText(serviceDraft.bufferText, 0);
+      } catch {
+        throw new Error('invalid_buffer');
+      }
+      let price: number | null;
+      try {
+        price = parsePriceText(serviceDraft.priceText);
+      } catch {
+        throw new Error('invalid_price');
+      }
+      const parsed = parseServiceDraftParameters({
+        action: serviceDraft.action,
+        ...(serviceDraft.action === 'create'
+          ? { slug: serviceDraft.slugText }
+          : { slug: serviceDraft.slug }),
+        name_ar: serviceDraft.nameAr,
+        name_en: serviceDraft.nameEn,
+        description_ar: serviceDraft.descriptionAr,
+        description_en: serviceDraft.descriptionEn,
+        duration_minutes: duration,
+        buffer_minutes: buffer,
+        price_egp: price,
+        pain_level: serviceDraft.painLevel || null,
+        is_active: serviceDraft.isActive,
+      }, selectedServiceRef.current);
+      if (!parsed.ok) throw new Error(parsed.code);
+      const spec = parsed.value;
+      const result = spec.action === 'create'
+        ? await adminCatalogRpc('admin_create_service', { p_patch: { ...spec.patch, slug: spec.slug } })
+        : await adminCatalogRpc('admin_update_service', { p_service: spec.slug, p_patch: spec.patch });
+      if (!result.ok) throw new Error(typeof result.code === 'string' ? result.code : 'catalog_unavailable');
+      setServiceDraft(null);
+      setServiceDraftStatus(spec.action === 'create'
+        ? copy(`تم إنشاء الخدمة ${spec.slug} بعد تأكيدك.`, `Service ${spec.slug} created after your confirmation.`)
+        : copy(`تم تحديث الخدمة ${spec.slug} بعد تأكيدك.`, `Service ${spec.slug} updated after your confirmation.`));
+      if (lastServiceSearchRef.current !== null) {
+        const refreshed = await adminCatalogRpc('admin_list_services');
+        setServiceMatches(mapServiceRows(Array.isArray(refreshed.services) ? refreshed.services : [])
+          .filter((service) => catalogRowMatchesQuery(lastServiceSearchRef.current ?? '', [
+            { value: service.slug }, { value: service.name_ar }, { value: service.name_en },
+          ])).slice(0, 20));
+      }
+    } catch (error) {
+      setServiceDraftError(catalogErrorText(error instanceof Error ? error.message : 'catalog_unavailable'));
+    } finally {
+      setServiceDraftBusy(false);
+    }
+  };
+
+  const selectEligibility = (entry: EligibilitySelection) => {
+    selectedEligibilityRef.current = entry;
+    setSelectedEligibility(entry);
+    setEligibilityDraftStatus(copy(
+      `تم اختيار أهلية الخدمة ${entry.eligibility.service_slug} للطبيب ${entry.doctorSlug}.`,
+      `Eligibility for service ${entry.eligibility.service_slug} of doctor ${entry.doctorSlug} selected.`,
+    ));
+  };
+
+  const searchDoctorServiceEligibility = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    const allowed = new Set(['doctor_slug', 'query']);
+    if (Object.keys(parameters).some((key) => !allowed.has(key))) throw new Error('unsupported_eligibility_field');
+    const doctorSlug = typeof parameters.doctor_slug === 'string' ? parameters.doctor_slug.trim() : '';
+    if (!CATALOG_SLUG_PATTERN.test(doctorSlug) || doctorSlug.length > 120) throw new Error('invalid_slug');
+    const search = typeof parameters.query === 'string' ? parameters.query.trim() : '';
+    if (search.length > 100) throw new Error('invalid_query');
+    const result = await adminCatalogRpc('admin_list_doctor_services', { p_doctor: doctorSlug });
+    if (!result.ok) throw new Error(typeof result.code === 'string' ? result.code : 'catalog_unavailable');
+    const rows = mapEligibilityRows(Array.isArray(result.eligibility) ? result.eligibility : [])
+      .filter((eligibility) => catalogRowMatchesQuery(search, [
+        { value: eligibility.service_slug }, { value: eligibility.service_name_ar }, { value: eligibility.service_name_en },
+      ]))
+      .slice(0, 20);
+    const selections = rows.map((eligibility) => ({ doctorSlug, eligibility }));
+    lastEligibilitySearchRef.current = doctorSlug;
+    setEligibilityMatches(selections);
+    setSelectedEligibility(null);
+    selectedEligibilityRef.current = null;
+    return JSON.stringify({
+      total: rows.length,
+      items: rows.map((eligibility) => ({
+        service_slug: eligibility.service_slug,
+        service_name_en: eligibility.service_name_en,
+        service_is_active: eligibility.service_is_active,
+        effective_price_egp: eligibility.price_egp,
+        price_source: eligibility.price_source,
+      })),
+      price_note: 'effective price is the per-doctor override when price_source is override, otherwise the inherited service price; unset means no price is configured.',
+      note: 'Administrator-only read. Use prepare_doctor_service_draft to add a pair or change its override price; nothing saves until the administrator confirms in the page.',
+    });
+  };
+
+  const prepareEligibilityDraft = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
+    const parsed = parseDoctorServiceDraftParameters(parameters, selectedEligibilityRef.current);
+    if (!parsed.ok) throw new Error(parsed.code);
+    const spec = parsed.value;
+    const selected = selectedEligibilityRef.current?.eligibility ?? null;
+    const selectedServiceForDraft = selectedServiceRef.current?.slug === spec.serviceSlug
+      ? selectedServiceRef.current
+      : null;
+    const nextDraft: EligibilityDraft = {
+      id: ++draftId.current,
+      action: spec.action,
+      doctorSlug: spec.doctorSlug,
+      serviceSlug: spec.serviceSlug,
+      serviceNameEn: selected?.service_name_en ?? selectedServiceForDraft?.name_en ?? null,
+      servicePriceEgp: selected?.service_price_egp ?? selectedServiceForDraft?.price_egp ?? null,
+      currentOverride: spec.action === 'update' ? selected?.override_price_egp ?? null : null,
+      priceText: spec.overridePriceEgp === null ? '' : String(spec.overridePriceEgp),
+    };
+    setEligibilityDraft(nextDraft);
+    setEligibilityDraftError('');
+    setEligibilityDraftStatus('');
+    return JSON.stringify({
+      status: 'draft_prepared',
+      action: spec.action,
+      eligibility: {
+        doctor: spec.doctorSlug,
+        service: spec.serviceSlug,
+        proposed_override_price_egp: spec.overridePriceEgp,
+        proposed_effective_price_egp: spec.overridePriceEgp ?? selected?.service_price_egp ?? null,
+      },
+      unset_vs_zero: 'override null inherits the service price; zero is a configured free override.',
+      saved: false,
+      requires_explicit_staff_confirmation_in_the_page: true,
+    });
+  };
+
+  const discardEligibilityDraft = () => {
+    setEligibilityDraft(null);
+    setEligibilityDraftError('');
+    setEligibilityDraftStatus(copy('تم تجاهل مسودة الأهلية دون حفظ أي تغيير.', 'Eligibility draft discarded without saving changes.'));
+  };
+
+  const confirmEligibilityDraft = async () => {
+    if (!eligibilityDraft || eligibilityDraftBusy) return;
+    setEligibilityDraftBusy(true);
+    setEligibilityDraftError('');
+    setEligibilityDraftStatus('');
+    try {
+      let overridePrice: number | null;
+      try {
+        overridePrice = parsePriceText(eligibilityDraft.priceText);
+      } catch {
+        throw new Error('invalid_price');
+      }
+      const parsed = parseDoctorServiceDraftParameters({
+        action: eligibilityDraft.action,
+        doctor_slug: eligibilityDraft.doctorSlug,
+        service_slug: eligibilityDraft.serviceSlug,
+        price_egp: eligibilityDraft.action === 'create' && overridePrice === null ? undefined : overridePrice,
+      }, selectedEligibilityRef.current);
+      if (!parsed.ok) throw new Error(parsed.code);
+      const spec = parsed.value;
+      const result = spec.action === 'create'
+        ? await adminCatalogRpc('admin_add_doctor_service', {
+            p_doctor: spec.doctorSlug,
+            p_service: spec.serviceSlug,
+            ...(spec.overridePriceEgp !== null ? { p_price_egp: spec.overridePriceEgp } : {}),
+          })
+        : await adminCatalogRpc('admin_update_doctor_service', {
+            p_doctor: spec.doctorSlug,
+            p_service: spec.serviceSlug,
+            p_patch: { price_egp: spec.overridePriceEgp },
+          });
+      if (!result.ok) throw new Error(typeof result.code === 'string' ? result.code : 'catalog_unavailable');
+      setEligibilityDraft(null);
+      setEligibilityDraftStatus(spec.action === 'create'
+        ? copy(`تم إتاحة الخدمة ${spec.serviceSlug} للطبيب ${spec.doctorSlug} بعد تأكيدك.`, `Service ${spec.serviceSlug} is now offered by doctor ${spec.doctorSlug} after your confirmation.`)
+        : copy(`تم تحديث سعر ${spec.serviceSlug} للطبيب ${spec.doctorSlug} بعد تأكيدك.`, `The ${spec.serviceSlug} price for doctor ${spec.doctorSlug} was updated after your confirmation.`));
+      if (lastEligibilitySearchRef.current !== null) {
+        const refreshed = await adminCatalogRpc('admin_list_doctor_services', { p_doctor: lastEligibilitySearchRef.current });
+        if (refreshed.ok) {
+          setEligibilityMatches(mapEligibilityRows(Array.isArray(refreshed.eligibility) ? refreshed.eligibility : [])
+            .map((eligibility) => ({ doctorSlug: lastEligibilitySearchRef.current ?? '', eligibility })));
+        }
+      }
+    } catch (error) {
+      setEligibilityDraftError(catalogErrorText(error instanceof Error ? error.message : 'catalog_unavailable'));
+    } finally {
+      setEligibilityDraftBusy(false);
+    }
+  };
+
   const stopConversation = useCallback(async () => {
     const conversation = conversationRef.current;
     conversationRef.current = null;
@@ -1023,6 +1569,12 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
           search_staff_appointments: async (parameters: Record<string, unknown>) => searchStaffAppointments(parameters),
           search_appointment_slots: async (parameters: Record<string, unknown>) => searchAppointmentSlots(parameters),
           prepare_appointment_draft: async (parameters: Record<string, unknown>) => prepareAppointmentDraft(parameters),
+          search_admin_doctors: async (parameters: Record<string, unknown>) => searchAdminDoctors(parameters),
+          prepare_doctor_draft: async (parameters: Record<string, unknown>) => prepareDoctorDraft(parameters),
+          search_admin_services: async (parameters: Record<string, unknown>) => searchAdminServices(parameters),
+          prepare_service_draft: async (parameters: Record<string, unknown>) => prepareServiceDraft(parameters),
+          search_doctor_service_eligibility: async (parameters: Record<string, unknown>) => searchDoctorServiceEligibility(parameters),
+          prepare_doctor_service_draft: async (parameters: Record<string, unknown>) => prepareEligibilityDraft(parameters),
         },
         onConnect: () => {
           setConnected(true);
@@ -1100,7 +1652,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
           {!connected && <p className="text-xs text-neutral-500">{copy('يتطلب بدء المساعد السماح باستخدام الميكروفون. الجلسة الصوتية خاصة بحساب الموظف الحالي.', 'Starting the assistant requests microphone access. The voice session is issued for the signed-in staff account.')}</p>}
           {errorMessage && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{errorMessage}</p>}
           <div className="max-h-64 space-y-2 overflow-y-auto rounded-xl bg-neutral-50 p-3" aria-live="polite">
-            {messages.length === 0 && <p className="text-sm text-neutral-500">{copy('يمكنك البحث عن سجل مريض أو طلبات قائمة الانتظار، وتجهيز مسودة تغيير، ومراجعة ملخص الملاحظات أو لوحة الاستقبال. لا يُحفظ أي تغيير قبل تأكيدك من داخل الصفحة.', 'Search patient records or waitlist requests, prepare a change draft, and review feedback or reception summaries. Changes are not saved until you confirm them here.')}</p>}
+            {messages.length === 0 && <p className="text-sm text-neutral-500">{copy('يمكنك البحث عن سجل مريض أو طلبات قائمة الانتظار، وتجهيز مسودة تغيير، ومراجعة ملخص الملاحظات أو لوحة الاستقبال. يمكن لمدير العيادة أيضًا تجهيز مسودات الأطباء والخدمات وأسعار الأهلية. لا يُحفظ أي تغيير قبل تأكيدك من داخل الصفحة.', 'Search patient records or waitlist requests, prepare a change draft, and review feedback or reception summaries. Administrators can also prepare doctor, service, and eligibility price drafts. Changes are not saved until you confirm them here.')}</p>}
             {messages.map((message) => <p key={message.id} className={`max-w-[90%] rounded-xl px-3 py-2 text-sm ${message.role === 'user' ? 'ms-auto bg-primary-100 text-primary-950' : 'me-auto bg-white text-neutral-800 shadow-sm'}`}>{message.text}</p>)}
           </div>
           <form className="flex gap-2" onSubmit={submitMessage}>
@@ -1291,6 +1843,171 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
               <button type="button" className="btn-primary text-sm" onClick={() => void confirmAppointmentDraft()} disabled={appointmentDraftBusy}>
                 {appointmentDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                 {appointmentDraft.action === 'create' ? copy('تأكيد إنشاء الموعد', 'Confirm appointment') : appointmentDraft.action === 'reschedule' ? copy('تأكيد تغيير الموعد', 'Confirm reschedule') : appointmentDraft.action === 'cancel' ? copy('تأكيد إلغاء الموعد', 'Confirm cancellation') : copy('تأكيد تحديث الحالة', 'Confirm status change')}
+              </button>
+            </section>
+          )}
+          {doctorMatches.length > 0 && (
+            <div className="rounded-xl border border-neutral-200 p-3" data-testid="staff-copilot-doctor-matches">
+              <h4 className="mb-2 flex items-center gap-2 text-sm font-semibold text-neutral-800"><Stethoscope className="h-4 w-4" />{copy('ملفات الأطباء — اختر طبيبًا لتحديثه', 'Doctor profiles — select one to update')}</h4>
+              <ul className="space-y-2">
+                {doctorMatches.map((doctor) => <li key={doctor.slug} className="rounded-lg bg-neutral-50 px-3 py-2 text-sm">
+                  <button type="button" className="w-full text-start" onClick={() => selectDoctor(doctor)} aria-pressed={selectedDoctor?.slug === doctor.slug}>
+                    <strong>{doctor.name_en}</strong><span className="ms-2 text-xs text-neutral-500">{doctor.slug} · {doctor.is_active ? copy('مُتاح', 'active') : copy('موقوف', 'inactive')}</span>
+                    <p className="text-neutral-600">{doctor.specialty_en || doctor.specialty_ar}</p>
+                    {selectedDoctor?.slug === doctor.slug && <span className="text-xs font-medium text-primary-700">{copy('الطبيب المحدد', 'Selected doctor')}</span>}
+                  </button>
+                </li>)}
+              </ul>
+            </div>
+          )}
+          {doctorDraftStatus && <p role="status" className="text-sm text-emerald-700">{doctorDraftStatus}</p>}
+          {doctorDraftError && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{doctorDraftError}</p>}
+          {doctorDraft && (
+            <section className="rounded-xl border border-primary-200 bg-primary-50/40 p-4 space-y-3" aria-label={copy('مسودة ملف الطبيب', 'Doctor profile draft')} data-testid="staff-copilot-doctor-draft">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 className="font-semibold text-sm">{doctorDraft.action === 'create' ? copy('مسودة إضافة طبيب', 'New doctor draft') : copy('مسودة تعديل ملف الطبيب', 'Doctor profile update draft')}</h4>
+                  <p className="text-xs text-neutral-600">{copy('لم يُحفظ أي تغيير بعد. راجع الحقول وأكد الحفظ.', 'Nothing has been saved yet. Review the fields and confirm to save.')}</p>
+                </div>
+                <button type="button" className="btn-outline py-1.5 px-2 text-xs" onClick={discardDoctorDraft}>{copy('تجاهل المسودة', 'Discard draft')}</button>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-3">
+                {doctorDraft.action === 'create'
+                  ? <label className="text-xs text-neutral-600">{copy('المعرّف (بالإنجليزية، شرطات فقط)', 'Slug (English, dashes)')}<input className="input-field mt-1" value={doctorDraft.slugText} maxLength={120} onChange={(event) => setDoctorDraft((current) => current ? { ...current, slugText: event.target.value } : current)} /></label>
+                  : <p className="text-xs text-neutral-600 self-end">{copy('الطبيب', 'Doctor')}: <strong>{doctorDraft.slug}</strong></p>}
+                <label className="flex items-center gap-2 text-xs text-neutral-600 self-end">
+                  <input type="checkbox" checked={doctorDraft.isActive} onChange={(event) => setDoctorDraft((current) => current ? { ...current, isActive: event.target.checked } : current)} />
+                  {copy('مُتاح للحجز', 'Active for booking')}
+                </label>
+                <label className="text-xs text-neutral-600">{copy('الاسم بالعربية', 'Arabic name')}<input className="input-field mt-1" value={doctorDraft.nameAr} maxLength={200} onChange={(event) => setDoctorDraft((current) => current ? { ...current, nameAr: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('الاسم بالإنجليزية', 'English name')}<input className="input-field mt-1" value={doctorDraft.nameEn} maxLength={200} onChange={(event) => setDoctorDraft((current) => current ? { ...current, nameEn: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('التخصص بالعربية', 'Arabic specialty')}<input className="input-field mt-1" value={doctorDraft.specialtyAr} maxLength={500} onChange={(event) => setDoctorDraft((current) => current ? { ...current, specialtyAr: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('التخصص بالإنجليزية', 'English specialty')}<input className="input-field mt-1" value={doctorDraft.specialtyEn} maxLength={500} onChange={(event) => setDoctorDraft((current) => current ? { ...current, specialtyEn: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('سنوات الخبرة (اتركه فارغًا = غير محدد)', 'Years of experience (blank = unset)')}<input className="input-field mt-1" type="number" min={0} max={80} value={doctorDraft.yearsText} onChange={(event) => setDoctorDraft((current) => current ? { ...current, yearsText: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('رابط الصورة (اختياري)', 'Image URL (optional)')}<input className="input-field mt-1" value={doctorDraft.imageUrl} maxLength={500} onChange={(event) => setDoctorDraft((current) => current ? { ...current, imageUrl: event.target.value } : current)} /></label>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-3">
+                <label className="text-xs text-neutral-600">{copy('نبذة بالعربية', 'Arabic bio')}<textarea className="input-field mt-1" rows={2} maxLength={1000} value={doctorDraft.bioAr} onChange={(event) => setDoctorDraft((current) => current ? { ...current, bioAr: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('نبذة بالإنجليزية', 'English bio')}<textarea className="input-field mt-1" rows={2} maxLength={1000} value={doctorDraft.bioEn} onChange={(event) => setDoctorDraft((current) => current ? { ...current, bioEn: event.target.value } : current)} /></label>
+              </div>
+              <button type="button" className="btn-primary text-sm" onClick={() => void confirmDoctorDraft()} disabled={doctorDraftBusy || doctorDraft.nameAr.trim().length === 0 || doctorDraft.nameEn.trim().length === 0 || (doctorDraft.action === 'create' && !CATALOG_SLUG_PATTERN.test(doctorDraft.slugText.trim()))}>
+                {doctorDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                {doctorDraft.action === 'create' ? copy('تأكيد إضافة الطبيب', 'Confirm doctor creation') : copy('تأكيد تحديث ملف الطبيب', 'Confirm doctor update')}
+              </button>
+            </section>
+          )}
+          {serviceMatches.length > 0 && (
+            <div className="rounded-xl border border-neutral-200 p-3" data-testid="staff-copilot-service-matches">
+              <h4 className="mb-2 flex items-center gap-2 text-sm font-semibold text-neutral-800"><Tag className="h-4 w-4" />{copy('الخدمات — اختر خدمة لتحديثها', 'Services — select one to update')}</h4>
+              <ul className="space-y-2">
+                {serviceMatches.map((service) => <li key={service.slug} className="rounded-lg bg-neutral-50 px-3 py-2 text-sm">
+                  <button type="button" className="w-full text-start" onClick={() => selectService(service)} aria-pressed={selectedService?.slug === service.slug}>
+                    <strong>{service.name_en}</strong><span className="ms-2 text-xs text-neutral-500">{service.slug} · {service.is_active ? copy('مُتاحة', 'active') : copy('موقوفة', 'inactive')}</span>
+                    <p className="text-neutral-600">{copy('المدة', 'Duration')}: {service.duration_minutes === null ? copy('غير محددة', 'Not set') : `${service.duration_minutes} ${copy('دقيقة', 'min')}`} · {copy('الفاصل', 'Buffer')}: {service.buffer_minutes === null ? copy('غير محدد', 'Not set') : `${service.buffer_minutes} ${copy('دقيقة', 'min')}`} · {copy('السعر', 'Price')}: {service.price_egp === null ? copy('غير محدد', 'Not set') : `${service.price_egp} EGP`}</p>
+                    {selectedService?.slug === service.slug && <span className="text-xs font-medium text-primary-700">{copy('الخدمة المحددة', 'Selected service')}</span>}
+                  </button>
+                </li>)}
+              </ul>
+            </div>
+          )}
+          {serviceDraftStatus && <p role="status" className="text-sm text-emerald-700">{serviceDraftStatus}</p>}
+          {serviceDraftError && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{serviceDraftError}</p>}
+          {serviceDraft && (
+            <section className="rounded-xl border border-primary-200 bg-primary-50/40 p-4 space-y-3" aria-label={copy('مسودة الخدمة', 'Service draft')} data-testid="staff-copilot-service-draft">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 className="font-semibold text-sm">{serviceDraft.action === 'create' ? copy('مسودة إضافة خدمة', 'New service draft') : copy('مسودة تعديل الخدمة', 'Service update draft')}</h4>
+                  <p className="text-xs text-neutral-600">{copy('لم يُحفظ أي تغيير بعد. الفراغ يعني قيمة غير محددة، والصفر قيمة مضبوطة (مثل سعر مجاني).', 'Nothing has been saved yet. Blank means unset; zero is a configured value (such as a free price).')}</p>
+                </div>
+                <button type="button" className="btn-outline py-1.5 px-2 text-xs" onClick={discardServiceDraft}>{copy('تجاهل المسودة', 'Discard draft')}</button>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-3">
+                {serviceDraft.action === 'create'
+                  ? <label className="text-xs text-neutral-600">{copy('المعرّف (بالإنجليزية، شرطات فقط)', 'Slug (English, dashes)')}<input className="input-field mt-1" value={serviceDraft.slugText} maxLength={120} onChange={(event) => setServiceDraft((current) => current ? { ...current, slugText: event.target.value } : current)} /></label>
+                  : <p className="text-xs text-neutral-600 self-end">{copy('الخدمة', 'Service')}: <strong>{serviceDraft.slug}</strong></p>}
+                <label className="flex items-center gap-2 text-xs text-neutral-600 self-end">
+                  <input type="checkbox" checked={serviceDraft.isActive} onChange={(event) => setServiceDraft((current) => current ? { ...current, isActive: event.target.checked } : current)} />
+                  {copy('مُتاحة للحجز', 'Active for booking')}
+                </label>
+                <label className="text-xs text-neutral-600">{copy('الاسم بالعربية', 'Arabic name')}<input className="input-field mt-1" value={serviceDraft.nameAr} maxLength={200} onChange={(event) => setServiceDraft((current) => current ? { ...current, nameAr: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('الاسم بالإنجليزية', 'English name')}<input className="input-field mt-1" value={serviceDraft.nameEn} maxLength={200} onChange={(event) => setServiceDraft((current) => current ? { ...current, nameEn: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('المدة بالدقائق (فراغ = غير قابلة للحجز)', 'Duration in minutes (blank = unbookable)')}<input className="input-field mt-1" type="number" min={1} max={1440} value={serviceDraft.durationText} onChange={(event) => setServiceDraft((current) => current ? { ...current, durationText: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('الفاصل بالدقائق (0 = بلا فاصل)', 'Buffer in minutes (0 = no buffer)')}<input className="input-field mt-1" type="number" min={0} max={1440} value={serviceDraft.bufferText} onChange={(event) => setServiceDraft((current) => current ? { ...current, bufferText: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('السعر بالجنيه (فراغ = غير مسعّر، 0 = مجاني)', 'Price in EGP (blank = unpriced, 0 = free)')}<input className="input-field mt-1" type="number" min={0} step="any" value={serviceDraft.priceText} onChange={(event) => setServiceDraft((current) => current ? { ...current, priceText: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('مستوى الألم', 'Pain level')}
+                  <select className="input-field mt-1" value={serviceDraft.painLevel} onChange={(event) => setServiceDraft((current) => current ? { ...current, painLevel: event.target.value } : current)}>
+                    <option value="">{copy('غير محدد', 'Not set')}</option>
+                    <option value="painless">{copy('بدون ألم', 'Painless')}</option>
+                    <option value="mild">{copy('خفيف', 'Mild')}</option>
+                    <option value="moderate">{copy('متوسط', 'Moderate')}</option>
+                  </select>
+                </label>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-3">
+                <label className="text-xs text-neutral-600">{copy('الوصف بالعربية', 'Arabic description')}<textarea className="input-field mt-1" rows={2} maxLength={2000} value={serviceDraft.descriptionAr} onChange={(event) => setServiceDraft((current) => current ? { ...current, descriptionAr: event.target.value } : current)} /></label>
+                <label className="text-xs text-neutral-600">{copy('الوصف بالإنجليزية', 'English description')}<textarea className="input-field mt-1" rows={2} maxLength={2000} value={serviceDraft.descriptionEn} onChange={(event) => setServiceDraft((current) => current ? { ...current, descriptionEn: event.target.value } : current)} /></label>
+              </div>
+              <button type="button" className="btn-primary text-sm" onClick={() => void confirmServiceDraft()} disabled={serviceDraftBusy || serviceDraft.nameAr.trim().length === 0 || serviceDraft.nameEn.trim().length === 0 || (serviceDraft.action === 'create' && !CATALOG_SLUG_PATTERN.test(serviceDraft.slugText.trim()))}>
+                {serviceDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                {serviceDraft.action === 'create' ? copy('تأكيد إضافة الخدمة', 'Confirm service creation') : copy('تأكيد تحديث الخدمة', 'Confirm service update')}
+              </button>
+            </section>
+          )}
+          {eligibilityMatches.length > 0 && (
+            <div className="rounded-xl border border-neutral-200 p-3" data-testid="staff-copilot-eligibility-matches">
+              <h4 className="mb-2 flex items-center gap-2 text-sm font-semibold text-neutral-800"><ListChecks className="h-4 w-4" />{copy('أهلية الطبيب للخدمات — اختر زوجًا لتحديث سعره', 'Doctor-service eligibility — select a pair to update its price')}</h4>
+              <ul className="space-y-2">
+                {eligibilityMatches.map((entry) => <li key={entry.eligibility.service_slug} className="rounded-lg bg-neutral-50 px-3 py-2 text-sm">
+                  <button type="button" className="w-full text-start" onClick={() => selectEligibility(entry)} aria-pressed={selectedEligibility?.eligibility.service_slug === entry.eligibility.service_slug && selectedEligibility?.doctorSlug === entry.doctorSlug}>
+                    <strong>{entry.eligibility.service_name_en ?? entry.eligibility.service_slug}</strong><span className="ms-2 text-xs text-neutral-500">{entry.eligibility.service_slug} · {entry.doctorSlug}</span>
+                    <p className="text-neutral-600">
+                      {copy('السعر الفعلي', 'Effective price')}: {entry.eligibility.price_egp === null
+                        ? copy('غير محدد', 'Not set')
+                        : `${entry.eligibility.price_egp} EGP`}
+                      {' · '}
+                      {entry.eligibility.price_source === 'override'
+                        ? copy('سعر مخصص لهذا الطبيب', 'per-doctor override')
+                        : entry.eligibility.price_source === 'inherited'
+                          ? copy('موروث من سعر الخدمة', 'inherited from the service price')
+                          : copy('لا يوجد سعر مضبوط', 'no price configured')}
+                    </p>
+                    {selectedEligibility?.eligibility.service_slug === entry.eligibility.service_slug && selectedEligibility?.doctorSlug === entry.doctorSlug && <span className="text-xs font-medium text-primary-700">{copy('الزوج المحدد', 'Selected pair')}</span>}
+                  </button>
+                </li>)}
+              </ul>
+            </div>
+          )}
+          {eligibilityDraftStatus && <p role="status" className="text-sm text-emerald-700">{eligibilityDraftStatus}</p>}
+          {eligibilityDraftError && <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{eligibilityDraftError}</p>}
+          {eligibilityDraft && (
+            <section className="rounded-xl border border-primary-200 bg-primary-50/40 p-4 space-y-3" aria-label={copy('مسودة أهلية الطبيب', 'Doctor-service eligibility draft')} data-testid="staff-copilot-eligibility-draft">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 className="font-semibold text-sm">{eligibilityDraft.action === 'create' ? copy('مسودة إتاحة خدمة لطبيب', 'New eligibility draft') : copy('مسودة تحديث سعر الأهلية', 'Eligibility price update draft')}</h4>
+                  <p className="text-xs text-neutral-600">{copy('لم يُحفظ أي تغيير بعد. راجع القيم وأكد الحفظ.', 'Nothing has been saved yet. Review the values and confirm to save.')}</p>
+                </div>
+                <button type="button" className="btn-outline py-1.5 px-2 text-xs" onClick={discardEligibilityDraft}>{copy('تجاهل المسودة', 'Discard draft')}</button>
+              </div>
+              <p className="text-sm text-neutral-700">{copy('الطبيب', 'Doctor')}: <strong>{eligibilityDraft.doctorSlug}</strong> · {copy('الخدمة', 'Service')}: <strong>{eligibilityDraft.serviceSlug}</strong></p>
+              {eligibilityDraft.action === 'update' && (
+                <p className="text-xs text-neutral-600">
+                  {copy('سعر الخدمة', 'Service price')}: {eligibilityDraft.servicePriceEgp === null ? copy('غير محدد', 'Not set') : `${eligibilityDraft.servicePriceEgp} EGP`}
+                  {' · '}
+                  {copy('السعر المخصص الحالي', 'Current override')}: {eligibilityDraft.currentOverride === null ? copy('لا يوجد (موروث)', 'None (inherited)') : `${eligibilityDraft.currentOverride} EGP`}
+                </p>
+              )}
+              <label className="block text-xs text-neutral-600">
+                {copy('السعر المخصص بالجنيه (فراغ = وراثة سعر الخدمة، 0 = مجاني)', 'Override price in EGP (blank = inherit the service price, 0 = free)')}
+                <input className="input-field mt-1 max-w-xs" type="number" min={0} step="any" value={eligibilityDraft.priceText} onChange={(event) => setEligibilityDraft((current) => current ? { ...current, priceText: event.target.value } : current)} />
+              </label>
+              <p className="text-xs text-neutral-600">
+                {copy('السعر الفعلي بعد الحفظ', 'Effective price after saving')}: {eligibilityDraft.priceText.trim() === ''
+                  ? (eligibilityDraft.servicePriceEgp === null ? copy('غير محدد', 'Not set') : `${eligibilityDraft.servicePriceEgp} EGP (${copy('موروث', 'inherited')})`)
+                  : `${eligibilityDraft.priceText.trim()} EGP (${copy('مخصص', 'override')})`}
+              </p>
+              <button type="button" className="btn-primary text-sm" onClick={() => void confirmEligibilityDraft()} disabled={eligibilityDraftBusy}>
+                {eligibilityDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                {eligibilityDraft.action === 'create' ? copy('تأكيد إتاحة الخدمة', 'Confirm eligibility') : copy('تأكيد تحديث السعر', 'Confirm price update')}
               </button>
             </section>
           )}
