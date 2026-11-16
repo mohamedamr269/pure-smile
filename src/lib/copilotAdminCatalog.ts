@@ -54,6 +54,9 @@ export type EligibilityItem = {
 };
 
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** The catalog slug grammar the admin RPCs enforce server-side. */
+export const CATALOG_SLUG_PATTERN = SLUG;
 const PAIN_LEVELS = new Set(['painless', 'mild', 'moderate']);
 
 const isText = (value: unknown, min: number, max: number): value is string =>
@@ -128,8 +131,17 @@ export function toEligibilityItem(item: Record<string, unknown>): EligibilityIte
   };
 }
 
-export function mapDoctorRows(rows: readonly unknown[]): DoctorCatalogItem[] {
-  return rows
+/** Shared confirm-time price parsing: blank means unset (null), anything
+ *  else must be a finite non-negative number. Throws `invalid_price`. */
+export function parsePriceText(text: string): number | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value < 0) throw new Error('invalid_price');
+  return value;
+}
+
+export function mapDoctorRows(rows: readonly unknown[]): DoctorCatalogItem[] {  return rows
     .map((row) => toDoctorCatalogItem(row as Record<string, unknown>))
     .filter((row): row is DoctorCatalogItem => row !== null);
 }
@@ -165,9 +177,11 @@ const DOCTOR_DRAFT_FIELDS = new Set([
   'bio_ar', 'bio_en', 'years_experience', 'image_url', 'is_active',
 ]);
 
-export type DoctorDraftSpec =
-  | { action: 'create'; slug: string; patch: Record<string, string | number | boolean | null> }
-  | { action: 'update'; slug: string; patch: Record<string, string | number | boolean | null> };
+export type DoctorDraftSpec = {
+  action: 'create' | 'update';
+  slug: string;
+  patch: Record<string, string | number | boolean | null>;
+};
 
 export type DraftParseResult<T> = { ok: true; value: T } | { ok: false; code: string };
 
@@ -296,9 +310,11 @@ const SERVICE_DRAFT_FIELDS = new Set([
   'duration_minutes', 'buffer_minutes', 'price_egp', 'pain_level', 'is_active',
 ]);
 
-export type ServiceDraftSpec =
-  | { action: 'create'; slug: string; patch: Record<string, string | number | boolean | null> }
-  | { action: 'update'; slug: string; patch: Record<string, string | number | boolean | null> };
+export type ServiceDraftSpec = {
+  action: 'create' | 'update';
+  slug: string;
+  patch: Record<string, string | number | boolean | null>;
+};
 
 /**
  * Validate one `prepare_service_draft` tool call. `duration_minutes` must be

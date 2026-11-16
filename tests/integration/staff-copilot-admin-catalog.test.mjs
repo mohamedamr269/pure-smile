@@ -233,10 +233,16 @@ describeLocal('staff copilot administrator catalog flows on isolated Supabase', 
     }
 
     const anonymous = createClient(TEST_URL, ANON_KEY, { auth: { persistSession: false } });
-    const deniedAnonymous = await anonymous.rpc('admin_list_doctors');
-    assert.ok(deniedAnonymous.error, 'anonymous callers cannot execute admin catalog RPCs');
-    const deniedAnonymousWrite = await anonymous.rpc('admin_create_doctor', { p_patch: { slug: 'dr-anon-deny' } });
-    assert.ok(deniedAnonymousWrite.error, 'anonymous callers cannot write admin catalog RPCs');
+    for (const [name, args] of [
+      ['admin_list_doctors', {}],
+      ['admin_list_doctor_services', { p_doctor: DOCTOR_SLUG }],
+      ['admin_create_doctor', { p_patch: { slug: 'dr-anon-deny', name_ar: 'x', name_en: 'y', specialty_ar: 'x', specialty_en: 'y' } }],
+      ['admin_add_doctor_service', { p_doctor: DOCTOR_SLUG, p_service: SERVICE_SLUG }],
+      ['admin_update_doctor_service', { p_doctor: DOCTOR_SLUG, p_service: SERVICE_SLUG, p_patch: { price_egp: 5 } }],
+    ]) {
+      const deniedAnonymous = await anonymous.rpc(name, args);
+      assert.ok(deniedAnonymous.error, `anonymous callers cannot execute ${name}`);
+    }
 
     await admin.client.auth.signOut();
     await receptionist.client.auth.signOut();

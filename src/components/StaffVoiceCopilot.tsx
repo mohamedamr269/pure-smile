@@ -21,12 +21,14 @@ import {
 } from '../lib/copilotWaitlist';
 import { fetchBookingCatalog, fetchBookingPriceQuote, fetchStaffSlots, type PriceQuoteItem } from '../lib/onlineBooking';
 import {
+  CATALOG_SLUG_PATTERN,
   catalogRowMatchesQuery,
   mapDoctorRows,
   mapEligibilityRows,
   mapServiceRows,
   parseDoctorDraftParameters,
   parseDoctorServiceDraftParameters,
+  parsePriceText,
   parseServiceDraftParameters,
   type DoctorCatalogItem,
   type EligibilityItem,
@@ -1070,7 +1072,13 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   // Doctor, service, and eligibility drafts. Reads and writes go through the
   // admin_* SECURITY DEFINER RPCs, so the server rechecks the administrator
   // role on every call — a receptionist or patient token is denied even if
-  // the assistant tries these tools.
+  // the assistant tries these tools. The client-side role guard below only
+  // spares non-administrators a pointless round trip; it is never the
+  // authorization boundary.
+
+  const requireAdministrator = () => {
+    if (role !== 'administrator') throw new Error('admin_access_required');
+  };
 
   const catalogErrorCodeCopy: Record<string, [string, string]> = {
     duplicate: ['يوجد سجل بنفس المعرّف بالفعل.', 'A record with this identifier already exists.'],
@@ -1079,8 +1087,23 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
     invalid_price: ['السعر غير صالح؛ استخدم رقمًا غير سالب.', 'The price is invalid; use a non-negative number.'],
     invalid_duration: ['المدة يجب أن تكون دقيقة واحدة على الأقل.', 'The duration must be at least one minute.'],
     invalid_buffer: ['الفاصل الزمني غير صالح.', 'The buffer time is invalid.'],
+    invalid_bio_ar: ['النبذة العربية غير صالحة.', 'The Arabic bio is invalid.'],
+    invalid_bio_en: ['النبذة الإنجليزية غير صالحة.', 'The English bio is invalid.'],
+    invalid_years_experience: ['سنوات الخبرة يجب أن تكون رقمًا بين 0 و80.', 'Years of experience must be a number between 0 and 80.'],
+    invalid_image_url: ['رابط الصورة يجب أن يكون رابط http(s) صالحًا.', 'The image URL must be a valid http(s) link.'],
+    unsupported_doctor_field: ['أحد حقول الطبيب غير مسموح بها.', 'One of the doctor fields is not allowed.'],
+    unsupported_service_field: ['أحد حقول الخدمة غير مسموح بها.', 'One of the service fields is not allowed.'],
+    unsupported_eligibility_field: ['أحد حقول الأهلية غير مسموح بها.', 'One of the eligibility fields is not allowed.'],
     unknown_field: ['أحد الحقول غير مسموح بها.', 'One of the fields is not allowed.'],
     empty_update: ['لا يوجد أي تغيير للحفظ.', 'There is no change to save.'],
+    no_doctor_changes: ['لا يوجد أي تغيير في بيانات الطبيب.', 'There is no change to the doctor profile.'],
+    no_service_changes: ['لا يوجد أي تغيير في بيانات الخدمة.', 'There is no change to the service.'],
+    missing_doctor_fields: ['أكمل اسمي الطبيب وتخصصيه قبل التأكيد.', 'Complete the doctor names and specialties before confirming.'],
+    missing_service_fields: ['أكمل اسمي الخدمة قبل التأكيد.', 'Complete the service names before confirming.'],
+    missing_price: ['أدخل سعر الأهلية أو اتركه فارغًا للوراثة.', 'Enter an eligibility price or leave it blank to inherit.'],
+    select_doctor_first: ['اختر طبيبًا من نتائج البحث أولًا.', 'Select a doctor from the search results first.'],
+    select_service_first: ['اختر خدمة من نتائج البحث أولًا.', 'Select a service from the search results first.'],
+    select_eligibility_first: ['اختر زوج الطبيب والخدمة أولًا.', 'Select the doctor/service pair first.'],
     admin_access_required: ['هذه العملية مخصصة لمدير العيادة بعد تسجيل الدخول.', 'This action requires a signed-in clinic administrator.'],
   };
   const catalogErrorText = (code: string) => {
@@ -1096,6 +1119,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   };
 
   const searchAdminDoctors = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
     if (Object.keys(parameters).some((key) => key !== 'query')) throw new Error('unsupported_doctor_field');
     const search = typeof parameters.query === 'string' ? parameters.query.trim() : '';
     if (search.length > 100) throw new Error('invalid_query');
@@ -1120,6 +1144,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   };
 
   const prepareDoctorDraft = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
     const parsed = parseDoctorDraftParameters(parameters, selectedDoctorRef.current);
     if (!parsed.ok) throw new Error(parsed.code);
     const spec = parsed.value;
@@ -1212,6 +1237,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   };
 
   const searchAdminServices = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
     if (Object.keys(parameters).some((key) => key !== 'query')) throw new Error('unsupported_service_field');
     const search = typeof parameters.query === 'string' ? parameters.query.trim() : '';
     if (search.length > 100) throw new Error('invalid_query');
@@ -1237,6 +1263,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   };
 
   const prepareServiceDraft = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
     const parsed = parseServiceDraftParameters(parameters, selectedServiceRef.current);
     if (!parsed.ok) throw new Error(parsed.code);
     const spec = parsed.value;
@@ -1295,13 +1322,10 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
         throw new Error('invalid_buffer');
       }
       let price: number | null;
-      const priceText = serviceDraft.priceText.trim();
-      if (!priceText) {
-        price = null;
-      } else {
-        const value = Number(priceText);
-        if (!Number.isFinite(value) || value < 0) throw new Error('invalid_price');
-        price = value;
+      try {
+        price = parsePriceText(serviceDraft.priceText);
+      } catch {
+        throw new Error('invalid_price');
       }
       const parsed = parseServiceDraftParameters({
         action: serviceDraft.action,
@@ -1352,10 +1376,11 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   };
 
   const searchDoctorServiceEligibility = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
     const allowed = new Set(['doctor_slug', 'query']);
     if (Object.keys(parameters).some((key) => !allowed.has(key))) throw new Error('unsupported_eligibility_field');
     const doctorSlug = typeof parameters.doctor_slug === 'string' ? parameters.doctor_slug.trim() : '';
-    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(doctorSlug) || doctorSlug.length > 120) throw new Error('invalid_slug');
+    if (!CATALOG_SLUG_PATTERN.test(doctorSlug) || doctorSlug.length > 120) throw new Error('invalid_slug');
     const search = typeof parameters.query === 'string' ? parameters.query.trim() : '';
     if (search.length > 100) throw new Error('invalid_query');
     const result = await adminCatalogRpc('admin_list_doctor_services', { p_doctor: doctorSlug });
@@ -1385,17 +1410,21 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   };
 
   const prepareEligibilityDraft = async (parameters: Record<string, unknown>) => {
+    requireAdministrator();
     const parsed = parseDoctorServiceDraftParameters(parameters, selectedEligibilityRef.current);
     if (!parsed.ok) throw new Error(parsed.code);
     const spec = parsed.value;
     const selected = selectedEligibilityRef.current?.eligibility ?? null;
+    const selectedServiceForDraft = selectedServiceRef.current?.slug === spec.serviceSlug
+      ? selectedServiceRef.current
+      : null;
     const nextDraft: EligibilityDraft = {
       id: ++draftId.current,
       action: spec.action,
       doctorSlug: spec.doctorSlug,
       serviceSlug: spec.serviceSlug,
-      serviceNameEn: selected?.service_name_en ?? null,
-      servicePriceEgp: selected?.service_price_egp ?? null,
+      serviceNameEn: selected?.service_name_en ?? selectedServiceForDraft?.name_en ?? null,
+      servicePriceEgp: selected?.service_price_egp ?? selectedServiceForDraft?.price_egp ?? null,
       currentOverride: spec.action === 'update' ? selected?.override_price_egp ?? null : null,
       priceText: spec.overridePriceEgp === null ? '' : String(spec.overridePriceEgp),
     };
@@ -1409,8 +1438,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
         doctor: spec.doctorSlug,
         service: spec.serviceSlug,
         proposed_override_price_egp: spec.overridePriceEgp,
-        proposed_effective_price_egp: spec.overridePriceEgp
-          ?? (spec.action === 'update' ? selected?.service_price_egp ?? null : selected?.service_price_egp ?? null),
+        proposed_effective_price_egp: spec.overridePriceEgp ?? selected?.service_price_egp ?? null,
       },
       unset_vs_zero: 'override null inherits the service price; zero is a configured free override.',
       saved: false,
@@ -1431,13 +1459,10 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
     setEligibilityDraftStatus('');
     try {
       let overridePrice: number | null;
-      const priceText = eligibilityDraft.priceText.trim();
-      if (!priceText) {
-        overridePrice = null;
-      } else {
-        const value = Number(priceText);
-        if (!Number.isFinite(value) || value < 0) throw new Error('invalid_price');
-        overridePrice = value;
+      try {
+        overridePrice = parsePriceText(eligibilityDraft.priceText);
+      } catch {
+        throw new Error('invalid_price');
       }
       const parsed = parseDoctorServiceDraftParameters({
         action: eligibilityDraft.action,
@@ -1865,7 +1890,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
                 <label className="text-xs text-neutral-600">{copy('نبذة بالعربية', 'Arabic bio')}<textarea className="input-field mt-1" rows={2} maxLength={1000} value={doctorDraft.bioAr} onChange={(event) => setDoctorDraft((current) => current ? { ...current, bioAr: event.target.value } : current)} /></label>
                 <label className="text-xs text-neutral-600">{copy('نبذة بالإنجليزية', 'English bio')}<textarea className="input-field mt-1" rows={2} maxLength={1000} value={doctorDraft.bioEn} onChange={(event) => setDoctorDraft((current) => current ? { ...current, bioEn: event.target.value } : current)} /></label>
               </div>
-              <button type="button" className="btn-primary text-sm" onClick={() => void confirmDoctorDraft()} disabled={doctorDraftBusy || doctorDraft.nameAr.trim().length === 0 || doctorDraft.nameEn.trim().length === 0 || (doctorDraft.action === 'create' && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(doctorDraft.slugText.trim()))}>
+              <button type="button" className="btn-primary text-sm" onClick={() => void confirmDoctorDraft()} disabled={doctorDraftBusy || doctorDraft.nameAr.trim().length === 0 || doctorDraft.nameEn.trim().length === 0 || (doctorDraft.action === 'create' && !CATALOG_SLUG_PATTERN.test(doctorDraft.slugText.trim()))}>
                 {doctorDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                 {doctorDraft.action === 'create' ? copy('تأكيد إضافة الطبيب', 'Confirm doctor creation') : copy('تأكيد تحديث ملف الطبيب', 'Confirm doctor update')}
               </button>
@@ -1922,7 +1947,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
                 <label className="text-xs text-neutral-600">{copy('الوصف بالعربية', 'Arabic description')}<textarea className="input-field mt-1" rows={2} maxLength={2000} value={serviceDraft.descriptionAr} onChange={(event) => setServiceDraft((current) => current ? { ...current, descriptionAr: event.target.value } : current)} /></label>
                 <label className="text-xs text-neutral-600">{copy('الوصف بالإنجليزية', 'English description')}<textarea className="input-field mt-1" rows={2} maxLength={2000} value={serviceDraft.descriptionEn} onChange={(event) => setServiceDraft((current) => current ? { ...current, descriptionEn: event.target.value } : current)} /></label>
               </div>
-              <button type="button" className="btn-primary text-sm" onClick={() => void confirmServiceDraft()} disabled={serviceDraftBusy || serviceDraft.nameAr.trim().length === 0 || serviceDraft.nameEn.trim().length === 0 || (serviceDraft.action === 'create' && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(serviceDraft.slugText.trim()))}>
+              <button type="button" className="btn-primary text-sm" onClick={() => void confirmServiceDraft()} disabled={serviceDraftBusy || serviceDraft.nameAr.trim().length === 0 || serviceDraft.nameEn.trim().length === 0 || (serviceDraft.action === 'create' && !CATALOG_SLUG_PATTERN.test(serviceDraft.slugText.trim()))}>
                 {serviceDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                 {serviceDraft.action === 'create' ? copy('تأكيد إضافة الخدمة', 'Confirm service creation') : copy('تأكيد تحديث الخدمة', 'Confirm service update')}
               </button>
@@ -1977,9 +2002,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
               </label>
               <p className="text-xs text-neutral-600">
                 {copy('السعر الفعلي بعد الحفظ', 'Effective price after saving')}: {eligibilityDraft.priceText.trim() === ''
-                  ? eligibilityDraft.action === 'update'
-                    ? (eligibilityDraft.servicePriceEgp === null ? copy('غير محدد', 'Not set') : `${eligibilityDraft.servicePriceEgp} EGP (${copy('موروث', 'inherited')})`)
-                    : (eligibilityDraft.servicePriceEgp === null ? copy('غير محدد', 'Not set') : `${eligibilityDraft.servicePriceEgp} EGP (${copy('موروث', 'inherited')})`)
+                  ? (eligibilityDraft.servicePriceEgp === null ? copy('غير محدد', 'Not set') : `${eligibilityDraft.servicePriceEgp} EGP (${copy('موروث', 'inherited')})`)
                   : `${eligibilityDraft.priceText.trim()} EGP (${copy('مخصص', 'override')})`}
               </p>
               <button type="button" className="btn-primary text-sm" onClick={() => void confirmEligibilityDraft()} disabled={eligibilityDraftBusy}>
