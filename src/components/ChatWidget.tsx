@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
+import { Conversation } from '@elevenlabs/client';
 import {
   X,
   Send,
@@ -13,7 +14,7 @@ import {
 } from 'lucide-react';
 import { useLanguage } from '../lib/language-context';
 import { supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
-import { openVoiceCall, voiceCallCopy } from '../lib/voiceCall';
+import { voiceCallCopy } from '../lib/voiceCall';
 
 const MAX_TEXT_LENGTH = 2_000;
 const MAX_MEDIA_BYTES = 2 * 1024 * 1024;
@@ -107,14 +108,16 @@ export default function ChatWidget() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotification, setShowNotification] = useState(true);
   const [sessionId, setSessionId] = useState<string | null>(loadChatSessionId);
-  // Issue #135: the chat entry offers an explicit choice — continue the
-  // written conversation on-site, or start a voice call with Milo, which
-  // opens the ElevenLabs Talk To agent in a separate tab. Sending any
-  // written message settles the choice as written chat.
-  const [entryChoice, setEntryChoice] = useState<'undecided' | 'written'>('undecided');
+  // Patients can choose written chat or a live ElevenLabs conversation in
+  // this same panel. The browser receives only a short-lived signed URL.
+  const [entryChoice, setEntryChoice] = useState<'undecided' | 'written' | 'voice'>('undecided');
+  const [voiceStatus, setVoiceStatus] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
+  const [voiceError, setVoiceError] = useState(false);
   const entryCopy = voiceCallCopy[isArabic ? 'ar' : 'en'];
   const sendingRef = useRef(false);
   const mediaObjectUrlsRef = useRef(new Set<string>());
+  const voiceConversationRef = useRef<Awaited<ReturnType<typeof Conversation.startSession>> | null>(null);
+  const voiceStartAbortRef = useRef<AbortController | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -139,8 +142,94 @@ export default function ChatWidget() {
     return () => clearTimeout(timer);
   }, []);
 
+  useEffect(() => () => {
+    voiceStartAbortRef.current?.abort();
+    void voiceConversationRef.current?.endSession();
+  }, []);
+
   const addMessage = (msg: Message) => {
     setMessages((prev) => [...prev, msg]);
+  };
+
+  const endVoiceConversation = async () => {
+    voiceStartAbortRef.current?.abort();
+    voiceStartAbortRef.current = null;
+    const conversation = voiceConversationRef.current;
+    voiceConversationRef.current = null;
+    if (conversation) {
+      try { await conversation.endSession(); } catch { /* the session may already be disconnected */ }
+    }
+    setVoiceStatus('idle');
+    setVoiceError(false);
+    setEntryChoice('written');
+  };
+
+  const startVoiceConversation = async () => {
+    if (!supabaseUrl || !supabaseAnonKey) {
+      setVoiceError(true);
+      setVoiceStatus('error');
+      setEntryChoice('voice');
+      return;
+    }
+
+    voiceStartAbortRef.current?.abort();
+    const controller = new AbortController();
+    voiceStartAbortRef.current = controller;
+    setEntryChoice('voice');
+    setVoiceStatus('connecting');
+    setVoiceError(false);
+    try {
+      const response = await fetch(`${supabaseUrl.replace(/\/+$/, '')}/functions/v1/chat-voice-session`, {
+        method: 'POST',
+        headers: {
+          apikey: supabaseAnonKey,
+          Authorization: `Bearer ${supabaseAnonKey}`,
+          'Content-Type': 'application/json',
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      const body = await response.json().catch(() => null);
+      const signedUrl = body?.data?.signed_url;
+      if (!response.ok || typeof signedUrl !== 'string') throw new Error('voice_session_unavailable');
+      if (controller.signal.aborted) return;
+
+      const conversation = await Conversation.startSession({
+        signedUrl,
+        onConnect: () => setVoiceStatus('connected'),
+        onDisconnect: () => {
+          voiceConversationRef.current = null;
+          setVoiceStatus('idle');
+          setEntryChoice('written');
+        },
+        onError: () => {
+          setVoiceError(true);
+          setVoiceStatus('error');
+        },
+        onMessage: ({ role, message }) => {
+          const content = message.trim();
+          if (!content || (role !== 'user' && role !== 'agent')) return;
+          addMessage({
+            id: crypto.randomUUID(),
+            sender: role === 'user' ? 'user' : 'bot',
+            type: 'text',
+            content,
+            timestamp: Date.now(),
+          });
+        },
+      });
+      if (controller.signal.aborted) {
+        await conversation.endSession();
+        return;
+      }
+      voiceConversationRef.current = conversation;
+    } catch {
+      if (controller.signal.aborted) return;
+      setVoiceError(true);
+      setVoiceStatus('error');
+    } finally {
+      if (voiceStartAbortRef.current === controller) voiceStartAbortRef.current = null;
+    }
   };
 
   const sendChatMessage = async (type: Message['type'], content: string, durationSeconds?: number) => {
@@ -276,7 +365,18 @@ export default function ChatWidget() {
     const text = input.trim();
     if (!text) return;
     setInput('');
+    if (voiceConversationRef.current && voiceStatus === 'connected') {
+      voiceConversationRef.current.sendUserMessage(text);
+      return;
+    }
     void sendChatMessage('text', text);
+  };
+
+  const closeChat = () => {
+    if (voiceConversationRef.current || voiceStartAbortRef.current || voiceStatus !== 'idle') {
+      void endVoiceConversation();
+    }
+    setIsOpen(false);
   };
 
   const handleQuickReply = (action: string) => {
@@ -442,7 +542,7 @@ export default function ChatWidget() {
                 {isArabic ? 'مساعد العيادة الإلكتروني' : 'Online — Virtual Dental Assistant'}
               </p>
             </div>
-            <button onClick={() => setIsOpen(false)} className="w-8 h-8 rounded-lg hover:bg-white/10 flex items-center justify-center transition-colors">
+            <button onClick={closeChat} className="w-8 h-8 rounded-lg hover:bg-white/10 flex items-center justify-center transition-colors">
               <X className="w-5 h-5 text-white" />
             </button>
           </div>
@@ -467,7 +567,7 @@ export default function ChatWidget() {
               </div>
             )}
 
-            {/* Entry choice (issue #135): written chat vs. voice call with Milo */}
+            {/* Entry choice: stay in text chat or start a live in-panel voice call. */}
             {messages.length === 1 && !typing && entryChoice === 'undecided' && (
               <div className="flex flex-col gap-2 pt-2">
                 <button
@@ -478,7 +578,7 @@ export default function ChatWidget() {
                   {entryCopy.writtenChat}
                 </button>
                 <button
-                  onClick={() => { void openVoiceCall(window); }}
+                  onClick={() => { void startVoiceConversation(); }}
                   className={`${ENTRY_OPTION_BASE_CLASS} bg-primary-600 border border-primary-600 text-white hover:bg-primary-700 focus-visible:ring-offset-2`}
                 >
                   <Phone className="w-4 h-4 flex-shrink-0" />
@@ -487,6 +587,53 @@ export default function ChatWidget() {
                 <p className="text-xs text-neutral-500 leading-relaxed px-1" role="note">
                   {entryCopy.notice}
                 </p>
+              </div>
+            )}
+
+            {entryChoice === 'voice' && (
+              <div className="flex flex-col gap-2 rounded-2xl border border-primary-100 bg-white p-3 shadow-sm" role="status" aria-live="polite">
+                <p className="text-sm text-neutral-700">
+                  {voiceStatus === 'connecting' ? entryCopy.connecting
+                    : voiceStatus === 'connected' ? entryCopy.connected
+                      : voiceError ? entryCopy.unavailable : entryCopy.microphone}
+                </p>
+                {voiceStatus === 'connected' && (
+                  <button
+                    type="button"
+                    onClick={() => { void endVoiceConversation(); }}
+                    className="flex items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                  >
+                    <Phone className="h-4 w-4 rotate-[135deg]" />
+                    {entryCopy.endCall}
+                  </button>
+                )}
+                {voiceStatus === 'error' && (
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => { void startVoiceConversation(); }}
+                      className="flex-1 rounded-xl bg-primary-600 px-4 py-2 text-sm font-semibold text-white hover:bg-primary-700"
+                    >
+                      {entryCopy.retry}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setVoiceStatus('idle'); setEntryChoice('written'); }}
+                      className="flex-1 rounded-xl border border-neutral-200 px-4 py-2 text-sm font-semibold text-neutral-700 hover:bg-neutral-50"
+                    >
+                      {entryCopy.continueText}
+                    </button>
+                  </div>
+                )}
+                {voiceStatus === 'connecting' && (
+                  <button
+                    type="button"
+                    onClick={() => { void endVoiceConversation(); }}
+                    className="self-start rounded-lg px-3 py-1.5 text-xs font-medium text-neutral-600 hover:bg-neutral-100"
+                  >
+                    {entryCopy.continueText}
+                  </button>
+                )}
               </div>
             )}
 
@@ -533,35 +680,50 @@ export default function ChatWidget() {
                 onChange={handleImageUpload}
                 className="hidden"
               />
-              <button
-                onClick={() => fileInputRef.current?.click()}
-                disabled={typing}
-                className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
-                aria-label="Upload image"
-              >
-                <ImagePlus className="w-5 h-5" />
-              </button>
-              <button
-                onClick={startRecording}
-                disabled={typing}
-                className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
-                aria-label="Record voice message"
-              >
-                <Mic className="w-5 h-5" />
-              </button>
+              {voiceStatus !== 'connected' && (
+                <>
+                  <button
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={typing || voiceStatus === 'connecting'}
+                    className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
+                    aria-label={isArabic ? 'رفع صورة' : 'Upload image'}
+                  >
+                    <ImagePlus className="w-5 h-5" />
+                  </button>
+                  <button
+                    onClick={startRecording}
+                    disabled={typing || voiceStatus === 'connecting'}
+                    className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
+                    aria-label={isArabic ? 'تسجيل رسالة صوتية' : 'Record voice message'}
+                  >
+                    <Mic className="w-5 h-5" />
+                  </button>
+                </>
+              )}
+              {voiceStatus === 'idle' && entryChoice !== 'undecided' && (
+                <button
+                  type="button"
+                  onClick={() => { void startVoiceConversation(); }}
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
+                  aria-label={entryCopy.voiceCall}
+                  title={entryCopy.voiceCall}
+                >
+                  <Phone className="w-5 h-5" />
+                </button>
+              )}
               <input
                 type="text"
                 maxLength={MAX_TEXT_LENGTH}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && sendTextMessage()}
-                disabled={typing}
-                placeholder="Type a message..."
+                disabled={typing || voiceStatus === 'connecting'}
+                placeholder={isArabic ? 'اكتب رسالة…' : 'Type a message...'}
                 className="flex-1 px-3 py-2 text-sm rounded-full bg-neutral-100 border-0 focus:outline-none focus:ring-2 focus:ring-primary-300 transition-all"
               />
               <button
                 onClick={sendTextMessage}
-                disabled={!input.trim() || typing}
+                disabled={!input.trim() || typing || voiceStatus === 'connecting'}
                 className="w-9 h-9 rounded-full bg-primary-600 text-white flex items-center justify-center hover:bg-primary-700 transition-all flex-shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
                 aria-label="Send message"
               >

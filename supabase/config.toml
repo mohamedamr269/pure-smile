@@ -407,6 +407,12 @@ deno_version = 2
 # validates the request itself and keeps webhook credentials server-side.
 verify_jwt = false
 
+[functions.chat-voice-session]
+# Public chat callers are anonymous. This endpoint checks exact browser origins,
+# rate limits with the internal service-role RPC, and only returns a temporary
+# ElevenLabs signed URL; the vendor API key remains in Edge Function secrets.
+verify_jwt = false
+
 [functions.public-clinic-api]
 # Unauthenticated, read-only public discovery API (issue #64). The caller is
 # an anonymous visitor, not a signed-in Supabase user, so the gateway must
