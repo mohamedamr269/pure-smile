@@ -11,10 +11,13 @@ import {
   Sparkles,
   MessageCircle,
   Phone,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { useLanguage } from '../lib/language-context';
 import { supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
 import { voiceCallCopy } from '../lib/voiceCall';
+import { isTypedVoiceEcho, routeTextMessage } from '../lib/chatTranscript';
 
 const MAX_TEXT_LENGTH = 2_000;
 const MAX_MEDIA_BYTES = 2 * 1024 * 1024;
@@ -35,20 +38,24 @@ function loadChatSessionId(): string | null {
 
 type Message = {
   id: string;
-  sender: 'user' | 'bot';
-  type: 'text' | 'image' | 'voice' | 'media';
-  content: string;
+  role: 'user' | 'agent';
+  type: 'text' | 'image' | 'voice' | 'media' | 'booking';
+  text: string;
   mediaType?: string;
   duration?: number;
   timestamp: number;
+  source: 'voice' | 'typed';
 };
+
+type MessageInput = Omit<Message, 'source'> & { source?: Message['source'] };
 
 const welcomeMessage: Message = {
   id: 'welcome',
-  sender: 'bot',
+  role: 'agent',
   type: 'text',
-  content: "Hi! I'm your virtual dental assistant. I can help you book an appointment or answer questions about our services. How can I help?",
+  text: "Hi! I'm your virtual dental assistant. I can help you book an appointment or answer questions about our services. How can I help?",
   timestamp: Date.now(),
+  source: 'typed',
 };
 
 const quickReplies = [
@@ -97,9 +104,9 @@ export default function ChatWidget() {
   const [isOpen, setIsOpen] = useState(false);
   const [messages, setMessages] = useState<Message[]>([{
     ...welcomeMessage,
-    content: isArabic
+    text: isArabic
       ? 'أهلًا بك! أنا مساعد العيادة، أقدر أساعدك في حجز موعد أو الإجابة عن أسئلتك حول خدماتنا. كيف أقدر أساعدك؟'
-      : welcomeMessage.content,
+      : welcomeMessage.text,
   }]);
   const [input, setInput] = useState('');
   const [isRecording, setIsRecording] = useState(false);
@@ -118,6 +125,7 @@ export default function ChatWidget() {
   const mediaObjectUrlsRef = useRef(new Set<string>());
   const voiceConversationRef = useRef<Awaited<ReturnType<typeof Conversation.startSession>> | null>(null);
   const voiceStartAbortRef = useRef<AbortController | null>(null);
+  const recentTypedVoiceMessagesRef = useRef<Array<{ text: string; timestamp: number }>>([]);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -147,8 +155,8 @@ export default function ChatWidget() {
     void voiceConversationRef.current?.endSession();
   }, []);
 
-  const addMessage = (msg: Message) => {
-    setMessages((prev) => [...prev, msg]);
+  const addMessage = (msg: MessageInput) => {
+    setMessages((prev) => [...prev, { ...msg, source: msg.source ?? 'typed' }]);
   };
 
   const endVoiceConversation = async () => {
@@ -209,13 +217,30 @@ export default function ChatWidget() {
         onMessage: ({ role, message }) => {
           const content = message.trim();
           if (!content || (role !== 'user' && role !== 'agent')) return;
+          const receivedAt = Date.now();
+          if (isTypedVoiceEcho(role, message, recentTypedVoiceMessagesRef.current, receivedAt)) return;
           addMessage({
             id: crypto.randomUUID(),
-            sender: role === 'user' ? 'user' : 'bot',
+            role,
             type: 'text',
-            content,
-            timestamp: Date.now(),
+            text: content,
+            timestamp: receivedAt,
+            source: 'voice',
           });
+        },
+        clientTools: {
+          show_booking_id: async (parameters: Record<string, unknown>) => {
+            if (typeof parameters?.booking_id !== 'string' || !parameters.booking_id) return 'invalid booking_id';
+            addMessage({
+              id: crypto.randomUUID(),
+              role: 'agent',
+              type: 'booking',
+              text: parameters.booking_id,
+              timestamp: Date.now(),
+              source: 'voice',
+            });
+            return 'shown';
+          },
         },
       });
       if (controller.signal.aborted) {
@@ -237,8 +262,8 @@ export default function ChatWidget() {
     const cleanContent = type === 'text' ? content.trim() : content;
     if (!cleanContent || (type === 'text' && cleanContent.length > MAX_TEXT_LENGTH)) {
       addMessage({
-        id: crypto.randomUUID(), sender: 'bot', type: 'text',
-        content: isArabic ? 'الرسالة النصية طويلة جدًا. الحد الأقصى 2000 حرف.' : 'That message is too long. Please keep it under 2,000 characters.',
+        id: crypto.randomUUID(), role: 'agent', type: 'text',
+        text: isArabic ? 'الرسالة النصية طويلة جدًا. الحد الأقصى 2000 حرف.' : 'That message is too long. Please keep it under 2,000 characters.',
         timestamp: Date.now(),
       });
       return;
@@ -247,11 +272,12 @@ export default function ChatWidget() {
     const messageId = crypto.randomUUID();
     const userMsg: Message = {
       id: messageId,
-      sender: 'user',
+      role: 'user',
       type,
-      content: cleanContent,
+      text: cleanContent,
       duration: durationSeconds,
       timestamp: Date.now(),
+      source: 'typed',
     };
     addMessage(userMsg);
     setEntryChoice('written');
@@ -338,9 +364,9 @@ export default function ChatWidget() {
       }
       addMessage({
         id: replyMessageId,
-        sender: 'bot',
+        role: 'agent',
         type: replyType,
-        content: replyContent,
+        text: replyContent,
         ...(replyMediaType ? { mediaType: replyMediaType } : {}),
         timestamp: Date.now(),
       });
@@ -348,9 +374,9 @@ export default function ChatWidget() {
     } catch {
       addMessage({
         id: crypto.randomUUID(),
-        sender: 'bot',
+        role: 'agent',
         type: 'text',
-        content: isArabic
+        text: isArabic
           ? 'تعذر إرسال الرسالة الآن. حاول مرة أخرى بعد قليل.'
           : 'Your message could not be sent. Please try again in a moment.',
         timestamp: Date.now(),
@@ -362,14 +388,39 @@ export default function ChatWidget() {
   };
 
   const sendTextMessage = () => {
-    const text = input.trim();
-    if (!text) return;
+    const exactText = input;
+    const route = routeTextMessage(exactText, voiceConversationRef.current !== null && voiceStatus === 'connected');
+    if (!route) return;
     setInput('');
-    if (voiceConversationRef.current && voiceStatus === 'connected') {
-      voiceConversationRef.current.sendUserMessage(text);
+    if (route.channel === 'voice' && voiceConversationRef.current) {
+      const now = Date.now();
+      addMessage({
+        id: crypto.randomUUID(),
+        role: 'user',
+        type: 'text',
+        text: route.text,
+        timestamp: now,
+        source: 'typed',
+      });
+      recentTypedVoiceMessagesRef.current = [
+        ...recentTypedVoiceMessagesRef.current.filter((typed) => now - typed.timestamp <= 3_000),
+        { text: route.text, timestamp: now },
+      ];
+      try {
+        voiceConversationRef.current.sendUserMessage(route.text);
+      } catch {
+        addMessage({
+          id: crypto.randomUUID(),
+          role: 'agent',
+          type: 'text',
+          text: isArabic ? 'تعذر إرسال الرسالة إلى المساعد الصوتي.' : 'The message could not be sent to the voice assistant.',
+          timestamp: Date.now(),
+          source: 'voice',
+        });
+      }
       return;
     }
-    void sendChatMessage('text', text);
+    void sendChatMessage('text', route.text);
   };
 
   const closeChat = () => {
@@ -388,8 +439,8 @@ export default function ChatWidget() {
     if (!file) return;
     if (!ALLOWED_IMAGE_TYPES.has(file.type) || file.size > MAX_MEDIA_BYTES) {
       addMessage({
-        id: crypto.randomUUID(), sender: 'bot', type: 'text',
-        content: isArabic ? 'ارفع صورة JPG أو PNG أو WebP لا يتجاوز حجمها 2 ميجابايت.' : 'Upload a JPG, PNG, or WebP image smaller than 2 MB.',
+        id: crypto.randomUUID(), role: 'agent', type: 'text',
+        text: isArabic ? 'ارفع صورة JPG أو PNG أو WebP لا يتجاوز حجمها 2 ميجابايت.' : 'Upload a JPG, PNG, or WebP image smaller than 2 MB.',
         timestamp: Date.now(),
       });
       e.target.value = '';
@@ -400,8 +451,8 @@ export default function ChatWidget() {
       if (typeof reader.result === 'string') void sendChatMessage('image', reader.result);
     };
     reader.onerror = () => addMessage({
-      id: crypto.randomUUID(), sender: 'bot', type: 'text',
-      content: isArabic ? 'تعذر قراءة الصورة. حاول رفعها مرة أخرى.' : 'The image could not be read. Please upload it again.',
+      id: crypto.randomUUID(), role: 'agent', type: 'text',
+      text: isArabic ? 'تعذر قراءة الصورة. حاول رفعها مرة أخرى.' : 'The image could not be read. Please upload it again.',
       timestamp: Date.now(),
     });
     reader.readAsDataURL(file);
@@ -422,8 +473,8 @@ export default function ChatWidget() {
         stream.getTracks().forEach((track) => track.stop());
         if (!ALLOWED_AUDIO_TYPES.has(blob.type) || blob.size > MAX_MEDIA_BYTES) {
           addMessage({
-            id: crypto.randomUUID(), sender: 'bot', type: 'text',
-            content: isArabic ? 'التسجيل الصوتي غير مدعوم أو أكبر من 2 ميجابايت.' : 'That audio format is not supported or the recording is larger than 2 MB.',
+            id: crypto.randomUUID(), role: 'agent', type: 'text',
+            text: isArabic ? 'التسجيل الصوتي غير مدعوم أو أكبر من 2 ميجابايت.' : 'That audio format is not supported or the recording is larger than 2 MB.',
             timestamp: Date.now(),
           });
           return;
@@ -433,8 +484,8 @@ export default function ChatWidget() {
           if (typeof reader.result === 'string') void sendChatMessage('voice', reader.result, recordingTime);
         };
         reader.onerror = () => addMessage({
-          id: crypto.randomUUID(), sender: 'bot', type: 'text',
-          content: isArabic ? 'تعذر قراءة التسجيل. حاول مرة أخرى.' : 'The recording could not be read. Please try again.',
+          id: crypto.randomUUID(), role: 'agent', type: 'text',
+          text: isArabic ? 'تعذر قراءة التسجيل. حاول مرة أخرى.' : 'The recording could not be read. Please try again.',
           timestamp: Date.now(),
         });
         reader.readAsDataURL(blob);
@@ -550,7 +601,7 @@ export default function ChatWidget() {
           {/* Messages */}
           <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3 bg-neutral-50">
             {messages.map((msg) => (
-              <MessageBubble key={msg.id} message={msg} />
+              <MessageBubble key={msg.id} message={msg} isArabic={isArabic} />
             ))}
             {typing && (
               <div className="flex items-end gap-2">
@@ -743,12 +794,13 @@ function formatTime(seconds: number) {
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
-function MessageBubble({ message }: { message: Message }) {
+function MessageBubble({ message, isArabic }: { message: Message; isArabic: boolean }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [audioDuration, setAudioDuration] = useState(message.duration ?? 0);
 
-  const isUser = message.sender === 'user';
+  const isUser = message.role === 'user';
 
   const togglePlay = () => {
     if (!audioRef.current) return;
@@ -772,19 +824,44 @@ function MessageBubble({ message }: { message: Message }) {
       <div className={`max-w-[75%] ${isUser ? 'items-end' : ''}`}>
         {message.type === 'text' && (
           <div
+            dir="auto"
             className={`px-4 py-2.5 text-sm leading-relaxed shadow-sm ${
               isUser
                 ? 'bg-primary-600 text-white rounded-2xl rounded-br-md'
                 : 'bg-white text-neutral-700 rounded-2xl rounded-bl-md border border-neutral-100'
             }`}
           >
-            {message.content}
+            {message.text}
+          </div>
+        )}
+
+        {message.type === 'booking' && (
+          <div className="rounded-2xl rounded-bl-md border border-primary-100 bg-white p-4 shadow-sm" aria-label={isArabic ? 'بطاقة رقم الحجز' : 'Booking reference card'}>
+            <p className="mb-2 text-xs font-medium text-neutral-500">{isArabic ? 'رقم الحجز' : 'Booking ID'}</p>
+            <p dir="ltr" className="select-all font-mono text-lg font-bold tracking-wider text-neutral-900">{message.text}</p>
+            <button
+              type="button"
+              onClick={() => {
+                void (async () => {
+                  try {
+                    await navigator.clipboard.writeText(message.text);
+                    setCopied(true);
+                  } catch {
+                    setCopied(false);
+                  }
+                })();
+              }}
+              className="mt-3 inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-1.5 text-sm text-neutral-700 hover:bg-neutral-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+            >
+              {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+              {copied ? (isArabic ? 'تم النسخ' : 'Copied') : (isArabic ? 'نسخ' : 'Copy')}
+            </button>
           </div>
         )}
 
         {message.type === 'image' && (
           <div className={`rounded-2xl overflow-hidden shadow-sm border border-neutral-100 ${isUser ? 'rounded-br-md' : 'rounded-bl-md'}`}>
-            <img src={message.content} alt="Uploaded" className="max-w-full max-h-48 object-cover" />
+            <img src={message.text} alt="Uploaded" className="max-w-full max-h-48 object-cover" />
           </div>
         )}
 
@@ -817,7 +894,7 @@ function MessageBubble({ message }: { message: Message }) {
             </span>
             <audio
               ref={audioRef}
-              src={message.content}
+              src={message.text}
               preload="metadata"
               onLoadedMetadata={() => {
                 if (!message.duration && Number.isFinite(audioRef.current?.duration)) {
@@ -832,13 +909,13 @@ function MessageBubble({ message }: { message: Message }) {
 
         {message.type === 'media' && message.mediaType?.startsWith('image/') && (
           <div className="rounded-2xl overflow-hidden shadow-sm border border-neutral-100">
-            <img src={message.content} alt="Assistant attachment" className="max-w-full max-h-64 object-contain" />
+            <img src={message.text} alt="Assistant attachment" className="max-w-full max-h-64 object-contain" />
           </div>
         )}
 
         {message.type === 'media' && message.mediaType?.startsWith('video/') && (
           <div className="rounded-2xl overflow-hidden shadow-sm border border-neutral-100">
-            <video src={message.content} controls preload="metadata" className="max-w-full max-h-64" aria-label="Assistant video reply" />
+          <video src={message.text} controls preload="metadata" className="max-w-full max-h-64" aria-label="Assistant video reply" />
           </div>
         )}
 
