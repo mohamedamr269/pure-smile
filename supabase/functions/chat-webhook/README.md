@@ -33,8 +33,8 @@ Only `duration_seconds` is sent for voice messages. Voice and image content is
 limited to a 2 MB upload by the widget and validated again by the function.
 Text is trimmed, non-empty, and at most 2,000 characters. The webhook may
 return JSON with a `reply`, `output`, or `text` string, or a plain-text
-response. The function waits up to 20 seconds and returns the response with
-the session, incoming message, and reply message IDs.
+response. The function waits up to 45 seconds for the provider, then returns
+the response with the session, incoming message, and reply message IDs.
 
 For a media reply, the webhook may return raw bytes with an `audio/*`, `image/*`,
 or `video/*` `Content-Type`. The function validates the MIME type (SVG is

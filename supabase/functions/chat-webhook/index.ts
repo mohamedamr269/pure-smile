@@ -1,8 +1,8 @@
 ﻿import { validateRequest } from './validation.ts';
+import { fetchChatProvider } from './provider.ts';
 
 const MAX_REPLY_LENGTH = 4_000;
 const MAX_PROVIDER_MEDIA_BYTES = 10_000_000;
-const WEBHOOK_TIMEOUT_MS = 20_000;
 
 const corsHeaders = (origin: string | null, allowedOrigins: Set<string>) => {
   const headers = new Headers({
@@ -166,13 +166,7 @@ Deno.serve(async (request) => {
   if (headerName && headerValue) outboundHeaders.set(headerName, headerValue);
 
   try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: outboundHeaders,
-      body: JSON.stringify(payload),
-      redirect: 'error',
-      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
-    });
+    const response = await fetchChatProvider(url.toString(), outboundHeaders, payload);
     if (!response.ok) return jsonResponse({ ok: false, error: 'chat_provider_unavailable' }, 502, headers);
 
     const providerMediaType = mediaContentType(response);
