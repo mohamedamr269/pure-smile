@@ -187,9 +187,11 @@ export default function AppointmentSelfService() {
                     <span>
                       {appt.status === 'confirmed'
                         ? bilingual(language, 'الموعد مؤكد', 'Appointment is confirmed')
-                        : appt.status === 'cancelled'
-                          ? bilingual(language, 'تم إلغاء الموعد', 'Appointment cancelled')
-                          : bilingual(language, `حالة الموعد: ${appt.status}`, `Appointment status: ${appt.status}`)}
+                        : appt.status === 'reschedule_required'
+                          ? bilingual(language, 'هذا الموعد يحتاج إلى إعادة جدولة بسبب تغيير في جدول الطبيب. اختر موعدًا جديدًا أو ألغِ الحجز.', 'This appointment needs rescheduling because the doctor’s schedule changed. Choose a new time or cancel the booking.')
+                          : appt.status === 'cancelled'
+                            ? bilingual(language, 'تم إلغاء الموعد', 'Appointment cancelled')
+                            : bilingual(language, `حالة الموعد: ${appt.status}`, `Appointment status: ${appt.status}`)}
                     </span>
                   </div>
                 </div>

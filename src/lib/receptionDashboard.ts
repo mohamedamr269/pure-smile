@@ -9,7 +9,7 @@
 // revenue, expense, net, ledger, or admin analytics fields — those stay
 // administrator-only (issues #49 and #52) and are never part of this seam.
 
-export type ReceptionDashboardStatus = 'pending' | 'confirmed' | 'cancelled' | 'completed';
+export type ReceptionDashboardStatus = 'pending' | 'confirmed' | 'reschedule_required' | 'cancelled' | 'completed';
 
 export type ReceptionDashboardFilters = {
   /** Cairo local dates (YYYY-MM-DD). The server defaults to today + 7 days. */
@@ -73,7 +73,7 @@ export type ReceptionDashboard = {
     total_appointments: number;
     /** Appointments whose Cairo date IS today, any status. */
     today: number;
-    /** Active (pending/confirmed) visits from today onward in the window. */
+    /** Pending, confirmed, or awaiting-reschedule visits from today onward. */
     upcoming: number;
     unique_patients: number;
     status_breakdown: Record<string, number>;
@@ -113,8 +113,8 @@ export function receptionDashboardSummaryText(
       `Active upcoming visits: ${report.summary.upcoming}`,
     ),
     m(
-      `حالات الحجوزات: قيد الانتظار ${statuses.pending ?? 0}، مؤكد ${statuses.confirmed ?? 0}، ملغي ${statuses.cancelled ?? 0}، مكتمل ${statuses.completed ?? 0}`,
-      `Status breakdown: pending ${statuses.pending ?? 0}, confirmed ${statuses.confirmed ?? 0}, cancelled ${statuses.cancelled ?? 0}, completed ${statuses.completed ?? 0}`,
+      `حالات الحجوزات: قيد الانتظار ${statuses.pending ?? 0}، مؤكد ${statuses.confirmed ?? 0}، يحتاج إعادة جدولة ${statuses.reschedule_required ?? 0}، ملغي ${statuses.cancelled ?? 0}، مكتمل ${statuses.completed ?? 0}`,
+      `Status breakdown: pending ${statuses.pending ?? 0}, confirmed ${statuses.confirmed ?? 0}, reschedule required ${statuses.reschedule_required ?? 0}, cancelled ${statuses.cancelled ?? 0}, completed ${statuses.completed ?? 0}`,
     ),
     m(
       `المرضى الجدد: ${report.patient_activity.new_patients}`,

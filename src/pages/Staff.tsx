@@ -112,6 +112,29 @@ type ScheduleExceptionRow = {
   reason_en: string;
 };
 
+type ScheduleExceptionImpactItem = {
+  id: string;
+  booking_reference: string | null;
+  full_name: string;
+  status: 'pending' | 'confirmed' | 'reschedule_required';
+  starts_at: string;
+  ends_at: string;
+  services: Array<{ service: string; duration_minutes: number | null; buffer_minutes: number | null }>;
+};
+
+type ScheduleExceptionPreview = {
+  id: string;
+  expires_at: string;
+  doctor: string;
+  exception_date: string;
+  kind: 'closed' | 'hours';
+  starts_at_local: string | null;
+  ends_at_local: string | null;
+  reason_ar: string;
+  reason_en: string;
+  affected: ScheduleExceptionImpactItem[];
+};
+
 type AppointmentRow = {
   id: string;
   doctor: string;
@@ -125,7 +148,7 @@ type AppointmentRow = {
   phone: string;
   email: string | null;
   notes: string | null;
-  status: 'pending' | 'confirmed' | 'cancelled' | 'completed';
+  status: 'pending' | 'confirmed' | 'reschedule_required' | 'cancelled' | 'completed';
   needs_reconciliation: boolean;
   created_at: string;
   patient_record_id?: string | null;
@@ -215,6 +238,8 @@ export default function Staff() {
   const [selectedDoctorSlug, setSelectedDoctorSlug] = useState<string>('');
   const [weeklyHours, setWeeklyHours] = useState<WeeklyHourRow[]>([]);
   const [exceptions, setExceptions] = useState<ScheduleExceptionRow[]>([]);
+  const [scheduleExceptionPreview, setScheduleExceptionPreview] = useState<ScheduleExceptionPreview | null>(null);
+  const [scheduleExceptionBusy, setScheduleExceptionBusy] = useState(false);
 
   // Add weekly hours form
   const [newWeekday, setNewWeekday] = useState<number>(0);
@@ -820,49 +845,101 @@ export default function Staff() {
   // Schedule Exception Actions
   const handleAddException = async () => {
     if (!supabase || !selectedDoctorSlug || !newExDate) return;
+    setScheduleExceptionBusy(true);
     try {
-      const { data, error } = await supabase
-        .from('schedule_exceptions')
-        .upsert(
-          {
-            doctor_slug: selectedDoctorSlug,
-            exception_date: newExDate,
-            kind: newExKind,
-            starts_at_local: newExKind === 'hours' ? newExStartsAt : null,
-            ends_at_local: newExKind === 'hours' ? newExEndsAt : null,
-            reason_ar: newExReasonAr,
-            reason_en: newExReasonEn,
-          },
-          { onConflict: 'doctor_slug,exception_date' },
-        )
-        .select()
-        .single();
+      const { data, error } = await supabase.rpc('admin_prepare_schedule_exception', {
+        p_doctor: selectedDoctorSlug,
+        p_date: newExDate,
+        p_patch: {
+          kind: newExKind,
+          starts_at_local: newExKind === 'hours' ? newExStartsAt : null,
+          ends_at_local: newExKind === 'hours' ? newExEndsAt : null,
+          reason_ar: newExReasonAr,
+          reason_en: newExReasonEn,
+        },
+      });
       if (error) throw error;
-      if (data) {
-        setExceptions((prev) => [
-          data,
-          ...prev.filter(
-            (e) => !(e.doctor_slug === selectedDoctorSlug && e.exception_date === newExDate),
-          ),
-        ]);
+      if (!data?.ok || typeof data.preview_id !== 'string' || !Array.isArray(data.affected)) {
+        throw new Error(data?.code || 'preview_failed');
       }
       setBannerMessage({
         type: 'success',
-        text: bilingual(language, 'تم حفظ استثناء اليوم بنجاح.', 'Schedule exception saved.'),
+        text: bilingual(language, 'راجع الحجوزات المتأثرة ثم أكّد حفظ الاستثناء.', 'Review affected appointments, then confirm the exception.'),
       });
-      setNewExDate('');
-      setNewExReasonAr('');
-      setNewExReasonEn('');
+      setScheduleExceptionPreview({
+        id: data.preview_id,
+        expires_at: data.expires_at,
+        doctor: selectedDoctorSlug,
+        exception_date: newExDate,
+        kind: newExKind,
+        starts_at_local: newExKind === 'hours' ? newExStartsAt : null,
+        ends_at_local: newExKind === 'hours' ? newExEndsAt : null,
+        reason_ar: newExReasonAr,
+        reason_en: newExReasonEn,
+        affected: data.affected,
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Error adding exception';
       setBannerMessage({ type: 'error', text: msg });
+    } finally {
+      setScheduleExceptionBusy(false);
+    }
+  };
+
+  const handleConfirmExceptionPreview = async () => {
+    if (!supabase || !scheduleExceptionPreview) return;
+    setScheduleExceptionBusy(true);
+    try {
+      const { data, error } = await supabase.rpc('admin_confirm_schedule_exception', {
+        p_doctor: scheduleExceptionPreview.doctor,
+        p_date: scheduleExceptionPreview.exception_date,
+        p_preview_id: scheduleExceptionPreview.id,
+      });
+      if (error) throw error;
+      if (data?.code === 'stale_preview' && typeof data.preview_id === 'string' && Array.isArray(data.affected)) {
+        setScheduleExceptionPreview((current) => current ? {
+          ...current,
+          id: data.preview_id,
+          expires_at: data.expires_at,
+          affected: data.affected,
+        } : current);
+        setBannerMessage({
+          type: 'error',
+          text: bilingual(language, 'تغيّرت الحجوزات منذ المعاينة. راجع القائمة الجديدة وأكّد مرة أخرى.', 'Appointments changed since preview. Review the refreshed list and confirm again.'),
+        });
+        return;
+      }
+      if (!data?.ok || !data.exception) throw new Error(data?.code || 'confirmation_failed');
+      setExceptions((prev) => [
+        data.exception,
+        ...prev.filter((item) => !(item.doctor_slug === scheduleExceptionPreview.doctor
+          && item.exception_date === scheduleExceptionPreview.exception_date)),
+      ]);
+      setScheduleExceptionPreview(null);
+      setNewExDate('');
+      setNewExReasonAr('');
+      setNewExReasonEn('');
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, `تم حفظ الاستثناء ووضع ${data.affected_count} حجزًا في قائمة إعادة الجدولة.`, `Exception saved; ${data.affected_count} appointment(s) require rescheduling.`),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error confirming schedule exception';
+      setBannerMessage({ type: 'error', text: msg });
+    } finally {
+      setScheduleExceptionBusy(false);
     }
   };
 
   const handleDeleteException = async (id: string) => {
     if (!supabase) return;
     try {
-      const { error } = await supabase.from('schedule_exceptions').delete().eq('id', id);
+      const row = exceptions.find((exception) => exception.id === id);
+      if (!row) return;
+      const { error } = await supabase.rpc('admin_delete_schedule_exception', {
+        p_doctor: row.doctor_slug,
+        p_date: row.exception_date,
+      });
       if (error) throw error;
       setExceptions((prev) => prev.filter((e) => e.id !== id));
       setBannerMessage({
@@ -1257,7 +1334,7 @@ export default function Staff() {
                       {bilingual(language, 'تتبّع الحجز', 'Track booking')}
                     </button>
                     <div className="flex items-center gap-1.5 bg-neutral-100 p-1 rounded-xl text-xs">
-                    {(['all', 'pending', 'confirmed', 'cancelled', 'completed'] as const).map((s) => (
+                    {(['all', 'pending', 'confirmed', 'reschedule_required', 'cancelled', 'completed'] as const).map((s) => (
                       <button
                         key={s}
                         type="button"
@@ -1277,6 +1354,8 @@ export default function Staff() {
                               ? 'قيد الانتظار'
                               : s === 'confirmed'
                                 ? 'المؤكدة'
+                                : s === 'reschedule_required'
+                                  ? 'تحتاج إعادة جدولة'
                                 : s === 'cancelled'
                                   ? 'الملغاة'
                                   : 'المكتملة',
@@ -1538,6 +1617,8 @@ export default function Staff() {
                                     className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold ${
                                       a.status === 'confirmed'
                                         ? 'bg-emerald-100 text-emerald-800'
+                                        : a.status === 'reschedule_required'
+                                          ? 'bg-orange-100 text-orange-800'
                                         : a.status === 'cancelled'
                                           ? 'bg-red-100 text-red-800'
                                           : a.status === 'completed'
@@ -1551,6 +1632,8 @@ export default function Staff() {
                                         ? 'قيد الانتظار'
                                         : a.status === 'confirmed'
                                           ? 'مؤكدة'
+                                          : a.status === 'reschedule_required'
+                                            ? 'تحتاج إعادة جدولة'
                                           : a.status === 'cancelled'
                                             ? 'ملغاة'
                                             : 'مكتملة',
@@ -1558,6 +1641,8 @@ export default function Staff() {
                                         ? 'Pending'
                                         : a.status === 'confirmed'
                                           ? 'Confirmed'
+                                          : a.status === 'reschedule_required'
+                                            ? 'Reschedule required'
                                           : a.status === 'cancelled'
                                             ? 'Cancelled'
                                             : 'Completed',
@@ -1566,7 +1651,7 @@ export default function Staff() {
                                 </td>
                                 <td className="p-3" onClick={(event) => event.stopPropagation()}>
                                   <div className="flex items-center justify-center gap-1.5">
-                                    {a.status === 'confirmed' && (
+                                    {(a.status === 'confirmed' || a.status === 'reschedule_required') && (
                                       <>
                                         <button
                                           onClick={() => setAppointmentWorkflow(a)}
@@ -1575,14 +1660,16 @@ export default function Staff() {
                                         >
                                           <Pencil className="w-4 h-4" />
                                         </button>
-                                        <button
-                                          onClick={() => updateAppointmentStatus(a.id, 'completed')}
-                                          title={bilingual(language, 'اكتمال الزيارة', 'Mark Completed')}
-                                          disabled={rosterBusy}
-                                          className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
-                                        >
-                                          <CheckCircle2 className="w-4 h-4" />
-                                        </button>
+                                        {a.status === 'confirmed' && (
+                                          <button
+                                            onClick={() => updateAppointmentStatus(a.id, 'completed')}
+                                            title={bilingual(language, 'اكتمال الزيارة', 'Mark Completed')}
+                                            disabled={rosterBusy}
+                                            className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                                          >
+                                            <CheckCircle2 className="w-4 h-4" />
+                                          </button>
+                                        )}
                                         <button
                                           onClick={() => updateAppointmentStatus(a.id, 'cancelled')}
                                           title={bilingual(language, 'إلغاء الموعد', 'Cancel Appointment')}
@@ -2403,6 +2490,7 @@ export default function Staff() {
                   <select
                     value={selectedDoctorSlug}
                     onChange={(e) => setSelectedDoctorSlug(e.target.value)}
+                    disabled={Boolean(scheduleExceptionPreview) || scheduleExceptionBusy}
                     className="input-field py-1.5 text-xs max-w-xs"
                   >
                     {doctors.map((d) => (
@@ -2441,6 +2529,7 @@ export default function Staff() {
                         type="date"
                         value={newExDate}
                         onChange={(e) => setNewExDate(e.target.value)}
+                        disabled={Boolean(scheduleExceptionPreview) || scheduleExceptionBusy}
                         className="input-field py-1.5 text-xs"
                       />
                     </div>
@@ -2452,6 +2541,7 @@ export default function Staff() {
                       <select
                         value={newExKind}
                         onChange={(e) => setNewExKind(e.target.value as 'closed' | 'hours')}
+                        disabled={Boolean(scheduleExceptionPreview) || scheduleExceptionBusy}
                         className="input-field py-1.5 text-xs"
                       >
                         <option value="closed">{bilingual(language, 'إغلاق كامل (إجازة)', 'Full Day Closure')}</option>
@@ -2469,6 +2559,7 @@ export default function Staff() {
                             type="time"
                             value={newExStartsAt}
                             onChange={(e) => setNewExStartsAt(e.target.value)}
+                            disabled={Boolean(scheduleExceptionPreview) || scheduleExceptionBusy}
                             className="input-field py-1.5 text-xs"
                           />
                         </div>
@@ -2480,6 +2571,7 @@ export default function Staff() {
                             type="time"
                             value={newExEndsAt}
                             onChange={(e) => setNewExEndsAt(e.target.value)}
+                            disabled={Boolean(scheduleExceptionPreview) || scheduleExceptionBusy}
                             className="input-field py-1.5 text-xs"
                           />
                         </div>
@@ -2496,6 +2588,7 @@ export default function Staff() {
                         type="text"
                         value={newExReasonAr}
                         onChange={(e) => setNewExReasonAr(e.target.value)}
+                        disabled={Boolean(scheduleExceptionPreview) || scheduleExceptionBusy}
                         placeholder="إجازة سنوية / مؤتمر طبي"
                         className="input-field py-1.5 text-xs"
                       />
@@ -2508,6 +2601,7 @@ export default function Staff() {
                         type="text"
                         value={newExReasonEn}
                         onChange={(e) => setNewExReasonEn(e.target.value)}
+                        disabled={Boolean(scheduleExceptionPreview) || scheduleExceptionBusy}
                         placeholder="Annual leave / Medical conference"
                         className="input-field py-1.5 text-xs"
                       />
@@ -2515,14 +2609,66 @@ export default function Staff() {
                   </div>
 
                   <button
-                    onClick={handleAddException}
-                    disabled={!newExDate}
+                    onClick={() => void handleAddException()}
+                    disabled={!newExDate || scheduleExceptionBusy || Boolean(scheduleExceptionPreview)}
                     className="btn-primary py-1.5 px-4 text-xs flex items-center gap-1 disabled:opacity-40"
                   >
                     <Plus className="w-4 h-4" />
-                    {bilingual(language, 'حفظ الاستثناء', 'Save Exception')}
+                    {scheduleExceptionBusy
+                      ? bilingual(language, 'جارٍ التحضير…', 'Preparing…')
+                      : bilingual(language, 'معاينة الحجوزات المتأثرة', 'Preview affected appointments')}
                   </button>
                 </div>
+
+                {scheduleExceptionPreview && (
+                  <section className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-3" aria-label={bilingual(language, 'معاينة تأثير الاستثناء', 'Schedule exception impact preview')} data-testid="schedule-exception-impact-preview">
+                    <div>
+                      <h5 className="font-semibold text-sm text-amber-950">
+                        {bilingual(language, 'معاينة قبل الحفظ', 'Review before saving')} · {scheduleExceptionPreview.exception_date}
+                      </h5>
+                      <p className="text-xs text-amber-950 mt-1">
+                        {scheduleExceptionPreview.kind === 'closed'
+                          ? bilingual(language, 'إغلاق كامل لليوم', 'Full-day closure')
+                          : bilingual(language,
+                            `ساعات العمل المقترحة: ${scheduleExceptionPreview.starts_at_local}–${scheduleExceptionPreview.ends_at_local} بتوقيت القاهرة`,
+                            `Proposed hours: ${scheduleExceptionPreview.starts_at_local}–${scheduleExceptionPreview.ends_at_local} Cairo time`)}
+                      </p>
+                      {(scheduleExceptionPreview.reason_ar || scheduleExceptionPreview.reason_en) && (
+                        <p className="text-xs text-amber-900 mt-1">{scheduleExceptionPreview.reason_ar || scheduleExceptionPreview.reason_en}</p>
+                      )}
+                      <p className="text-xs text-amber-900 mt-1">
+                        {bilingual(language, `الحجوزات المتأثرة: ${scheduleExceptionPreview.affected.length}. لن يُنقل أي حجز تلقائيًا.`, `Affected appointments: ${scheduleExceptionPreview.affected.length}. No appointment will be moved automatically.`)}
+                      </p>
+                    </div>
+                    {scheduleExceptionPreview.affected.length > 0 ? (
+                      <ul className="space-y-2 max-h-64 overflow-y-auto">
+                        {scheduleExceptionPreview.affected.map((item) => (
+                          <li key={item.id} className="rounded-lg bg-white border border-amber-200 p-3 text-xs">
+                            <div className="font-semibold">{item.booking_reference || item.id.slice(0, 8)} · {item.full_name}</div>
+                            <div className="mt-1">
+                              {new Intl.DateTimeFormat(english ? 'en' : 'ar-EG', {
+                                timeZone: 'Africa/Cairo', dateStyle: 'medium', timeStyle: 'short',
+                              }).format(new Date(item.starts_at))}
+                              {' · '}
+                              {item.services.map((service) => service.service).join(', ')}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-xs text-neutral-700">{bilingual(language, 'لا توجد حجوزات قائمة متأثرة.', 'No active appointments are affected.')}</p>
+                    )}
+                    <div className="flex gap-2">
+                      <button type="button" className="btn-primary py-1.5 px-3 text-xs" onClick={() => void handleConfirmExceptionPreview()} disabled={scheduleExceptionBusy}>
+                        {bilingual(language, 'تأكيد حفظ الاستثناء', 'Confirm exception')}
+                      </button>
+                      <button type="button" className="btn-outline py-1.5 px-3 text-xs" onClick={() => setScheduleExceptionPreview(null)} disabled={scheduleExceptionBusy}>
+                        {bilingual(language, 'إلغاء المعاينة', 'Discard preview')}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-neutral-600">{bilingual(language, 'تنتهي المعاينة خلال 15 دقيقة. إذا تغيّرت الحجوزات، ستظهر معاينة جديدة للمراجعة.', 'Preview expires in 15 minutes. If appointments change, a new preview must be reviewed.')}</p>
+                  </section>
+                )}
 
                 {/* Existing Exceptions */}
                 <div>

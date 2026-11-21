@@ -5,7 +5,7 @@
 
 export const DASHBOARD_TOOL_FIELDS = new Set(['date_from', 'date_to', 'service', 'doctor', 'status']);
 
-export const RECEPTION_DASHBOARD_STATUSES = ['pending', 'confirmed', 'cancelled', 'completed'] as const;
+export const RECEPTION_DASHBOARD_STATUSES = ['pending', 'confirmed', 'reschedule_required', 'cancelled', 'completed'] as const;
 
 export type DashboardFilterParseResult =
   | { ok: true; value: Record<string, string> }

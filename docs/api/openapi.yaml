@@ -1540,16 +1540,20 @@ paths:
     put:
       tags: [admin-schedule]
       operationId: setAdminScheduleException
-      summary: Set (create or replace) one date's schedule exception (administrator only)
+      summary: Preview one date's schedule exception (administrator only)
       description: >-
         Replacement semantics for one doctor-day: `kind: closed` closes the
         whole day (leave/public holiday — NO window may be provided) and
         removes that day's bookable slots entirely; `kind: hours` requires a
         complete `starts_at_local`/`ends_at_local` window (HH:MM, end strictly
         after start) that replaces the recurring window for that date. An
-        existing row on that date is fully replaced; the row and the acting
-        administrator are recorded in the audit trail. Dates are calendar
-        dates (YYYY-MM-DD), so e.g. 2026-02-30 is 422.
+        existing row on that date will be replaced only after a separate
+        confirmation. This request stores an actor-bound preview for 15
+        minutes and returns the affected bookings (minimum details only).
+        Affected appointments are those whose full visit interval, including
+        service buffers, falls outside the new window; intervals use half-open
+        boundaries. No schedule or appointment is changed by this request.
+        Dates are calendar dates (YYYY-MM-DD), so e.g. 2026-02-30 is 422.
       security:
         - AdminBearer: []
           adminAudience: []
@@ -1570,10 +1574,10 @@ paths:
             schema: { $ref: '#/components/schemas/AdminScheduleExceptionRequest' }
       responses:
         '200':
-          description: The stored exception row and the changes actually applied.
+          description: Preview token, proposed exception, and affected appointments.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/AdminScheduleExceptionMutationResponse' }
+              schema: { $ref: '#/components/schemas/AdminScheduleExceptionPreviewResponse' }
         '400':
           description: Unknown field, empty update, or malformed body.
           content:
@@ -1633,6 +1637,55 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/StaffApiError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/admin/schedule/{doctor}/exceptions/{date}/confirm:
+    post:
+      tags: [admin-schedule]
+      operationId: confirmAdminScheduleException
+      summary: Confirm a fresh schedule exception preview (administrator only)
+      description: >-
+        Atomically rechecks the exact preview snapshot while holding the same
+        schedule locks used by booking writes. If affected bookings or their
+        relevant details changed, returns `409 stale_preview` with a fresh
+        preview and performs no writes; the administrator must review and
+        confirm that new preview. On success, applies the exception, marks
+        only the reviewed affected appointments `reschedule_required`, and
+        records the administrator as the audit actor. Appointments are never
+        moved or cancelled automatically.
+      security:
+        - AdminBearer: []
+          adminAudience: []
+          anonKey: []
+      parameters:
+        - name: doctor
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminSlug' }
+        - name: date
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/AdminDate' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminScheduleExceptionConfirmRequest' }
+      responses:
+        '200':
+          description: Exception applied and count of appointments requiring rescheduling.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminScheduleExceptionConfirmResponse' }
+        '400': { description: Invalid confirmation body., content: { application/json: { schema: { $ref: '#/components/schemas/StaffApiError' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/RequestError' }
+        '409':
+          description: Preview is stale, consumed, or expired. Stale responses include a fresh preview requiring another explicit confirmation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminScheduleExceptionStaleResponse' }
+        '422': { description: Invalid date, doctor, or preview ID., content: { application/json: { schema: { $ref: '#/components/schemas/StaffApiError' } } } }
         '503': { $ref: '#/components/responses/Unavailable' }
 
 components:
@@ -2194,6 +2247,65 @@ components:
           properties:
             exception: { $ref: '#/components/schemas/AdminScheduleException' }
             changes: { type: array, items: { $ref: '#/components/schemas/AdminChange' } }
+    AdminScheduleImpactPreview:
+      type: object
+      required: [id, expires_at]
+      properties:
+        id: { type: string, format: uuid }
+        expires_at: { type: string, format: date-time }
+    AdminScheduleAffectedAppointment:
+      type: object
+      required: [id, status, full_name, starts_at, ends_at, services]
+      properties:
+        id: { type: string, format: uuid }
+        booking_reference: { type: [string, 'null'], minLength: 8, maxLength: 8 }
+        status: { type: string, enum: [pending, confirmed, reschedule_required] }
+        full_name: { type: string }
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        services: { type: array, items: { type: object } }
+    AdminScheduleExceptionPreviewResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [preview, exception, affected]
+          properties:
+            preview: { $ref: '#/components/schemas/AdminScheduleImpactPreview' }
+            exception: { $ref: '#/components/schemas/AdminScheduleException' }
+            affected: { type: array, items: { $ref: '#/components/schemas/AdminScheduleAffectedAppointment' } }
+    AdminScheduleExceptionConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [preview_id]
+      properties:
+        preview_id: { type: string, format: uuid }
+    AdminScheduleExceptionConfirmResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [exception, affected_count]
+          properties:
+            exception: { $ref: '#/components/schemas/AdminScheduleException' }
+            affected_count: { type: integer, minimum: 0 }
+    AdminScheduleExceptionStaleResponse:
+      type: object
+      required: [error, data]
+      properties:
+        error:
+          type: object
+          required: [code]
+          properties:
+            code: { type: string, enum: [stale_preview] }
+        data:
+          type: object
+          required: [preview, affected]
+          properties:
+            preview: { $ref: '#/components/schemas/AdminScheduleImpactPreview' }
+            affected: { type: array, items: { $ref: '#/components/schemas/AdminScheduleAffectedAppointment' } }
     AdminScheduleExceptionDeletedResponse:
       type: object
       required: [data]

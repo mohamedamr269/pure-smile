@@ -860,11 +860,16 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     assert.ok(scheduleAvailability.body.data.days[0].slots.length > 0,
       'administrator-published weekly hours must be reflected in patient availability');
 
-    const scheduleException = await adminCall(`/schedule/${agentDoctorSlug}/exceptions/${scheduleDay}`, {
+    const scheduleExceptionPath = `/schedule/${agentDoctorSlug}/exceptions/${scheduleDay}`;
+    const scheduleException = await adminCall(scheduleExceptionPath, {
       method: 'PUT',
       body: { kind: 'closed', reason_en: 'Agent integration closure' },
     });
     assert.equal(scheduleException.status, 200, JSON.stringify(scheduleException.body));
+    const scheduleExceptionConfirmed = await adminCall(`${scheduleExceptionPath}/confirm`, {
+      method: 'POST', body: { preview_id: scheduleException.body.data.preview.id },
+    });
+    assert.equal(scheduleExceptionConfirmed.status, 200, JSON.stringify(scheduleExceptionConfirmed.body));
     const closedScheduleAvailability = await publicApiGet(scheduleAvailabilityUrl);
     assert.equal(closedScheduleAvailability.body.data.days[0].code, 'closed');
     assert.equal(closedScheduleAvailability.body.data.days[0].slots.length, 0);
@@ -1277,6 +1282,167 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     assert.equal(auditRow.entity_id, testServiceSlug);
   });
 
+  test('#210: schedule impact preview detects full multi-service overlap, rejects stale confirmation, then marks the reviewed booking', async () => {
+    const day = cairoDate(18);
+    const cairoStart = (date, time) => {
+      const [year, month, dateNumber] = date.split('-').map(Number);
+      const [hour, minute] = time.split(':').map(Number);
+      const localAsUtc = Date.UTC(year, month - 1, dateNumber, hour, minute);
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+      }).formatToParts(new Date(localAsUtc));
+      const get = (name) => Number(parts.find((part) => part.type === name)?.value);
+      const renderedAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'));
+      return new Date(localAsUtc - (renderedAsUtc - localAsUtc)).toISOString();
+    };
+    const createAppointment = async ({ time, services, duration, buffer }) => {
+      const start = cairoStart(day, time);
+      const inserted = await service.from('appointments').insert({
+        full_name: 'Impact Test ' + RUN_TAG,
+        phone: '+2010' + PHONE_TAG.slice(0, 8),
+        service: services[0].service,
+        doctor: testDoctorSlug,
+        appointment_date: day,
+        appointment_time: time,
+        starts_at: start,
+        ends_at: new Date(new Date(start).getTime() + (duration + buffer) * 60_000).toISOString(),
+        duration_minutes: duration,
+        buffer_minutes: buffer,
+        status: 'confirmed',
+      }).select('id, booking_reference').single();
+      assert.ifError(inserted.error);
+      const itemized = await service.from('appointment_services').insert(
+        services.map((item, position) => ({
+          appointment_id: inserted.data.id,
+          service: item.service,
+          position,
+          duration_minutes: item.duration_minutes,
+          buffer_minutes: item.buffer_minutes,
+        })),
+      );
+      assert.ifError(itemized.error);
+      return inserted.data;
+    };
+
+    let affectedAppointment;
+    let boundaryAppointment;
+    let exceptionSnapshot = null;
+    const previewIds = [];
+    try {
+      const previousException = await service.from('schedule_exceptions').select('*')
+        .eq('doctor_slug', testDoctorSlug).eq('exception_date', day).maybeSingle();
+      assert.ifError(previousException.error);
+      exceptionSnapshot = previousException.data;
+      affectedAppointment = await createAppointment({
+        time: '11:15',
+        duration: 50,
+        buffer: 10,
+        services: [
+          { service: testServiceSlug, duration_minutes: 25, buffer_minutes: 5 },
+          { service: DEMO_SERVICE, duration_minutes: 25, buffer_minutes: 5 },
+        ],
+      });
+      boundaryAppointment = await createAppointment({
+        time: '13:20',
+        duration: 30,
+        buffer: 10,
+        services: [{ service: testServiceSlug, duration_minutes: 30, buffer_minutes: 10 }],
+      });
+
+      const path = '/schedule/' + testDoctorSlug + '/exceptions/' + day;
+      const preview = await adminCall(path, {
+        method: 'PUT',
+        body: { kind: 'hours', starts_at_local: '12:00', ends_at_local: '14:00', reason_en: 'Urgent leave' },
+      });
+      assert.equal(preview.status, 200, JSON.stringify(preview.body));
+      previewIds.push(preview.body.data.preview.id);
+      assert.equal(preview.body.data.affected.length, 1, 'only the full visit interval crossing the adjusted-hours boundary is affected');
+      const affected = preview.body.data.affected[0];
+      assert.equal(affected.id, affectedAppointment.id);
+      assert.equal(affected.full_name, 'Impact Test ' + RUN_TAG);
+      assert.deepEqual(affected.services.map((item) => [item.duration_minutes, item.buffer_minutes]), [[25, 5], [25, 5]]);
+      assert.equal(Object.hasOwn(affected, 'phone'), false, 'preview does not expose the patient phone');
+      assert.equal(Object.hasOwn(affected, 'email'), false, 'preview does not expose the patient email');
+
+      // A booking that was exactly on the half-open boundary becomes
+      // affected after the review; confirming the old preview must be stale.
+      const moved = await service.from('appointments').update({
+        starts_at: cairoStart(day, '13:30'),
+        ends_at: new Date(new Date(cairoStart(day, '13:30')).getTime() + 40 * 60_000).toISOString(),
+        appointment_time: '01:30 PM',
+      }).eq('id', boundaryAppointment.id);
+      assert.ifError(moved.error);
+      const stale = await adminCall(path + '/confirm', {
+        method: 'POST',
+        body: { preview_id: preview.body.data.preview.id },
+      });
+      assert.equal(stale.status, 409, JSON.stringify(stale.body));
+      previewIds.push(stale.body.data.preview.id);
+      assert.equal(stale.body.error.code, 'stale_preview');
+      assert.equal(stale.body.data.affected.length, 2);
+      const unsaved = await service.from('schedule_exceptions').select('id')
+        .eq('doctor_slug', testDoctorSlug).eq('exception_date', day).maybeSingle();
+      assert.ifError(unsaved.error);
+      assert.equal(unsaved.data, null, 'stale preview performs no schedule write');
+
+      const receptionistPreview = await adminCall(path, {
+        method: 'PUT',
+        token: receptionistToken,
+        body: { kind: 'closed' },
+      });
+      assert.equal(receptionistPreview.status, 403, 'receptionists cannot prepare administrator previews');
+
+      const confirmed = await adminCall(path + '/confirm', {
+        method: 'POST',
+        body: { preview_id: stale.body.data.preview.id },
+      });
+      assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+      assert.equal(confirmed.body.data.affected_count, 2);
+
+      const updated = await service.from('appointments').select('status')
+        .eq('id', affectedAppointment.id).single();
+      assert.ifError(updated.error);
+      assert.equal(updated.data.status, 'reschedule_required');
+      const boundaryUpdated = await service.from('appointments').select('status')
+        .eq('id', boundaryAppointment.id).single();
+      assert.ifError(boundaryUpdated.error);
+      assert.equal(boundaryUpdated.data.status, 'reschedule_required', 'a boundary visit becomes affected when its interval changes beyond the window');
+
+      const statusAudit = await service.from('clinic_admin_audit').select('actor_user_id, action, entity_type, entity_id')
+        .eq('action', 'schedule_exception.disrupt_appointments')
+        .eq('entity_id', affectedAppointment.id)
+        .single();
+      assert.ifError(statusAudit.error);
+      assert.equal(statusAudit.data.actor_user_id, adminUserIds[0]);
+      assert.equal(statusAudit.data.entity_type, 'appointment');
+
+      const reminder = await service.from('appointment_notifications').select('id, status')
+        .eq('appointment_id', affectedAppointment.id).eq('type', 'reminder').single();
+      assert.ifError(reminder.error);
+      assert.equal(reminder.data.status, 'pending', 'tracking is preserved while the claim boundary suppresses inactive states');
+      const feedback = await service.from('appointment_notifications').select('id, status')
+        .eq('appointment_id', affectedAppointment.id).eq('type', 'feedback_request').single();
+      assert.ifError(feedback.error);
+      assert.equal(feedback.data.status, 'pending', 'feedback stays pending until a visit is completed');
+    } finally {
+      if (previewIds.length > 0) {
+        await service.from('admin_schedule_exception_previews').delete().in('id', previewIds);
+      }
+      await service.from('schedule_exceptions').delete()
+        .eq('doctor_slug', testDoctorSlug).eq('exception_date', day);
+      if (exceptionSnapshot) {
+        const restoredException = await service.from('schedule_exceptions').insert(exceptionSnapshot);
+        assert.ifError(restoredException.error);
+      }
+      for (const appointment of [affectedAppointment, boundaryAppointment]) {
+        if (!appointment?.id) continue;
+        await service.from('appointment_services').delete().eq('appointment_id', appointment.id);
+        await service.from('appointments').delete().eq('id', appointment.id);
+      }
+    }
+  });
+
   test('#86 regression: the eligibility RPC resolves exactly one overload (legacy 2-arg dropped)', async () => {
     // 20261108120000 forward-dropped the legacy admin_add_doctor_service
     // (text, text) overload that used to compete with the priced 3-arg
@@ -1391,13 +1557,28 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     assert.equal(new Set(slotLabels).size, slotLabels.length,
       `slot starts must be unique: ${JSON.stringify(slotLabels)}`);
 
-    // 2. A date-specific closure removes them from the public seam.
-    const closed = await adminCall(`/schedule/${testDoctorSlug}/exceptions/${day}`, {
-      method: 'PUT',
-      body: { kind: 'closed', reason_en: 'Admin API integration closure' },
+    const saveReviewedException = async (body) => {
+      const path = `/schedule/${testDoctorSlug}/exceptions/${day}`;
+      const preview = await adminCall(path, {
+        method: 'PUT',
+        body,
+      });
+      assert.equal(preview.status, 200, JSON.stringify(preview.body));
+      assert.equal(preview.body.data.affected.length, 0);
+      assert.ok(preview.body.data.preview.id);
+      const confirmed = await adminCall(`${path}/confirm`, {
+        method: 'POST',
+        body: { preview_id: preview.body.data.preview.id },
+      });
+      assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+      return confirmed;
+    };
+
+    // 2. A reviewed date-specific closure removes slots from the public seam.
+    const closed = await saveReviewedException({
+      kind: 'closed', reason_en: 'Admin API integration closure',
     });
-    assert.equal(closed.status, 200, JSON.stringify(closed.body));
-    assert.ok(closed.body.data.changes.some((c) => c.field === 'kind' && c.after === 'closed'));
+    assert.equal(closed.body.data.affected_count, 0);
     assert.ok(Object.keys(closed.body.data.exception).sort().join() === EXCEPTION_ROW_FIELDS.join());
 
     const closedDay = (await publicApiGet(availabilityUrl(day))).body.data.days[0];
@@ -1405,11 +1586,9 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     assert.equal(closedDay.slots.length, 0);
 
     // 3. Adjusted hours (kind 'hours') replace the day window exactly.
-    const adjusted = await adminCall(`/schedule/${testDoctorSlug}/exceptions/${day}`, {
-      method: 'PUT',
-      body: { kind: 'hours', starts_at_local: '10:00', ends_at_local: '14:00' },
+    const adjusted = await saveReviewedException({
+      kind: 'hours', starts_at_local: '10:00', ends_at_local: '14:00',
     });
-    assert.equal(adjusted.status, 200, JSON.stringify(adjusted.body));
     assert.equal(adjusted.body.data.exception.starts_at_local, '10:00');
     assert.equal(adjusted.body.data.exception.ends_at_local, '14:00');
     const adjustedDay = (await publicApiGet(availabilityUrl(day))).body.data.days[0];
@@ -1578,6 +1757,10 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
       },
     });
     assert.equal(seeded.status, 200, JSON.stringify(seeded.body));
+    const seededConfirmed = await adminCall(`/schedule/${testDoctorSlug}/exceptions/${guarded}/confirm`, {
+      method: 'POST', body: { preview_id: seeded.body.data.preview.id },
+    });
+    assert.equal(seededConfirmed.status, 200, JSON.stringify(seededConfirmed.body));
 
     const receptionistClient = createClient(URL, ANON_KEY, {
       auth: { persistSession: false },

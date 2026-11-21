@@ -14,11 +14,12 @@ import { LatestRequest } from '../lib/latestRequest';
 // only. The server seam never carries finance or admin analytics data, and
 // the panel renders no patient contact columns — the roster still owns any
 // per-appointment or per-patient read.
-const STATUS_OPTIONS: ReceptionDashboardStatus[] = ['pending', 'confirmed', 'cancelled', 'completed'];
+const STATUS_OPTIONS: ReceptionDashboardStatus[] = ['pending', 'confirmed', 'reschedule_required', 'cancelled', 'completed'];
 
 const STATUS_STYLE: Record<ReceptionDashboardStatus, string> = {
   pending: 'bg-sky-100 text-sky-700',
   confirmed: 'bg-emerald-100 text-emerald-700',
+  reschedule_required: 'bg-orange-100 text-orange-700',
   cancelled: 'bg-rose-100 text-rose-700',
   completed: 'bg-violet-100 text-violet-700',
 };
@@ -26,6 +27,7 @@ const STATUS_STYLE: Record<ReceptionDashboardStatus, string> = {
 const STATUS_BAR: Record<ReceptionDashboardStatus, string> = {
   pending: 'bg-sky-500',
   confirmed: 'bg-emerald-500',
+  reschedule_required: 'bg-orange-500',
   cancelled: 'bg-rose-500',
   completed: 'bg-violet-500',
 };
@@ -33,8 +35,8 @@ const STATUS_BAR: Record<ReceptionDashboardStatus, string> = {
 const statusLabel = (status: ReceptionDashboardStatus, language: 'ar' | 'en') =>
   bilingual(
     language,
-    { pending: 'قيد الانتظار', confirmed: 'مؤكد', cancelled: 'ملغي', completed: 'مكتمل' }[status],
-    { pending: 'Pending', confirmed: 'Confirmed', cancelled: 'Cancelled', completed: 'Completed' }[status],
+    { pending: 'قيد الانتظار', confirmed: 'مؤكد', reschedule_required: 'يحتاج إعادة جدولة', cancelled: 'ملغي', completed: 'مكتمل' }[status],
+    { pending: 'Pending', confirmed: 'Confirmed', reschedule_required: 'Reschedule required', cancelled: 'Cancelled', completed: 'Completed' }[status],
   );
 
 export default function StaffReceptionDashboard() {

@@ -16,6 +16,7 @@ const ENV = {
 };
 const JWT = `eyJ${'a'.repeat(70)}.eyJ${'b'.repeat(70)}.${'c'.repeat(40)}`;
 const BASE = 'https://edge.invalid/admin-clinic-api/v1/admin/clinic-settings';
+const EXCEPTION = 'https://edge.invalid/admin-clinic-api/v1/admin/schedule/dr-admin/exceptions/2026-11-21';
 const AUDIENCE_HEADERS = { authorization: `Bearer ${JWT}`, 'x-admin-audience': ENV.ADMIN_API_AUDIENCE };
 
 const settingsRow = {
@@ -480,6 +481,10 @@ test('#69: valid service/eligibility/schedule writes forward exactly the support
       eligibility: [],
       weekly_hours: [],
       exception: { id: crypto.randomUUID(), exception_date: '2026-06-01', kind: 'closed' },
+      preview_id: crypto.randomUUID(),
+      expires_at: '2026-06-01T10:15:00Z',
+      affected: [],
+      affected_count: 0,
     },
   }));
 
@@ -518,15 +523,24 @@ test('#69: valid service/eligibility/schedule writes forward exactly the support
     method: 'PUT', headers: JSON_HEADERS,
     body: JSON.stringify({ kind: 'closed', reason_en: 'Leave' }),
   }));
-  assert.equal(calls[4].url.endsWith('/rpc/admin_set_schedule_exception'), true);
+  assert.equal(calls[4].url.endsWith('/rpc/admin_prepare_schedule_exception'), true);
   assert.deepEqual(calls[4].body, {
     p_doctor: 'dr-admin', p_date: '2026-06-01',
     p_patch: { kind: 'closed', reason_en: 'Leave' },
   });
 
+  const previewId = crypto.randomUUID();
+  await handler(new Request(EXCEPTIONS + '/2026-06-01/confirm', {
+    method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ preview_id: previewId }),
+  }));
+  assert.equal(calls[5].url.endsWith('/rpc/admin_confirm_schedule_exception'), true);
+  assert.deepEqual(calls[5].body, {
+    p_doctor: 'dr-admin', p_date: '2026-06-01', p_preview_id: previewId,
+  });
+
   await handler(new Request(EXCEPTIONS + '/2026-06-01', { method: 'DELETE', headers: AUDIENCE_HEADERS }));
-  assert.equal(calls[5].url.endsWith('/rpc/admin_delete_schedule_exception'), true);
-  assert.deepEqual(calls[5].body, { p_doctor: 'dr-admin', p_date: '2026-06-01' });
+  assert.equal(calls[6].url.endsWith('/rpc/admin_delete_schedule_exception'), true);
+  assert.deepEqual(calls[6].body, { p_doctor: 'dr-admin', p_date: '2026-06-01' });
 });
 
 test('#69: eligibility list requires a doctor query; unknown query fields are refused', async () => {
@@ -575,6 +589,51 @@ test('#69: malformed list snapshots fail closed', async () => {
   const response = await handler(new Request(DOCTORS, { headers: AUDIENCE_HEADERS }));
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { error: { code: 'backend_unavailable' } });
+});
+
+test('#210: schedule exception PUT prepares a scoped preview without applying it', async () => {
+  const affected = [{
+    id: '9f719ea3-78c8-4cbc-badd-8c23d361f3dc', booking_reference: 'ABCD2345',
+    status: 'confirmed', full_name: 'Example Patient', starts_at: '2026-11-21T09:00:00Z',
+    ends_at: '2026-11-21T10:00:00Z', services: [{ service: 'cleaning', duration_minutes: 45, buffer_minutes: 15 }],
+  }];
+  const { handler, calls } = setup(() => ({ body: {
+    ok: true, preview_id: '4f2d7f46-bb8b-4b4e-9a91-f42cf3be727a',
+    expires_at: '2026-11-21T09:15:00Z', affected,
+  } }));
+  const response = await handler(new Request(EXCEPTION, {
+    method: 'PUT', headers: JSON_HEADERS,
+    body: JSON.stringify({ kind: 'hours', starts_at_local: '10:00', ends_at_local: '14:00' }),
+  }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls[0].body, {
+    p_doctor: 'dr-admin', p_date: '2026-11-21',
+    p_patch: { kind: 'hours', starts_at_local: '10:00', ends_at_local: '14:00' },
+  });
+  const body = await response.json();
+  assert.equal(body.data.affected[0].booking_reference, 'ABCD2345');
+  assert.equal(body.data.preview.id, '4f2d7f46-bb8b-4b4e-9a91-f42cf3be727a');
+  assert.equal(Object.hasOwn(body.data.affected[0], 'phone'), false);
+});
+
+test('#210: confirmation maps stale snapshots to 409 and requires a preview id only', async () => {
+  const { handler, calls } = setup(() => ({ body: {
+    ok: false, code: 'stale_preview', preview_id: '8a32356c-273a-4ec2-a887-479c4c5cf231',
+    expires_at: '2026-11-21T09:15:00Z', affected: [],
+  } }));
+  const request = (body) => new Request(`${EXCEPTION}/confirm`, {
+    method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body),
+  });
+  const refused = await handler(request({ preview_id: '4f2d7f46-bb8b-4b4e-9a91-f42cf3be727a', status: 'confirmed' }));
+  assert.equal(refused.status, 400, 'unknown confirmation fields are refused before the RPC');
+  assert.equal(calls.length, 0);
+
+  const stale = await handler(request({ preview_id: '4f2d7f46-bb8b-4b4e-9a91-f42cf3be727a' }));
+  assert.equal(stale.status, 409);
+  assert.deepEqual(calls[0].body, {
+    p_doctor: 'dr-admin', p_date: '2026-11-21', p_preview_id: '4f2d7f46-bb8b-4b4e-9a91-f42cf3be727a',
+  });
+  assert.equal((await stale.json()).data.preview.id, '8a32356c-273a-4ec2-a887-479c4c5cf231');
 });
 
 // --- issue #85: doctor-specific service pricing -----------------------------
