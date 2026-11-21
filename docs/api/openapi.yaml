@@ -1685,7 +1685,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AdminScheduleExceptionStaleResponse' }
-        '422': { description: Invalid date, doctor, or preview ID., content: { application/json: { schema: { $ref: '#/components/schemas/StaffApiError' } } } }
+        '422': { description: 'Invalid date, doctor, or preview ID.', content: { application/json: { schema: { $ref: '#/components/schemas/StaffApiError' } } } }
         '503': { $ref: '#/components/responses/Unavailable' }
 
 components:
