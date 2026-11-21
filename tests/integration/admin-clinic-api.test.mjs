@@ -1594,9 +1594,13 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     const adjustedDay = (await publicApiGet(availabilityUrl(day))).body.data.days[0];
     assert.equal(adjustedDay.code, null, JSON.stringify(adjustedDay));
     assert.ok(adjustedDay.slots.length > 0);
+    const toCairoTime = (isoString) => new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).format(new Date(isoString));
     for (const slot of adjustedDay.slots) {
-      assert.ok(slot.label >= '10:00' && slot.label <= '13:45',
-        `slot ${slot.label} must sit inside the adjusted 10:00-14:00 window`);
+      const time = toCairoTime(slot.start);
+      assert.ok(time >= '10:00' && time <= '13:45',
+        `slot ${slot.label} (${time}) must sit inside the adjusted 10:00-14:00 window`);
     }
 
     // 4. Deleting the exception returns the recurring weekly result.
