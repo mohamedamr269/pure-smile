@@ -131,6 +131,7 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
   const testExceptionDates = new Set();
   let suiteErrors = [];
   let snapshot = null;
+  let administratorUserId = null;
 
   const snapshotState = async () => {
     const [svc, elig, weekly] = await Promise.all([
@@ -237,6 +238,7 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
       email, password: STAFF_PASSWORD, email_confirm: true,
     });
     assert.ifError(created.error);
+    administratorUserId = created.data.user.id;
     createdUserIds.push(created.data.user.id);
     const roster = await service.from('staff_members').upsert({
       user_id: created.data.user.id, display_name: 'Notify Test Administrator',
@@ -249,6 +251,20 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
     });
     assert.ifError(signedIn.error);
   }
+
+  const assertRestorationAudit = async (appointmentId) => {
+    const audit = await service.from('clinic_admin_audit')
+      .select('actor_user_id,action,entity_type,entity_id,changes')
+      .eq('action', 'schedule_exception.restore_appointments')
+      .eq('entity_id', appointmentId)
+      .single();
+    assert.ifError(audit.error);
+    assert.equal(audit.data.actor_user_id, administratorUserId);
+    assert.equal(audit.data.entity_type, 'appointment');
+    assert.deepEqual(audit.data.changes, [{
+      field: 'status', before: 'reschedule_required', after: 'confirmed',
+    }]);
+  };
 
   /** Book a visit through the exact public RPC the patient browser calls. */
   const bookPublicly = async (n, dayOffset, hh, mm) => {
@@ -522,7 +538,7 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
       .eq('id', neverSent.id).single();
     assert.ifError(restored.error);
     assert.equal(restored.data.status, 'confirmed');
-
+    await assertRestorationAudit(neverSent.id);
     // Once the original notice has been reported sent, a later restoration
     // enqueues one generic correction and keeps it in the same cycle.
     const mayHaveHeard = await disrupt(23);
@@ -540,6 +556,168 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
     const claimed = await claim([mayHaveHeard.id]);
     assert.deepEqual(claimed.map((item) => item.type), ['schedule_disruption_correction']);
     assert.equal(claimed[0].disruption_cycle_id, mayHaveHeard.cycleId);
+  });
+
+  test('#209 narrowing restores only unresolved visits and records the acting administrator', async () => {
+    let dayOffset = 20;
+    let date;
+    for (; dayOffset < 30; dayOffset++) {
+      const candidate = addDays(cairoToday(), dayOffset);
+      const [exception, appointments] = await Promise.all([
+        service.from('schedule_exceptions').select('id')
+          .eq('doctor_slug', DOCTOR).eq('exception_date', candidate),
+        service.from('appointments').select('id')
+          .eq('doctor', DOCTOR)
+          .gte('starts_at', instantForCairoWall(candidate, 0, 0))
+          .lt('starts_at', instantForCairoWall(addDays(candidate, 1), 0, 0)),
+      ]);
+      assert.ifError(exception.error);
+      assert.ifError(appointments.error);
+      if ((exception.data ?? []).length === 0 && (appointments.data ?? []).length === 0) {
+        date = candidate;
+        break;
+      }
+    }
+    assert.ok(date, 'find a clean future fixture date for reconciliation');
+    testExceptionDates.add(date);
+    const visits = await Promise.all([
+      bookPublicly(31, dayOffset, 10, 0),
+      bookPublicly(32, dayOffset, 12, 0),
+      bookPublicly(33, dayOffset, 14, 0),
+    ]);
+    const prepare = (patch) => administrator.rpc('admin_prepare_schedule_exception', {
+      p_doctor: DOCTOR, p_date: date, p_patch: patch,
+    });
+    const confirm = (previewId) => administrator.rpc('admin_confirm_schedule_exception', {
+      p_doctor: DOCTOR, p_date: date, p_preview_id: previewId,
+    });
+
+    const closedPreview = await prepare({ kind: 'closed', reason_en: 'Emergency closure' });
+    assert.ifError(closedPreview.error);
+    assert.equal(closedPreview.data.affected.length, 3);
+    const unsafeLegacyClose = await administrator.rpc('admin_set_schedule_exception', {
+      p_doctor: DOCTOR, p_date: date,
+      p_patch: { kind: 'closed', reason_en: 'Emergency closure' },
+    });
+    assert.ifError(unsafeLegacyClose.error);
+    assert.equal(unsafeLegacyClose.data.code, 'preview_required',
+      'the legacy setter still refuses a change that would newly affect active visits');
+    const closed = await confirm(closedPreview.data.preview_id);
+    assert.ifError(closed.error);
+    assert.equal(closed.data.ok, true, JSON.stringify(closed.data));
+    for (const visit of visits) {
+      const row = await service.from('appointments').select('status').eq('id', visit.id).single();
+      assert.ifError(row.error);
+      assert.equal(row.data.status, 'reschedule_required');
+    }
+
+    // These are resolved by the patient before the exception is narrowed.
+    const patientCancelled = await service.from('appointments').update({ status: 'cancelled' })
+      .eq('id', visits[1].id);
+    assert.ifError(patientCancelled.error);
+    const newPatientStart = instantForCairoWall(addDays(date, 1), 10, 0);
+    const patientRescheduled = await service.from('appointments').update({
+      status: 'confirmed', starts_at: newPatientStart, ends_at: addMinutes(newPatientStart, SPAN),
+      appointment_date: addDays(date, 1), appointment_time: '10:00 AM',
+    }).eq('id', visits[2].id);
+    assert.ifError(patientRescheduled.error);
+
+    const narrowed = await administrator.rpc('admin_set_schedule_exception', {
+      p_doctor: DOCTOR,
+      p_date: date,
+      p_patch: { kind: 'hours', starts_at_local: '09:00', ends_at_local: '22:00', reason_en: 'Leave shortened' },
+    });
+    assert.ifError(narrowed.error);
+    assert.equal(narrowed.data.ok, true, JSON.stringify(narrowed.data));
+    assert.equal(narrowed.data.restored_count, 1);
+
+    const states = await service.from('appointments').select('id,status,starts_at')
+      .in('id', visits.map((visit) => visit.id));
+    assert.ifError(states.error);
+    const byId = new Map(states.data.map((row) => [row.id, row]));
+    assert.equal(byId.get(visits[0].id).status, 'confirmed', 'unresolved visit is restored');
+    assert.equal(byId.get(visits[1].id).status, 'cancelled', 'patient cancellation is never undone');
+    assert.equal(byId.get(visits[2].id).status, 'confirmed', 'patient reschedule remains confirmed');
+    assert.equal(new Date(byId.get(visits[2].id).starts_at).toISOString(), newPatientStart,
+      'the patient-selected time is preserved');
+
+    await assertRestorationAudit(visits[0].id);
+    const pendingNotice = (await notificationsOf(visits[0].id)).byType.get('schedule_disruption');
+    assert.equal(pendingNotice.status, 'cancelled', 'a not-yet-sent notice is revoked on restoration');
+  });
+
+  test('#209 removing one overlapping exception does not restore a cross-midnight visit early', async () => {
+    let dayOffset = 20;
+    let date;
+    for (; dayOffset < 30; dayOffset++) {
+      const candidate = addDays(cairoToday(), dayOffset);
+      const [exceptions, appointments] = await Promise.all([
+        service.from('schedule_exceptions').select('id')
+          .eq('doctor_slug', DOCTOR).in('exception_date', [candidate, addDays(candidate, 1)]),
+        service.from('appointments').select('id')
+          .eq('doctor', DOCTOR)
+          .gte('starts_at', instantForCairoWall(candidate, 0, 0))
+          .lt('starts_at', instantForCairoWall(addDays(candidate, 2), 0, 0)),
+      ]);
+      assert.ifError(exceptions.error);
+      assert.ifError(appointments.error);
+      if ((exceptions.data ?? []).length === 0 && (appointments.data ?? []).length === 0) {
+        date = candidate;
+        break;
+      }
+    }
+    assert.ok(date, 'find consecutive fixture dates without existing appointments or exceptions');
+    const nextDate = addDays(date, 1);
+    testExceptionDates.add(date);
+    testExceptionDates.add(nextDate);
+    const visit = await bookPublicly(34, dayOffset, 21, 0);
+    const overnightStart = instantForCairoWall(date, 23, 45);
+    const overnightEnd = addMinutes(overnightStart, 45);
+    const moved = await service.from('appointments').update({
+      starts_at: overnightStart, ends_at: overnightEnd, appointment_date: date,
+      appointment_time: '11:45 PM', duration_minutes: 45,
+    }).eq('id', visit.id);
+    assert.ifError(moved.error);
+    const itemized = await service.from('appointment_services').update({ duration_minutes: 45 })
+      .eq('appointment_id', visit.id);
+    assert.ifError(itemized.error);
+
+    const prepareAndConfirm = async (exceptionDate) => {
+      const prepared = await administrator.rpc('admin_prepare_schedule_exception', {
+        p_doctor: DOCTOR, p_date: exceptionDate,
+        p_patch: { kind: 'closed', reason_en: 'Overlapping closure' },
+      });
+      assert.ifError(prepared.error);
+      const applied = await administrator.rpc('admin_confirm_schedule_exception', {
+        p_doctor: DOCTOR, p_date: exceptionDate, p_preview_id: prepared.data.preview_id,
+      });
+      assert.ifError(applied.error);
+      assert.equal(applied.data.ok, true, JSON.stringify(applied.data));
+      return applied.data;
+    };
+    await prepareAndConfirm(date);
+    const secondException = await prepareAndConfirm(nextDate);
+    assert.equal(secondException.affected_count, 0,
+      'the cross-midnight visit starts on the prior date, so the next-date exception is not a newly affected visit');
+
+    const firstRemoved = await administrator.rpc('admin_delete_schedule_exception', {
+      p_doctor: DOCTOR, p_date: date,
+    });
+    assert.ifError(firstRemoved.error);
+    assert.equal(firstRemoved.data.restored_count, 0,
+      'the exception on the next date still overlaps the full visit interval');
+    let current = await service.from('appointments').select('status').eq('id', visit.id).single();
+    assert.ifError(current.error);
+    assert.equal(current.data.status, 'reschedule_required');
+
+    const finalRemoved = await administrator.rpc('admin_delete_schedule_exception', {
+      p_doctor: DOCTOR, p_date: nextDate,
+    });
+    assert.ifError(finalRemoved.error);
+    assert.equal(finalRemoved.data.restored_count, 1);
+    current = await service.from('appointments').select('status').eq('id', visit.id).single();
+    assert.ifError(current.error);
+    assert.equal(current.data.status, 'confirmed');
   });
 
   test('anonymous callers cannot read tracking rows or use the worker seam', async () => {

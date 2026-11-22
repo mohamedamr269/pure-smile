@@ -356,6 +356,16 @@ and settled decisions below; the glossary holds the complete term list.
   before delivery cancels the notice; after a possibly delivered notice it
   queues a generic correction. Patient reschedule/cancel resolves the cycle
   without a correction. Reminder and feedback eligibility stays status-gated.
+- **Issue #209 (schedule exception reconciliation)** — when an administrator
+  narrows or removes an exception, only unresolved `reschedule_required`
+  appointments are candidates for restoration. A visit returns to `confirmed`
+  only when no remaining exception overlaps any part of its full interval;
+  patient-rescheduled and cancelled visits are never overwritten. Each restore
+  is recorded in the admin audit trail under the administrator who changed the
+  exception, while the notification queue cancels an unsent notice or sends a
+  generic correction after a notice may have been delivered. The legacy admin
+  setter still refuses changes that newly affect active visits and reconciles
+  unresolved visits after a harmless edit.
 - **Issue #208 (secure resolution of disrupted appointments)** — a patient
   reaches the disruption through the same webhook-delivered self-service
   token link as any booking; the readable Booking ID and appointment UUID
