@@ -211,6 +211,8 @@ export const BOOKING_VERDICT_STATUSES = {
   closed: 422,
   outside_hours: 422,
   price_not_set: 422,
+  deposit_not_configured: 422,
+  payment_method_not_configured: 422,
   price_changed: 409,
 };
 
@@ -816,7 +818,7 @@ export function makeHandler(deps = {}) {
    *  material, or any contact data. */
   const handleBooking = async (req) => {
     const body = await readJsonBody(req);
-    checkBodyFields(body, ['doctor', 'services', 'start', 'full_name', 'phone', 'email', 'notes', 'total_price_egp']);
+    checkBodyFields(body, ['doctor', 'services', 'start', 'full_name', 'phone', 'email', 'notes', 'total_price_egp', 'accepted_deposit_egp']);
 
     const doctor = requireString(body, 'doctor', {
       pattern: DOCTOR_SLUG_PATTERN, min: 1, max: 128,
@@ -846,6 +848,16 @@ export function makeHandler(deps = {}) {
       if (!Number.isFinite(v) || v < 0) throw new RequestError('invalid_input', 400);
       totalPriceEgp = v;
     }
+    let acceptedDepositEgp = null;
+    if (body['accepted_deposit_egp'] !== undefined && body['accepted_deposit_egp'] !== null) {
+      const v = Number(body['accepted_deposit_egp']);
+      const cents = v * 100;
+      const centsTolerance = Number.EPSILON * Math.max(1, Math.abs(cents)) * 4;
+      if (!Number.isFinite(v) || v < 0 || Math.abs(cents - Math.round(cents)) > centsTolerance) {
+        throw new RequestError('invalid_input', 400);
+      }
+      acceptedDepositEgp = v;
+    }
     const idempotencyKey = requireIdempotencyKey(req);
 
     const rpcPayload = {
@@ -861,6 +873,9 @@ export function makeHandler(deps = {}) {
     if (totalPriceEgp !== null) {
       rpcPayload.p_total_price_egp = totalPriceEgp;
     }
+    if (acceptedDepositEgp !== null) {
+      rpcPayload.p_accepted_deposit_egp = acceptedDepositEgp;
+    }
     const result = await restRpc('book_appointment_idempotent', rpcPayload);
 
     if (result.ok === true) {
@@ -875,7 +890,18 @@ export function makeHandler(deps = {}) {
         throw new BackendUnavailable('booking verdict');
       }
       dispatchBookingWebhook(result.id);
-      const out = { booking_reference: reference, replayed: result.replayed };
+      const out = {
+        booking_reference: reference,
+        replayed: result.replayed,
+        status: result.status === 'pending' ? 'pending' : 'confirmed',
+        deposit_payment_state: typeof result.deposit_payment_state === 'string' ? result.deposit_payment_state : 'not_required',
+        deposit_amount_egp: Number(result.deposit_amount_egp ?? 0),
+        deposit_due_at: typeof result.deposit_due_at === 'string' ? result.deposit_due_at : null,
+        payment_method_name: typeof result.payment_method_name === 'string' ? result.payment_method_name : null,
+        payment_method_account: typeof result.payment_method_account === 'string' ? result.payment_method_account : null,
+        payment_instructions_ar: typeof result.payment_instructions_ar === 'string' ? result.payment_instructions_ar : null,
+        payment_instructions_en: typeof result.payment_instructions_en === 'string' ? result.payment_instructions_en : null,
+      };
       if (result.total_price_egp !== undefined && result.total_price_egp !== null) {
         out.total_price_egp = Number(result.total_price_egp);
       }
@@ -885,6 +911,13 @@ export function makeHandler(deps = {}) {
       throw new RequestError('price_changed', 409, {}, {
         items: Array.isArray(result.items) ? result.items : [],
         total_price_egp: result.total_price_egp !== undefined ? Number(result.total_price_egp) : null,
+        total_deposit_egp: result.total_deposit_egp !== undefined ? Number(result.total_deposit_egp) : null,
+        deposit_configured: result.deposit_configured === true,
+        payment_method_configured: result.payment_method_configured === true,
+        payment_method_name: typeof result.payment_method_name === 'string' ? result.payment_method_name : null,
+        payment_method_account: typeof result.payment_method_account === 'string' ? result.payment_method_account : null,
+        payment_instructions_ar: typeof result.payment_instructions_ar === 'string' ? result.payment_instructions_ar : null,
+        payment_instructions_en: typeof result.payment_instructions_en === 'string' ? result.payment_instructions_en : null,
       });
     }
     // Business verdict (conflict, cutoff, validation, key reuse, ...).
@@ -904,10 +937,14 @@ export function makeHandler(deps = {}) {
     'services', 'service_slug', 'service', 'service_l10n',
     'starts_at', 'local_date', 'local_time',
     'total_price_egp',
+    'deposit_payment_state', 'deposit_amount_egp', 'deposit_due_at',
+    'payment_method_name', 'payment_method_account',
+    'payment_instructions_ar', 'payment_instructions_en',
     'editable', 'cancellable',
   ];
   const SELF_SERVICE_ITEM_FIELDS = [
     'service', 'service_l10n', 'duration_minutes', 'buffer_minutes', 'price_egp',
+    'deposit_percentage_snapshot', 'deposit_amount_egp',
   ];
 
   const narrowAppointment = (appointment) => {

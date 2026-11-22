@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback } from 'react';
+import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Calendar,
@@ -51,6 +51,7 @@ type FormData = {
   notes: string;
   /** Accepted server quote total in EGP (issue #85). */
   accepted_total_price_egp: number | null;
+  accepted_deposit_egp: number | null;
 };
 
 const emptyForm: FormData = {
@@ -66,6 +67,7 @@ const emptyForm: FormData = {
   email: '',
   notes: '',
   accepted_total_price_egp: null,
+  accepted_deposit_egp: null,
 };
 
 export default function Booking() {
@@ -92,6 +94,15 @@ export default function Booking() {
   const [, setQuoteLoading] = useState(false);
   const [priceChangedWarning, setPriceChangedWarning] = useState(false);
   const [confirmedPriceEgp, setConfirmedPriceEgp] = useState<number | null>(null);
+  const [bookingResult, setBookingResult] = useState<{
+    status: 'confirmed' | 'pending';
+    depositAmount: number;
+    depositDueAt: string | null;
+    paymentMethodName: string | null;
+    paymentMethodAccount: string | null;
+    paymentInstructions: string | null;
+  } | null>(null);
+  const bookingIdempotencyKey = useRef<{ fingerprint: string; key: string } | null>(null);
 
   // Available slots
   const [slotsLoading, setSlotsLoading] = useState(false);
@@ -242,6 +253,7 @@ export default function Booking() {
       appointment_time: '',
       start: '',
       accepted_total_price_egp: null,
+      accepted_deposit_egp: null,
     }));
     setPriceQuote(null);
     setPriceChangedWarning(false);
@@ -292,6 +304,7 @@ export default function Booking() {
       appointment_time: '',
       start: '',
       accepted_total_price_egp: null,
+      accepted_deposit_egp: null,
     }));
     setPriceChangedWarning(false);
     setError(null);
@@ -302,7 +315,11 @@ export default function Booking() {
         const quote = await fetchBookingPriceQuote(form.doctor_slug, slugs);
         setPriceQuote(quote);
         if (quote.total_price_egp !== null && quote.total_price_egp !== undefined) {
-          setForm((prev) => ({ ...prev, accepted_total_price_egp: quote.total_price_egp ?? null }));
+          setForm((prev) => ({
+            ...prev,
+            accepted_total_price_egp: quote.total_price_egp ?? null,
+            accepted_deposit_egp: quote.total_deposit_egp ?? null,
+          }));
         }
       } catch (e) {
         console.error('Failed to fetch quote:', e);
@@ -332,7 +349,9 @@ export default function Booking() {
     form.duration_minutes > 0 &&
     !hasUnsetPrice &&
     priceQuote?.total_price_egp !== null &&
-    priceQuote?.total_price_egp !== undefined,
+    priceQuote?.total_price_egp !== undefined &&
+    priceQuote.deposit_configured === true &&
+    priceQuote.payment_method_configured === true,
   );
   const canProceedStep2 = Boolean(form.appointment_date && form.start);
   const canSubmit = validatePatientContact({
@@ -371,17 +390,23 @@ export default function Booking() {
     setError(null);
 
     try {
+      const bookingInput = {
+        doctor: form.doctor_slug,
+        services: form.service_slugs,
+        start: form.start,
+        fullName: form.full_name,
+        phone: form.phone,
+        email: form.email.trim() ? form.email.trim() : null,
+        notes: form.notes.trim() ? form.notes.trim() : null,
+        acceptedTotalPriceEgp: form.accepted_total_price_egp,
+        acceptedDepositEgp: form.accepted_deposit_egp,
+      };
+      const fingerprint = JSON.stringify(bookingInput);
+      if (bookingIdempotencyKey.current?.fingerprint !== fingerprint) {
+        bookingIdempotencyKey.current = { fingerprint, key: crypto.randomUUID() };
+      }
       const { outcome, webhookFollowup } = await attemptBooking({
-        input: {
-          doctor: form.doctor_slug,
-          services: form.service_slugs,
-          start: form.start,
-          fullName: form.full_name,
-          phone: form.phone,
-          email: form.email.trim() ? form.email.trim() : null,
-          notes: form.notes.trim() ? form.notes.trim() : null,
-          acceptedTotalPriceEgp: form.accepted_total_price_egp,
-        },
+        input: { ...bookingInput, idempotencyKey: bookingIdempotencyKey.current.key },
         book: bookAppointment,
         send: sendBookingWebhook,
         onRetry: () => {
@@ -398,13 +423,18 @@ export default function Booking() {
           setForm((prev) => ({
             ...prev,
             accepted_total_price_egp: outcome.freshTotalPriceEgp ?? null,
+            accepted_deposit_egp: outcome.freshTotalDepositEgp ?? null,
           }));
           setPriceQuote({
             ok: true,
             code: null,
             items: outcome.freshItems,
             total_price_egp: outcome.freshTotalPriceEgp,
+            total_deposit_egp: outcome.freshTotalDepositEgp,
+            deposit_configured: outcome.depositConfigured,
+            payment_method_configured: outcome.paymentMethodConfigured,
           });
+          bookingIdempotencyKey.current = null;
           setError(bilingual(
             language,
             `تغيرت أسعار الخدمات المختارة. السعر الإجمالي الجديد: ${outcome.freshTotalPriceEgp ?? 0} ج.م. اضغط تأكيد للمتابعة بالتسعيرة الجديدة.`,
@@ -414,15 +444,27 @@ export default function Booking() {
           return;
         }
         setError(bookingCodeMessage(outcome.code, language));
+        if (outcome.code !== 'unavailable') bookingIdempotencyKey.current = null;
         setSubmitting(false);
         return;
       }
 
       setConfirmedPriceEgp(outcome.totalPriceEgp ?? form.accepted_total_price_egp);
+      setBookingResult({
+        status: outcome.appointmentStatus ?? 'confirmed',
+        depositAmount: outcome.depositAmountEgp ?? 0,
+        depositDueAt: outcome.depositDueAt ?? null,
+        paymentMethodName: outcome.paymentMethodName ?? null,
+        paymentMethodAccount: outcome.paymentMethodAccount ?? null,
+        paymentInstructions: english
+          ? outcome.paymentInstructionsEn ?? outcome.paymentInstructionsAr ?? null
+          : outcome.paymentInstructionsAr ?? outcome.paymentInstructionsEn ?? null,
+      });
+      bookingIdempotencyKey.current = null;
 
-      // Reservation confirmed immediately! Show success without waiting for
-      // the webhook event (the followup resolves independently whenever it
-      // settles). Prefer the readable booking reference (#26); the UUID
+      // The server accepted the reservation. Show the server-authoritative
+      // status without waiting for webhook delivery (the followup resolves
+      // independently whenever it settles). Prefer the readable booking reference (#26); the UUID
       // remains a display fallback wherever the server did not hand back a
       // reference. The Booking ID is for staff-assisted tracking only
       // (issue #32): public self-service works solely through the secure
@@ -472,7 +514,9 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
             </div>
 
             <h1 className="font-display text-3xl font-bold text-neutral-900 mb-3">
-              {bilingual(language, 'تم تأكيد حجز موعدك بنجاح!', 'Your Appointment is Confirmed!')}
+              {bookingResult?.status === 'pending'
+                ? bilingual(language, 'تم حجز الموعد مؤقتًا — أكمل دفع العربون لتأكيده', 'Appointment reserved — pay the deposit to confirm')
+                : bilingual(language, 'تم تأكيد حجز موعدك بنجاح!', 'Your Appointment is Confirmed!')}
             </h1>
 
             <div className="bg-neutral-50 rounded-2xl p-6 text-sm text-neutral-700 space-y-3 mb-6 text-left rtl:text-right border border-neutral-200">
@@ -507,6 +551,24 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                 <span className="font-semibold text-neutral-900">{form.full_name}</span>
               </div>
             </div>
+
+            {bookingResult?.status === 'pending' && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-5 mb-6 text-left rtl:text-right" data-testid="deposit-payment-instructions">
+                <h2 className="font-bold text-amber-950 mb-2">
+                  {bilingual(language, 'العربون مطلوب لتأكيد الحجز', 'Deposit required to confirm')}
+                </h2>
+                <p className="text-sm text-amber-900 mb-3">
+                  {bilingual(language, 'ادفع خلال ساعة من إنشاء الحجز. إذا لم يُعتمد الدفع قبل انتهاء المهلة، يُلغى الحجز تلقائيًا.', 'Pay within one hour of booking. If payment is not approved before the deadline, the appointment is cancelled automatically.')}
+                </p>
+                <dl className="space-y-2 text-sm text-neutral-800">
+                  <div className="flex justify-between gap-3"><dt>{bilingual(language, 'العربون المطلوب', 'Deposit due')}</dt><dd className="font-bold">{bookingResult.depositAmount.toFixed(2)} {bilingual(language, 'ج.م', 'EGP')}</dd></div>
+                  {bookingResult.depositDueAt && <div className="flex justify-between gap-3"><dt>{bilingual(language, 'آخر موعد للدفع (القاهرة)', 'Payment deadline (Cairo)')}</dt><dd className="font-semibold">{new Intl.DateTimeFormat(english ? 'en-EG' : 'ar-EG', { timeZone: 'Africa/Cairo', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(bookingResult.depositDueAt))}</dd></div>}
+                  {bookingResult.paymentMethodName && <div className="flex justify-between gap-3"><dt>{bilingual(language, 'وسيلة الدفع', 'Payment method')}</dt><dd className="font-semibold">{bookingResult.paymentMethodName}</dd></div>}
+                  {bookingResult.paymentMethodAccount && <div className="flex justify-between gap-3"><dt>{bilingual(language, 'بيانات التحويل', 'Payment destination')}</dt><dd dir="ltr" className="font-mono font-semibold">{bookingResult.paymentMethodAccount}</dd></div>}
+                </dl>
+                {bookingResult.paymentInstructions && <p className="mt-3 text-sm whitespace-pre-wrap text-neutral-700">{bookingResult.paymentInstructions}</p>}
+              </div>
+            )}
 
             {appointmentReference && (
               <div className="rounded-xl border border-primary-200 bg-primary-50 p-4 mb-6 text-left rtl:text-right" data-testid="booking-reference">
@@ -810,7 +872,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                 </div>
 
                 {priceQuote && form.service_slugs.length > 0 && (
-                  <div className="p-4 rounded-xl bg-primary-50 border border-primary-200 flex justify-between items-center text-sm animate-fade-in">
+                  <div className="p-4 rounded-xl bg-primary-50 border border-primary-200 flex flex-wrap justify-between items-center text-sm animate-fade-in">
                     <span className="font-semibold text-primary-900">
                       {bilingual(language, 'إجمالي الأسعار للخدمات المختارة:', 'Total for the selected services:')}
                     </span>
@@ -821,6 +883,13 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                           ? bilingual(language, 'مجاناً (٠ ج.م)', 'Free (0 EGP)')
                           : `${priceQuote.total_price_egp} ${bilingual(language, 'ج.م', 'EGP')}`}
                     </span>
+                    {priceQuote.deposit_configured === false && <p className="basis-full text-amber-800 mt-2">{bilingual(language, 'العربون غير مضبوط لهذه الخدمة بعد. تواصل مع العيادة.', 'Deposit policy is not configured for this service yet. Contact the clinic.')}</p>}
+                    {priceQuote.deposit_configured === true && (priceQuote.total_deposit_egp ?? 0) > 0 && (
+                      <p className="basis-full text-neutral-700 mt-2">
+                        {bilingual(language, `العربون المطلوب: ${priceQuote.total_deposit_egp} ج.م خلال ساعة من الحجز.`, `Deposit due: ${priceQuote.total_deposit_egp} EGP within one hour of booking.`)}
+                      </p>
+                    )}
+                    {priceQuote.deposit_configured === true && priceQuote.payment_method_configured === false && <p className="basis-full text-amber-800 mt-2">{bilingual(language, 'وسيلة الدفع غير مضبوطة؛ لا يمكن إتمام حجز يتطلب عربونًا الآن.', 'The clinic payment method is not configured; deposit-required bookings are unavailable.')}</p>}
                   </div>
                 )}
 
@@ -1087,6 +1156,12 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                       </span>
                     </div>
                   )}
+                  {priceQuote && (priceQuote.total_deposit_egp ?? 0) > 0 && (
+                    <div className="flex justify-between text-neutral-600">
+                      <span className="font-semibold text-neutral-900">{bilingual(language, 'العربون المطلوب خلال ساعة', 'Deposit due within one hour')}</span>
+                      <span className="font-bold text-amber-700">{priceQuote.total_deposit_egp} {bilingual(language, 'ج.م', 'EGP')}</span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-3 pt-2">
@@ -1106,14 +1181,14 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                     {submitting ? (
                       <>
                         <Loader2 className="w-5 h-5 animate-spin" />
-                        {bilingual(language, 'جارٍ الحجز والتأكيد...', 'Reserving & Confirming...')}
+                        {bilingual(language, 'جارٍ حجز الموعد...', 'Reserving appointment...')}
                       </>
                     ) : priceChangedWarning ? (
                       bilingual(language, 'تأكيد الحجز بالسعر الجديد', 'Confirm at New Price')
                     ) : (
                       <>
                         <CheckCircle2 className="w-5 h-5" />
-                        {bilingual(language, 'تأكيد الحجز فوراً', 'Confirm Booking Now')}
+                        {bilingual(language, 'متابعة الحجز', 'Continue Booking')}
                       </>
                     )}
                   </button>

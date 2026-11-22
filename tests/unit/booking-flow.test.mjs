@@ -163,6 +163,9 @@ describe('attemptBooking: conflicts stay retryable; refusal dispatches nothing',
         code: 'price_changed',
         id: null,
         total_price_egp: 350,
+        total_deposit_egp: 90,
+        deposit_configured: true,
+        payment_method_configured: true,
         items: freshItems,
       }),
       send: () => true,
@@ -173,6 +176,9 @@ describe('attemptBooking: conflicts stay retryable; refusal dispatches nothing',
     assert.equal(outcome.retryToTimeStep, false, 'does not send back to time slot step');
     assert.equal(outcome.priceChanged, true);
     assert.equal(outcome.freshTotalPriceEgp, 350);
+    assert.equal(outcome.freshTotalDepositEgp, 90);
+    assert.equal(outcome.depositConfigured, true);
+    assert.equal(outcome.paymentMethodConfigured, true);
     assert.deepEqual(outcome.freshItems, freshItems);
     assert.equal(retries, 0);
     assert.equal(webhookFollowup, null);

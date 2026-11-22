@@ -72,6 +72,10 @@ const cairoToday = () =>
   new Intl.DateTimeFormat('en-CA', {
     timeZone: CAIRO_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
   }).format(new Date());
+const cairoDateOf = (instant) =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: CAIRO_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date(instant));
 
 const addDays = (isoDate, n) => {
   const [y, m, d] = isoDate.split('-').map(Number);
@@ -115,19 +119,24 @@ const suiteFixtureServiceSlugs = [];
 
 const snapshotState = async () => {
   const [svc, doctors, elig, weekly, exc] = await Promise.all([
-    service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp').eq('slug', SERVICE).maybeSingle(),
+    service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp, deposit_percentage').eq('slug', SERVICE).maybeSingle(),
     service.from('doctors').select('slug').eq('slug', DOCTOR).maybeSingle(),
     service.from('doctor_services').select('*').eq('doctor_slug', DOCTOR),
     service.from('doctor_weekly_hours').select('*').eq('doctor_slug', DOCTOR),
     service.from('schedule_exceptions').select('*').eq('doctor_slug', DOCTOR),
   ]);
   for (const r of [svc, doctors, elig, weekly, exc]) assert.ifError(r.error);
+  const payment = await service.from('clinic_info')
+    .select('payment_method_name, payment_method_account, payment_instructions_ar, payment_instructions_en')
+    .eq('id', 1).maybeSingle();
+  assert.ifError(payment.error);
   return {
     serviceRow: svc.data,
     doctorRow: doctors.data,
     eligibility: elig.data ?? [],
     weeklyHours: weekly.data ?? [],
     exceptions: exc.data ?? [],
+    paymentSettings: payment.data,
   };
 };
 
@@ -162,7 +171,7 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     // Fixture schedule: explicitly configured duration, buffer AND effective
     // price (the pricing migration refuses unpriced selections), eligibility
     // for the fixture doctor, and a full-day weekly window on every weekday.
-    const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10, price_egp: 50 }).eq('slug', SERVICE);
+    const upd = await service.from('services').update({ duration_minutes: 30, buffer_minutes: 10, price_egp: 50, deposit_percentage: 0 }).eq('slug', SERVICE);
     assert.ifError(upd.error);
     suiteFixtureServiceSlugs.push(SERVICE);
     const elig = await service.from('doctor_services').upsert(
@@ -284,9 +293,14 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
             duration_minutes: snapshot.serviceRow.duration_minutes,
             buffer_minutes: snapshot.serviceRow.buffer_minutes,
             price_egp: snapshot.serviceRow.price_egp,
+            deposit_percentage: snapshot.serviceRow.deposit_percentage,
           })
           .eq('slug', SERVICE)
           .then((r) => { assert.ifError(r.error); }));
+      }
+      if (snapshot?.paymentSettings) {
+        await track('clinic payment settings', () => service.from('clinic_info').update(snapshot.paymentSettings)
+          .eq('id', 1).then((r) => { assert.ifError(r.error); }));
       }
     }
     if (suiteErrors.length > 0) {
@@ -479,6 +493,9 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
       'starts_at', 'local_date', 'local_time',
       'editable', 'cancellable',
       'total_price_egp', // issue #86: the saved total is part of the self-service view
+      'deposit_payment_state', 'deposit_amount_egp', 'deposit_due_at',
+      'payment_method_name', 'payment_method_account',
+      'payment_instructions_ar', 'payment_instructions_en',
     ].sort(), 'the lookup response is the allowlisted self-service view');
     assert.equal('id' in appt, false, 'the appointment UUID never crosses the API');
     assert.ok(!JSON.stringify(lookup.body).includes('+20100'), 'no contact data');
@@ -1830,6 +1847,100 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     // The session itself still works inside its remaining window.
     const viaSession = await apiCall('/appointments/lookup', { body: { session_token: session } });
     assert.equal(viaSession.status, 200, JSON.stringify(viaSession.body));
+  });
+
+  test('deposit booking snapshots service share and payment instructions, reserves the slot, and can cancel before the 3-hour cutoff', async (t) => {
+    await resetRateLimits();
+    const policy = await service.from('services').update({ deposit_percentage: 50 }).eq('slug', SERVICE);
+    assert.ifError(policy.error);
+    const paymentUpdate = await service.from('clinic_info').update({
+      payment_method_name: 'InstaPay test',
+      payment_method_account: `clinic-${RUN_TAG}@example.test`,
+      payment_instructions_ar: 'تعليمات اختبار: أرسل العربون واحتفظ بالإيصال.',
+      payment_instructions_en: 'Test instructions: send the deposit and keep the receipt.',
+    }).eq('id', 1);
+    assert.ifError(paymentUpdate.error);
+
+    const from = addDays(cairoToday(), 2);
+    const to = addDays(cairoToday(), 4);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    assert.equal(availability.status, 200, JSON.stringify(availability.body));
+    const freeSlot = availability.body.data.days.flatMap((day) => day.slots ?? [])
+      .find((slot) => Date.parse(slot.start) > Date.now() + 3 * 60 * 60 * 1000);
+    assert.ok(freeSlot, 'a free future slot is available for the deposit fixture');
+
+    const payload = {
+      doctor: DOCTOR,
+      services: [SERVICE],
+      start: freeSlot.start,
+      full_name: `Deposit Patient ${RUN_TAG}`,
+      phone: phoneFor('d'),
+      total_price_egp: 50,
+      accepted_deposit_egp: 25,
+    };
+    const idempotencyKey = `it-${RUN_TAG}-deposit`;
+    const booked = await bookViaApi(payload, idempotencyKey);
+    assert.equal(booked.status, 200, JSON.stringify(booked.body));
+    assert.equal(booked.body.data.status, 'pending');
+    assert.equal(booked.body.data.deposit_payment_state, 'awaiting_payment');
+    assert.equal(booked.body.data.deposit_amount_egp, 25);
+    assert.equal(booked.body.data.payment_method_account, `clinic-${RUN_TAG}@example.test`);
+    assert.ok(Date.parse(booked.body.data.deposit_due_at) > Date.now());
+    assert.ok(Date.parse(booked.body.data.deposit_due_at) <= Date.now() + 3_660_000);
+
+    const replay = await bookViaApi(payload, idempotencyKey);
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(replay.body.data.booking_reference, booked.body.data.booking_reference);
+    assert.equal(replay.body.data.replayed, true);
+    const appointment = await trackCreatedRows(booked.body.data.booking_reference);
+    const stored = await service.from('appointments').select('status, deposit_payment_state, deposit_amount_egp, deposit_due_at, payment_method_account_snapshot')
+      .eq('id', appointment.id).single();
+    assert.ifError(stored.error);
+    assert.equal(stored.data.status, 'pending');
+    assert.equal(stored.data.deposit_payment_state, 'awaiting_payment');
+    assert.equal(Number(stored.data.deposit_amount_egp), 25);
+    assert.equal(stored.data.payment_method_account_snapshot, `clinic-${RUN_TAG}@example.test`);
+    const item = await service.from('appointment_services').select('deposit_percentage_snapshot, deposit_amount_egp')
+      .eq('appointment_id', appointment.id).eq('service', SERVICE).single();
+    assert.ifError(item.error);
+    assert.equal(Number(item.data.deposit_percentage_snapshot), 50);
+    assert.equal(Number(item.data.deposit_amount_egp), 25);
+
+    const bookedLocalDay = cairoDateOf(freeSlot.start);
+    const sameSlot = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${bookedLocalDay}&to=${bookedLocalDay}`,
+    );
+    assert.equal(sameSlot.status, 200);
+    assert.equal(sameSlot.body.data.days.flatMap((day) => day.slots ?? []).some((slot) => slot.start === freeSlot.start), false,
+      'pending deposit booking reserves capacity');
+
+    await t.test('self-service cancellation remains available inside the ordinary 3-hour cutoff', async (cutoffTest) => {
+      const today = cairoToday();
+      const nearAvailability = await availabilityWithPatience(
+        `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${today}&to=${today}`,
+      );
+      assert.equal(nearAvailability.status, 200, JSON.stringify(nearAvailability.body));
+      const nearSlot = nearAvailability.body.data.days.flatMap((day) => day.slots ?? [])
+        .find((slot) => Date.parse(slot.start) > Date.now() + 2 * 60 * 60 * 1000
+          && Date.parse(slot.start) < Date.now() + 3 * 60 * 60 * 1000);
+      if (!nearSlot) {
+        cutoffTest.skip('No currently available Cairo slot falls inside the 2–3 hour cancellation window.');
+        return;
+      }
+
+      const nearCutoff = await service.from('appointments').update({ starts_at: nearSlot.start })
+        .eq('id', appointment.id);
+      assert.ifError(nearCutoff.error);
+      const rawToken = await mintLinkToken(appointment.id);
+      const cancelled = await apiCall('/appointments/cancel', { body: { token: rawToken } });
+      assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+      const afterCancel = await service.from('appointments').select('status, deposit_payment_state').eq('id', appointment.id).single();
+      assert.ifError(afterCancel.error);
+      assert.equal(afterCancel.data.status, 'cancelled');
+      assert.equal(afterCancel.data.deposit_payment_state, 'cancelled');
+    });
   });
 
   test('verification IP budget: the scoped 20/minute bucket answers 429 with Retry-After', async () => {

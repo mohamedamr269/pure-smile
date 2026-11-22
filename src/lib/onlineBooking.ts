@@ -27,6 +27,17 @@ export type BookResult = {
   booking_reference?: string;
   /** Confirmed visit total in EGP (issue #85). Present on success. */
   total_price_egp?: number | null;
+  status?: 'confirmed' | 'pending';
+  deposit_payment_state?: string;
+  deposit_amount_egp?: number | null;
+  deposit_due_at?: string | null;
+  payment_method_name?: string | null;
+  payment_method_account?: string | null;
+  payment_instructions_ar?: string | null;
+  payment_instructions_en?: string | null;
+  total_deposit_egp?: number | null;
+  deposit_configured?: boolean;
+  payment_method_configured?: boolean;
   /** Fresh server quote items on price_changed refusal (issue #85). */
   items?: PriceQuoteItem[];
 };
@@ -57,6 +68,8 @@ export type PriceQuoteItem = {
   buffer_minutes: number;
   /** EGP effective price. null = unset (not bookable self-service). */
   price_egp: number | null;
+  deposit_percentage?: number | null;
+  deposit_amount_egp?: number | null;
 };
 
 /** Server-side price quote for a doctor/services selection (issue #85). */
@@ -66,6 +79,13 @@ export type PriceQuote = {
   items?: PriceQuoteItem[];
   /** Total EGP. null = at least one service has an unset price. */
   total_price_egp?: number | null;
+  deposit_configured?: boolean;
+  total_deposit_egp?: number | null;
+  payment_method_configured?: boolean;
+  payment_method_name?: string | null;
+  payment_method_account?: string | null;
+  payment_instructions_ar?: string | null;
+  payment_instructions_en?: string | null;
 };
 
 const toCatalog = (rows: {
@@ -163,6 +183,13 @@ export async function fetchBookingPriceQuote(
     code: parsed.code ?? null,
     items: Array.isArray(parsed.items) ? parsed.items : [],
     total_price_egp: parsed.total_price_egp !== undefined ? parsed.total_price_egp : null,
+    deposit_configured: parsed.deposit_configured,
+    total_deposit_egp: parsed.total_deposit_egp ?? null,
+    payment_method_configured: parsed.payment_method_configured,
+    payment_method_name: parsed.payment_method_name ?? null,
+    payment_method_account: parsed.payment_method_account ?? null,
+    payment_instructions_ar: parsed.payment_instructions_ar ?? null,
+    payment_instructions_en: parsed.payment_instructions_en ?? null,
   };
 }
 
@@ -297,11 +324,14 @@ export async function bookAppointment(input: {
   notes?: string | null;
   /** Accepted quote total (issue #85): the server revalidates this atomically. */
   acceptedTotalPriceEgp?: number | null;
+  acceptedDepositEgp?: number | null;
+  idempotencyKey: string;
 }): Promise<BookResult> {
   if (!supabase) return { ok: false, code: 'unavailable' };
   const services = input.services ?? (Array.isArray(input.service) ? input.service : input.service ? [input.service] : []);
   if (!services.length) return { ok: false, code: 'unavailable' };
-  const { data, error } = await supabase.rpc('book_appointment', {
+  const { data, error } = await supabase.rpc('book_appointment_idempotent', {
+    p_idempotency_key: input.idempotencyKey,
     p_doctor: input.doctor,
     p_services: services,
     p_start: input.start,
@@ -310,6 +340,7 @@ export async function bookAppointment(input: {
     p_email: input.email || null,
     p_notes: input.notes || null,
     p_total_price_egp: input.acceptedTotalPriceEgp !== undefined ? input.acceptedTotalPriceEgp : null,
+    p_accepted_deposit_egp: input.acceptedDepositEgp !== undefined ? input.acceptedDepositEgp : null,
   });
   if (error || !data) return { ok: false, code: 'unavailable' };
   const parsed = data as BookResult;
@@ -319,6 +350,17 @@ export async function bookAppointment(input: {
     id: parsed.id,
     booking_reference: parsed.booking_reference,
     total_price_egp: parsed.total_price_egp !== undefined ? parsed.total_price_egp : null,
+    status: parsed.status,
+    deposit_payment_state: parsed.deposit_payment_state,
+    deposit_amount_egp: parsed.deposit_amount_egp ?? null,
+    deposit_due_at: parsed.deposit_due_at ?? null,
+    payment_method_name: parsed.payment_method_name ?? null,
+    payment_method_account: parsed.payment_method_account ?? null,
+    payment_instructions_ar: parsed.payment_instructions_ar ?? null,
+    payment_instructions_en: parsed.payment_instructions_en ?? null,
+    total_deposit_egp: parsed.total_deposit_egp ?? parsed.deposit_amount_egp ?? null,
+    deposit_configured: parsed.deposit_configured,
+    payment_method_configured: parsed.payment_method_configured,
     items: Array.isArray(parsed.items) ? parsed.items : undefined,
   };
 }
@@ -375,6 +417,13 @@ export type SelfServiceInfo = {
     local_date: string;
     local_time: string;
     total_price_egp?: number | null;
+    deposit_payment_state?: string;
+    deposit_amount_egp?: number | null;
+    deposit_due_at?: string | null;
+    payment_method_name?: string | null;
+    payment_method_account?: string | null;
+    payment_instructions_ar?: string | null;
+    payment_instructions_en?: string | null;
     /** Rescheduling is still possible through the link (confirmed, not started). */
     editable: boolean;
     /** Cancellation is still possible: strictly more than 3 hours remain (issue #33). */
@@ -700,6 +749,10 @@ export function bookingCodeMessage(
         'تغير سعر الخدمة. راجع التسعيرة الجديدة وأكد الحجز مجدداً.',
         'The service price has changed. Review the new quote and reconfirm your booking.',
       );
+    case 'deposit_not_configured':
+      return m('لم يحدد الأدمن نسبة العربون لهذه الخدمة بعد. تواصل مع العيادة.', 'The clinic has not configured a deposit percentage for this service yet. Please contact the clinic.');
+    case 'payment_method_not_configured':
+      return m('تعذر إتمام الحجز لأن وسيلة الدفع لم تُضبط بعد. تواصل مع العيادة.', 'The clinic payment method is not configured yet. Please contact the clinic.');
     case 'holiday':
       return m('العيادة في إجازة في هذا التاريخ.', 'The clinic is on leave on this date.');
     default:

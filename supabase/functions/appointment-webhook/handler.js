@@ -298,14 +298,18 @@ export function makeHandler(deps = {}) {
 
     try {
       const res = await fetchImpl(
-        `${SUPABASE_URL}/rest/v1/appointments?id=eq.${encodeURIComponent(appointmentId)}&select=id,status,booking_reference,full_name,phone,email,doctor,service,appointment_date,appointment_time,starts_at,created_at`,
+        `${SUPABASE_URL}/rest/v1/appointments?id=eq.${encodeURIComponent(appointmentId)}&select=id,status,deposit_payment_state,deposit_amount_egp,deposit_due_at,payment_method_name_snapshot,payment_method_account_snapshot,payment_instructions_ar_snapshot,payment_instructions_en_snapshot,booking_reference,full_name,phone,email,doctor,service,appointment_date,appointment_time,starts_at,created_at`,
         { headers: { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}` } },
       );
       if (!res.ok) return json({ sent: false, reason: 'lookup_failed' });
       const rows = await res.json();
       const appointment = Array.isArray(rows) ? rows[0] : undefined;
       if (!appointment) return json({ sent: false, reason: 'not_found' });
-      if (appointment.status !== 'confirmed') {
+      const depositPending = appointment.status === 'pending'
+        && appointment.deposit_payment_state === 'awaiting_payment'
+        && Number(appointment.deposit_amount_egp) > 0
+        && appointment.deposit_due_at;
+      if (appointment.status !== 'confirmed' && !depositPending) {
         return json({ sent: false, reason: 'not_confirmable' });
       }
       // Abuse guard: only very recently created bookings can trigger delivery.
@@ -381,6 +385,15 @@ export function makeHandler(deps = {}) {
         type: 'appointment.created',
         booking_reference: appointment.booking_reference ?? null,
         status: appointment.status,
+        deposit: depositPending ? {
+          payment_state: appointment.deposit_payment_state,
+          amount_egp: Number(appointment.deposit_amount_egp),
+          due_at: appointment.deposit_due_at,
+          payment_method: appointment.payment_method_name_snapshot ?? null,
+          payment_account: appointment.payment_method_account_snapshot ?? null,
+          instructions_ar: appointment.payment_instructions_ar_snapshot ?? null,
+          instructions_en: appointment.payment_instructions_en_snapshot ?? null,
+        } : null,
         patient: {
           name: appointment.full_name ?? null,
           phone: appointment.phone ?? null,
@@ -401,7 +414,9 @@ export function makeHandler(deps = {}) {
         self_service: {
           url: selfServiceUrl,
           reschedule_until: 'visit start (Africa/Cairo)',
-          cancel_until: '3 hours before visit start (Africa/Cairo)',
+          cancel_until: depositPending
+            ? 'anytime before deposit approval (Africa/Cairo)'
+            : '3 hours before visit start (Africa/Cairo)',
         },
         occurred_at: new Date(nowMs()).toISOString(),
       };

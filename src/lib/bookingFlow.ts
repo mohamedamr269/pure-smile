@@ -4,7 +4,7 @@
 // exercised directly by Node's built-in test runner (Node 22 strip-types).
 //
 // Guarantees under test (tests/unit/booking-flow.test.mjs):
-//   * A confirmed booking is returned IMMEDIATELY, independent of the
+//   * A successful reservation is returned IMMEDIATELY, independent of the
 //     optional booking webhook: the decision resolves later via a separate
 //     promise (`webhookFollowup`) with a bounded budget. Webhook delivery can
 //     never delay, undo, or fake a booking result.
@@ -26,6 +26,8 @@ export type BookingAttemptInput = {
   notes: string | null;
   /** Accepted quote total in EGP (issue #85). Server revalidates atomically. */
   acceptedTotalPriceEgp?: number | null;
+  acceptedDepositEgp?: number | null;
+  idempotencyKey: string;
 };
 
 export type WebhookFollowupState = 'notified' | 'manual_contact';
@@ -91,6 +93,17 @@ export type BookingAttemptOutcome = {
   freshItems?: PriceQuoteItem[];
   /** Fresh server quote total on price_changed refusal. */
   freshTotalPriceEgp?: number | null;
+  freshTotalDepositEgp?: number | null;
+  depositConfigured?: boolean;
+  paymentMethodConfigured?: boolean;
+  appointmentStatus?: 'confirmed' | 'pending';
+  depositPaymentState?: string;
+  depositAmountEgp?: number | null;
+  depositDueAt?: string | null;
+  paymentMethodName?: string | null;
+  paymentMethodAccount?: string | null;
+  paymentInstructionsAr?: string | null;
+  paymentInstructionsEn?: string | null;
 };
 
 export type BookingAttemptResult = {
@@ -142,6 +155,10 @@ export async function attemptBooking(options: AttemptBookingOptions): Promise<Bo
         priceChanged,
         freshItems: priceChanged ? result.items ?? [] : undefined,
         freshTotalPriceEgp: priceChanged ? result.total_price_egp ?? null : undefined,
+        freshTotalDepositEgp: priceChanged ? result.total_deposit_egp ?? result.deposit_amount_egp ?? null : undefined,
+        depositConfigured: result.deposit_configured,
+        paymentMethodConfigured: result.payment_method_configured
+          ?? (result.code === 'payment_method_not_configured' ? false : undefined),
       },
       webhookFollowup: null,
     };
@@ -162,6 +179,14 @@ export async function attemptBooking(options: AttemptBookingOptions): Promise<Bo
       appointmentId,
       bookingReference,
       totalPriceEgp,
+      appointmentStatus: result.status ?? 'confirmed',
+      depositPaymentState: result.deposit_payment_state ?? 'not_required',
+      depositAmountEgp: result.deposit_amount_egp ?? 0,
+      depositDueAt: result.deposit_due_at ?? null,
+      paymentMethodName: result.payment_method_name ?? null,
+      paymentMethodAccount: result.payment_method_account ?? null,
+      paymentInstructionsAr: result.payment_instructions_ar ?? null,
+      paymentInstructionsEn: result.payment_instructions_en ?? null,
       retryToTimeStep: false,
     },
     webhookFollowup,
