@@ -492,6 +492,78 @@ describeHelper('receptionist appointment management API (issue #67) on isolated 
     assert.equal(cancelRes.body.data.cancelled, true);
   });
 
+  test('#208: unresolved disrupted appointments stay visible and staff resolve them through the authorized workflow', async () => {
+    const day = addDays(cairoToday(), 10);
+    const createDisrupted = async (start, patient) => {
+      const created = await apiCall('', {
+        method: 'POST',
+        body: { patient_id: patient, doctor: DOCTOR_1, services: [SERVICE], start },
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const appointment = created.body.data.appointment;
+      createdAppointmentIds.push(appointment.id);
+      const marked = await service.from('appointments')
+        .update({ status: 'reschedule_required' }).eq('id', appointment.id)
+        .select('status, booking_reference').single();
+      assert.ifError(marked.error);
+      assert.equal(marked.data.status, 'reschedule_required');
+      return { ...appointment, booking_reference: marked.data.booking_reference };
+    };
+
+    // The patient's disruption notice went unanswered: the visit is neither
+    // moved nor cancelled and must be visible to staff for follow-up.
+    const rescheduled = await createDisrupted(`${day}T14:00:00Z`, patientRecordId);
+    const roster = await apiCall(
+      `?date_from=${day}&date_to=${day}&doctor=${DOCTOR_1}&status=reschedule_required&limit=100&offset=0`,
+    );
+    assert.equal(roster.status, 200, JSON.stringify(roster.body));
+    const listed = roster.body.data.items.find((row) => row.id === rescheduled.id);
+    assert.ok(listed, 'the unresolved appointment is listed under the staff filter');
+    assert.equal(listed.status, 'reschedule_required');
+    assert.equal(listed.booking_reference, rescheduled.booking_reference);
+
+    // Unauthorized staff-boundary callers can neither read nor resolve it.
+    const anonymous = await apiCall(`?status=reschedule_required`, { token: null });
+    assert.equal(anonymous.status, 401);
+    const patientCaller = await apiCall(`/${rescheduled.id}/reschedule`, {
+      method: 'POST', token: patientToken, body: { start: `${day}T16:00:00Z` },
+    });
+    assert.equal(patientCaller.status, 403);
+
+    // Staff resolve by rescheduling to a validated current slot: confirmed.
+    const staffMove = await apiCall(`/${rescheduled.id}/reschedule`, {
+      method: 'POST',
+      body: { start: `${day}T16:00:00Z` },
+    });
+    assert.equal(staffMove.status, 200, JSON.stringify(staffMove.body));
+    const resolvedRow = await service.from('appointments').select('status, starts_at')
+      .eq('id', rescheduled.id).single();
+    assert.ifError(resolvedRow.error);
+    assert.equal(resolvedRow.data.status, 'confirmed');
+    assert.equal(Date.parse(resolvedRow.data.starts_at), Date.parse(`${day}T16:00:00Z`));
+
+    // Staff resolve a second disrupted visit by cancelling it; the cancelled
+    // appointment keeps its terminal state and loses its self-service link.
+    const cancelled = await createDisrupted(`${day}T18:00:00Z`, patientRecordId2);
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenRow = await service.from('appointment_access_tokens').insert({
+      appointment_id: cancelled.id,
+      token_hash: crypto.createHash('sha256').update(rawToken).digest('hex'),
+    });
+    assert.ifError(tokenRow.error);
+    const staffCancel = await apiCall(`/${cancelled.id}/cancel`, { method: 'POST' });
+    assert.equal(staffCancel.status, 200, JSON.stringify(staffCancel.body));
+    assert.equal(staffCancel.body.data.cancelled, true);
+    const cancelledRow = await service.from('appointments').select('status')
+      .eq('id', cancelled.id).single();
+    assert.ifError(cancelledRow.error);
+    assert.equal(cancelledRow.data.status, 'cancelled');
+    const remainingToken = await service.from('appointment_access_tokens')
+      .select('token_hash').eq('appointment_id', cancelled.id);
+    assert.ifError(remainingToken.error);
+    assert.equal(remainingToken.data.length, 0, 'staff cancellation revokes the patient link');
+  });
+
   test('role denials: anonymous and patient callers are denied staff operations', async () => {
     // 1. Anonymous request without token -> 401
     const anonRes = await apiCall('', { token: null });
