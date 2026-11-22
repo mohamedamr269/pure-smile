@@ -23,6 +23,7 @@ type Props = {
 const STATUS_LABELS: Record<StaffRosterRow['status'], string> = {
   pending: 'قيد الانتظار|Pending',
   confirmed: 'مؤكدة|Confirmed',
+  reschedule_required: 'يتطلب إعادة جدولة|Reschedule required',
   cancelled: 'ملغاة|Cancelled',
   completed: 'مكتملة|Completed',
 };

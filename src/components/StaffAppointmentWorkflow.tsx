@@ -29,7 +29,7 @@ export type StaffAppointment = {
   full_name: string;
   phone: string;
   email: string | null;
-  status: 'pending' | 'confirmed' | 'cancelled' | 'completed';
+  status: 'pending' | 'confirmed' | 'reschedule_required' | 'cancelled' | 'completed';
 };
 
 type Props = {

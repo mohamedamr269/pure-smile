@@ -247,7 +247,7 @@ export function makeHandler(deps = {}) {
           if (doctor && doctor.length > 100) throw new ApiError('invalid_query_parameter', 400);
 
           const status = url.searchParams.get('status')?.trim() || null;
-          if (status && !['all', 'pending', 'confirmed', 'cancelled', 'completed'].includes(status)) {
+          if (status && !['all', 'pending', 'confirmed', 'reschedule_required', 'cancelled', 'completed'].includes(status)) {
             throw new ApiError('invalid_status', 400);
           }
 

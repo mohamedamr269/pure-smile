@@ -1232,16 +1232,20 @@ curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/exceptions" \
 }
 ```
 
-### PUT /v1/admin/schedule/{doctor}/exceptions/{date} — set one day
+### PUT /v1/admin/schedule/{doctor}/exceptions/{date} — preview one day
 
 Replacement semantics for one doctor-day: `kind: closed` closes the whole day
 (leave, public holiday — no window fields allowed) and removes that day's
 bookable slots entirely; `kind: hours` requires BOTH window fields and
-replaces the recurring window for that date. An existing row on the date is
-fully replaced.
+replaces the recurring window for that date. An existing row on the date will
+be replaced only after explicit confirmation. This first call does not change
+the schedule. It returns the affected bookings whose complete visit interval
+(including service buffers) conflicts with the proposed hours, using
+half-open interval boundaries. The preview is bound to the administrator and
+expires after 15 minutes.
 
 ```sh
-# Approved leave — the whole day is closed
+# Preview approved leave — the whole day is closed
 curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/exceptions/2026-06-18" -X PUT \
   -H "apikey: $SUPABASE_ANON_KEY" \
   -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
@@ -1250,25 +1254,35 @@ curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/exceptions/2026-06-18" -
   -d '{"kind":"closed","reason_en":"Approved leave","reason_ar":"إجازة"}'
 ```
 
+Example preview response:
+
 ```json
-{
-  "data": {
-    "exception": {
-      "id": "8e9fb6c8-4dea-4de6-8b61-61f668c49b3a",
-      "exception_date": "2026-06-18",
-      "kind": "closed",
-      "starts_at_local": null,
-      "ends_at_local": null,
-      "reason_ar": "إجازة",
-      "reason_en": "Approved leave"
-    },
-    "changes": [ { "field": "kind", "before": null, "after": "closed" } ]
-  }
-}
+{"data":{"preview":{"id":"65b06d3e-b77e-4f4f-9edc-855ca970991b","expires_at":"2026-06-18T09:15:00Z"},"exception":{"doctor":"dr-mariam-ahmed","exception_date":"2026-06-18","kind":"closed","reason_en":"Approved leave","reason_ar":"إجازة"},"affected":[{"id":"7da2d815-85cc-4c58-92a9-0389a43f92c0","booking_reference":"ABC23XYZ","status":"confirmed","full_name":"Example Patient","starts_at":"2026-06-18T10:00:00Z","ends_at":"2026-06-18T10:45:00Z","services":[{"service":"teeth-cleaning","duration_minutes":30,"buffer_minutes":5}]}]}}
 ```
 
+### POST /v1/admin/schedule/{doctor}/exceptions/{date}/confirm — confirm preview
+
+Review the affected list before this call. If the snapshot changed since the
+preview, the API returns `409 stale_preview` and a fresh preview; no schedule
+or appointments are changed. Review and confirm the new preview explicitly.
+On success, the schedule exception is applied atomically, only listed
+appointments become `reschedule_required`, and the acting administrator is
+recorded in the audit trail. The system never moves or cancels appointments
+automatically.
+
 ```sh
-# Adjusted hours — the Ramadan-style short window replaces the normal one
+curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/exceptions/2026-06-18/confirm" -X POST \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H "x-admin-audience: $ADMIN_API_AUDIENCE" \
+  -H "Content-Type: application/json" \
+  -d '{"preview_id":"65b06d3e-b77e-4f4f-9edc-855ca970991b"}'
+```
+
+Success response: `{ "data": { "exception": { ... }, "affected_count": 1 } }`.
+
+```sh
+# Preview adjusted hours — the short window replaces normal hours after confirmation
 curl -sS "$ADMIN_BASE/v1/admin/schedule/dr-mariam-ahmed/exceptions/2026-06-18" -X PUT \
   -H "apikey: $SUPABASE_ANON_KEY" \
   -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \

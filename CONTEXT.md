@@ -340,6 +340,15 @@ and settled decisions below; the glossary holds the complete term list.
   unresolvable days closed via exceptions, unrecognized rows retained and
   flagged); anonymous users can only read the public catalog and generated
   slot listings.
+- **Issue #210 (schedule exception impact confirmation)** — administrators
+  prepare an actor-bound 15-minute preview before applying a date exception.
+  The preview lists bookings whose full visit interval, including every
+  service buffer, conflicts with the proposed hours using half-open interval
+  boundaries. Confirmation rechecks the reviewed snapshot under booking
+  locks; stale previews make no writes and require a fresh review. Only the
+  reviewed appointments become `reschedule_required`; appointments are never
+  moved or cancelled automatically. Patients may use their existing secure
+  self-service link to reschedule or cancel, and staff can filter this status.
 - **Issue #3 (patient booking confirmation & self-service)** â€” browser flow:
   doctor first â†’ eligible services â†’ real available times â†’ instant on-page
   confirmation; the booking webhook is fire-and-forget with a bounded

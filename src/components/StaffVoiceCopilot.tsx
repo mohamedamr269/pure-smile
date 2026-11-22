@@ -92,7 +92,7 @@ type AppointmentSearchResult = {
   doctor: string;
   services: string[];
   startsAt: string | null;
-  status: 'pending' | 'confirmed' | 'cancelled' | 'completed';
+  status: 'pending' | 'confirmed' | 'reschedule_required' | 'cancelled' | 'completed';
   totalPriceEgp: number | null;
 };
 type AppointmentDraft = {
@@ -187,6 +187,19 @@ type ScheduleExceptionDraft = {
   reasonEn: string;
   replaced: ScheduleExceptionItem | null;
 };
+type ScheduleExceptionImpactDraft = {
+  previewId: string;
+  expiresAt: string;
+  doctorSlug: string;
+  exceptionDate: string;
+  affected: Array<{
+    id: string;
+    booking_reference: string | null;
+    full_name: string;
+    starts_at: string;
+    services: Array<{ service: string }>;
+  }>;
+};
 type Message = { id: number; role: 'user' | 'agent'; text: string };
 
 const STAFF_TABS = new Set([
@@ -269,7 +282,7 @@ function parseCatalogNumberText(text: string, min: number): number | null {
 function toAppointmentSearchResult(item: Record<string, unknown>): AppointmentSearchResult | null {
   if (typeof item.id !== 'string' || typeof item.booking_reference !== 'string'
       || typeof item.full_name !== 'string' || typeof item.doctor !== 'string'
-      || !['pending', 'confirmed', 'cancelled', 'completed'].includes(String(item.status))) return null;
+      || !['pending', 'confirmed', 'reschedule_required', 'cancelled', 'completed'].includes(String(item.status))) return null;
   const services = Array.isArray(item.services) ? item.services.flatMap((service) => {
     if (typeof service === 'string') return [service];
     if (service && typeof service === 'object' && typeof (service as Record<string, unknown>).service === 'string') return [(service as Record<string, unknown>).service as string];
@@ -422,6 +435,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
   const [weeklyHoursDraftStatus, setWeeklyHoursDraftStatus] = useState('');
   const [scheduleExceptionSelection, setScheduleExceptionSelection] = useState<ScheduleExceptionsSelection | null>(null);
   const [scheduleExceptionDraft, setScheduleExceptionDraft] = useState<ScheduleExceptionDraft | null>(null);
+  const [scheduleExceptionImpactDraft, setScheduleExceptionImpactDraft] = useState<ScheduleExceptionImpactDraft | null>(null);
   const [scheduleExceptionDraftBusy, setScheduleExceptionDraftBusy] = useState(false);
   const [scheduleExceptionDraftError, setScheduleExceptionDraftError] = useState('');
   const [scheduleExceptionDraftStatus, setScheduleExceptionDraftStatus] = useState('');
@@ -949,7 +963,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
     if (appointmentId) {
       const selected = selectedAppointmentRef.current;
       if (!selected || selected.id !== appointmentId) throw new Error('select_appointment_first');
-      if (selected.status !== 'confirmed' && selected.status !== 'pending') throw new Error('appointment_not_reschedulable');
+      if (selected.status !== 'confirmed' && selected.status !== 'pending' && selected.status !== 'reschedule_required') throw new Error('appointment_not_reschedulable');
       mode = 'reschedule';
       doctor = selected.doctor;
       services = selected.services;
@@ -1069,7 +1083,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
         return JSON.stringify({ status: 'draft_prepared', action, appointment: { patient_code: patient.patient_code, patient_name: patient.full_name, doctor: draft.doctor, services: draft.services, start, label: slot.label, time_zone: 'Africa/Cairo', quote_items: draft.quoteItems, total_price_egp: draft.totalPriceEgp, currency: 'EGP' }, saved: false, requires_explicit_staff_confirmation_in_the_page: true });
       }
       if (!selected || parameters.appointment_id !== selected.id || options.targetId !== selected.id) throw new Error('select_appointment_first');
-      if (selected.status !== 'confirmed' && selected.status !== 'pending') throw new Error('appointment_not_reschedulable');
+      if (selected.status !== 'confirmed' && selected.status !== 'pending' && selected.status !== 'reschedule_required') throw new Error('appointment_not_reschedulable');
       const liveSlots = await fetchStaffSlots(options.doctor, options.services, options.date, selected.id);
       if (!liveSlots.ok || !liveSlots.slots.some((candidate) => candidate.start === start)) throw new Error('stale_slot');
       const catalog = await fetchBookingCatalog();
@@ -1891,6 +1905,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
 
   const discardScheduleExceptionDraft = () => {
     setScheduleExceptionDraft(null);
+    setScheduleExceptionImpactDraft(null);
     setScheduleExceptionDraftError('');
     setScheduleExceptionDraftStatus(copy('تم تجاهل مسودة الاستثناء دون حفظ أي تغيير.', 'Schedule-exception draft discarded without saving changes.'));
   };
@@ -1923,7 +1938,7 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
       if (!parsed.ok) throw new Error(parsed.code);
       const spec = parsed.value;
       const result = spec.action === 'set'
-        ? await adminCatalogRpc('admin_set_schedule_exception', {
+        ? await adminCatalogRpc('admin_prepare_schedule_exception', {
             p_doctor: spec.doctorSlug,
             p_date: spec.exceptionDate,
             p_patch: spec.kind === 'hours'
@@ -1935,10 +1950,32 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
             p_date: spec.exceptionDate,
           });
       if (!result.ok) throw new Error(typeof result.code === 'string' ? result.code : 'catalog_unavailable');
+      if (spec.action === 'set') {
+        if (typeof result.preview_id !== 'string' || !Array.isArray(result.affected)) {
+          throw new Error('catalog_unavailable');
+        }
+        setScheduleExceptionImpactDraft({
+          previewId: result.preview_id,
+          expiresAt: typeof result.expires_at === 'string' ? result.expires_at : '',
+          doctorSlug: spec.doctorSlug,
+          exceptionDate: spec.exceptionDate,
+          affected: result.affected.filter((row): row is ScheduleExceptionImpactDraft['affected'][number] =>
+            row && typeof row === 'object'
+              && typeof row.id === 'string'
+              && typeof row.full_name === 'string'
+              && typeof row.starts_at === 'string'
+              && Array.isArray(row.services)),
+        });
+        setScheduleExceptionDraftStatus(copy(
+          'راجع الحجوزات المتأثرة في اللوحة ثم أكّد الاستثناء من بطاقة المعاينة.',
+          'Review the affected appointments below, then confirm the exception from the impact card.',
+        ));
+        return;
+      }
       setScheduleExceptionDraft(null);
-      setScheduleExceptionDraftStatus(spec.action === 'set'
-        ? copy(`تم حفظ استثناء ${spec.exceptionDate} للطبيب ${spec.doctorSlug} بعد تأكيدك.`, `The ${spec.exceptionDate} exception for doctor ${spec.doctorSlug} was saved after your confirmation.`)
-        : copy(`تم حذف استثناء ${spec.exceptionDate} للطبيب ${spec.doctorSlug} بعد تأكيدك.`, `The ${spec.exceptionDate} exception for doctor ${spec.doctorSlug} was removed after your confirmation.`));
+      setScheduleExceptionDraftStatus(
+        copy(`تم حذف استثناء ${spec.exceptionDate} للطبيب ${spec.doctorSlug} بعد تأكيدك.`, `The ${spec.exceptionDate} exception for doctor ${spec.doctorSlug} was removed after your confirmation.`)
+      );
       if (lastScheduleExceptionSearchRef.current !== null) {
         const refreshed = await adminCatalogRpc('admin_list_schedule_exceptions', { p_doctor: spec.doctorSlug });
         if (refreshed.ok) {
@@ -1950,6 +1987,43 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
           selectedScheduleExceptionRef.current = selection;
         }
       }
+    } catch (error) {
+      setScheduleExceptionDraftError(catalogErrorText(error instanceof Error ? error.message : 'catalog_unavailable'));
+    } finally {
+      setScheduleExceptionDraftBusy(false);
+    }
+  };
+
+  const confirmScheduleExceptionImpact = async () => {
+    if (!scheduleExceptionImpactDraft || scheduleExceptionDraftBusy) return;
+    setScheduleExceptionDraftBusy(true);
+    setScheduleExceptionDraftError('');
+    try {
+      const result = await adminCatalogRpc('admin_confirm_schedule_exception', {
+        p_doctor: scheduleExceptionImpactDraft.doctorSlug,
+        p_date: scheduleExceptionImpactDraft.exceptionDate,
+        p_preview_id: scheduleExceptionImpactDraft.previewId,
+      });
+      if (result.code === 'stale_preview' && typeof result.preview_id === 'string' && Array.isArray(result.affected)) {
+        setScheduleExceptionImpactDraft((current) => current ? {
+          ...current,
+          previewId: result.preview_id as string,
+          expiresAt: typeof result.expires_at === 'string' ? result.expires_at : '',
+          affected: result.affected as ScheduleExceptionImpactDraft['affected'],
+        } : current);
+        setScheduleExceptionDraftStatus(copy(
+          'تغيّرت الحجوزات. راجع المعاينة المحدّثة وأكّد مرة أخرى.',
+          'Appointments changed. Review the refreshed preview and confirm again.',
+        ));
+        return;
+      }
+      if (!result.ok) throw new Error(typeof result.code === 'string' ? result.code : 'catalog_unavailable');
+      setScheduleExceptionImpactDraft(null);
+      setScheduleExceptionDraft(null);
+      setScheduleExceptionDraftStatus(copy(
+        `تم حفظ الاستثناء ووضع ${String(result.affected_count ?? 0)} حجزًا في قائمة إعادة الجدولة.`,
+        `The exception was saved; ${String(result.affected_count ?? 0)} appointment(s) now require rescheduling.`,
+      ));
     } catch (error) {
       setScheduleExceptionDraftError(catalogErrorText(error instanceof Error ? error.message : 'catalog_unavailable'));
     } finally {
@@ -2577,30 +2651,53 @@ export default function StaffVoiceCopilot({ role, activeTab }: { role: StaffRole
                     </p>
                   )}
                   <div className="grid sm:grid-cols-2 gap-3">
-                    <label className="text-xs text-neutral-600">{copy('التاريخ', 'Date')}<input className="input-field mt-1" type="date" value={scheduleExceptionDraft.exceptionDateText} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, exceptionDateText: event.target.value } : current)} /></label>
+                    <label className="text-xs text-neutral-600">{copy('التاريخ', 'Date')}<input className="input-field mt-1" type="date" value={scheduleExceptionDraft.exceptionDateText} disabled={Boolean(scheduleExceptionImpactDraft) || scheduleExceptionDraftBusy} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, exceptionDateText: event.target.value } : current)} /></label>
                     <label className="text-xs text-neutral-600">{copy('النوع', 'Kind')}
-                      <select className="input-field mt-1" value={scheduleExceptionDraft.kind} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, kind: event.target.value as 'closed' | 'hours' } : current)}>
+                      <select className="input-field mt-1" value={scheduleExceptionDraft.kind} disabled={Boolean(scheduleExceptionImpactDraft) || scheduleExceptionDraftBusy} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, kind: event.target.value as 'closed' | 'hours' } : current)}>
                         <option value="closed">{copy('إغلاق كامل اليوم (عطلة/مرض)', 'Full-day closure (leave/sick)')}</option>
                         <option value="hours">{copy('ساعات معدلة', 'Adjusted hours')}</option>
                       </select>
                     </label>
                     {scheduleExceptionDraft.kind === 'hours' && (
                       <>
-                        <label className="text-xs text-neutral-600">{copy('من (وقت محلي)', 'Starts (local time)')}<input className="input-field mt-1" type="time" value={scheduleExceptionDraft.startsText} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, startsText: event.target.value } : current)} /></label>
-                        <label className="text-xs text-neutral-600">{copy('إلى (وقت محلي)', 'Ends (local time)')}<input className="input-field mt-1" type="time" value={scheduleExceptionDraft.endsText} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, endsText: event.target.value } : current)} /></label>
+                        <label className="text-xs text-neutral-600">{copy('من (وقت محلي)', 'Starts (local time)')}<input className="input-field mt-1" type="time" value={scheduleExceptionDraft.startsText} disabled={Boolean(scheduleExceptionImpactDraft) || scheduleExceptionDraftBusy} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, startsText: event.target.value } : current)} /></label>
+                        <label className="text-xs text-neutral-600">{copy('إلى (وقت محلي)', 'Ends (local time)')}<input className="input-field mt-1" type="time" value={scheduleExceptionDraft.endsText} disabled={Boolean(scheduleExceptionImpactDraft) || scheduleExceptionDraftBusy} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, endsText: event.target.value } : current)} /></label>
                       </>
                     )}
                   </div>
                   <div className="grid sm:grid-cols-2 gap-3">
-                    <label className="text-xs text-neutral-600">{copy('السبب بالعربية (حتى 500 حرف)', 'Arabic reason (up to 500 chars)')}<input className="input-field mt-1" maxLength={500} value={scheduleExceptionDraft.reasonAr} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, reasonAr: event.target.value } : current)} /></label>
-                    <label className="text-xs text-neutral-600">{copy('السبب بالإنجليزية (حتى 500 حرف)', 'English reason (up to 500 chars)')}<input className="input-field mt-1" maxLength={500} value={scheduleExceptionDraft.reasonEn} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, reasonEn: event.target.value } : current)} /></label>
+                    <label className="text-xs text-neutral-600">{copy('السبب بالعربية (حتى 500 حرف)', 'Arabic reason (up to 500 chars)')}<input className="input-field mt-1" maxLength={500} value={scheduleExceptionDraft.reasonAr} disabled={Boolean(scheduleExceptionImpactDraft) || scheduleExceptionDraftBusy} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, reasonAr: event.target.value } : current)} /></label>
+                    <label className="text-xs text-neutral-600">{copy('السبب بالإنجليزية (حتى 500 حرف)', 'English reason (up to 500 chars)')}<input className="input-field mt-1" maxLength={500} value={scheduleExceptionDraft.reasonEn} disabled={Boolean(scheduleExceptionImpactDraft) || scheduleExceptionDraftBusy} onChange={(event) => setScheduleExceptionDraft((current) => current ? { ...current, reasonEn: event.target.value } : current)} /></label>
                   </div>
                 </>
               )}
-              <button type="button" className="btn-primary text-sm" onClick={() => void confirmScheduleExceptionDraft()} disabled={scheduleExceptionDraftBusy}>
+              {(!scheduleExceptionImpactDraft || scheduleExceptionDraft.action === 'delete') && (
+                <button type="button" className="btn-primary text-sm" onClick={() => void confirmScheduleExceptionDraft()} disabled={scheduleExceptionDraftBusy}>
+                  {scheduleExceptionDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                  {scheduleExceptionDraft.action === 'set' ? copy('معاينة الحجوزات المتأثرة', 'Preview affected appointments') : copy('تأكيد حذف الاستثناء', 'Confirm exception removal')}
+                </button>
+              )}
+            </section>
+          )}
+          {scheduleExceptionImpactDraft && (
+            <section className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-3" data-testid="staff-copilot-schedule-exception-impact">
+              <h4 className="font-semibold text-sm">{copy('معاينة أثر الاستثناء', 'Schedule impact preview')} · {scheduleExceptionImpactDraft.exceptionDate}</h4>
+              <p className="text-xs">{copy(`الحجوزات المتأثرة: ${scheduleExceptionImpactDraft.affected.length}. لن يُنقل أي حجز تلقائيًا.`, `Affected appointments: ${scheduleExceptionImpactDraft.affected.length}. No appointment will be moved automatically.`)}</p>
+              {scheduleExceptionImpactDraft.affected.length > 0 ? (
+                <ul className="space-y-2 max-h-56 overflow-y-auto">
+                  {scheduleExceptionImpactDraft.affected.map((item) => (
+                    <li key={item.id} className="rounded-lg bg-white border border-amber-200 p-2 text-xs">
+                      <strong>{item.booking_reference || item.id.slice(0, 8)} · {item.full_name}</strong>
+                      <p>{formatAppointmentStart(item.starts_at, language)} · {item.services.map((service) => service.service).join(', ')}</p>
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="text-xs">{copy('لا توجد حجوزات نشطة متأثرة.', 'No active appointments are affected.')}</p>}
+              <button type="button" className="btn-primary text-sm" onClick={() => void confirmScheduleExceptionImpact()} disabled={scheduleExceptionDraftBusy}>
                 {scheduleExceptionDraftBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-                {scheduleExceptionDraft.action === 'set' ? copy('تأكيد حفظ الاستثناء', 'Confirm exception') : copy('تأكيد حذف الاستثناء', 'Confirm exception removal')}
+                {copy('تأكيد الاستثناء بعد المعاينة', 'Confirm exception after review')}
               </button>
+              <p className="text-[11px] text-neutral-600">{copy('تنتهي المعاينة خلال 15 دقيقة؛ ستحتاج لمراجعة قائمة جديدة إذا تغيّرت البيانات.', 'Preview expires in 15 minutes; changed data requires review of a refreshed list.')}</p>
             </section>
           )}
           {connected && <p className="text-xs text-neutral-500">{copy('المساعد يعرض معلومات التواصل اللازمة للموعد فقط. كل عملية بحث تتحقق من صلاحية حساب الموظف على الخادم.', 'The assistant receives only scheduling/contact fields. Every search rechecks the staff account on the server.')}</p>}

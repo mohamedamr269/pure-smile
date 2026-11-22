@@ -450,6 +450,7 @@ export type StaffRosterStatusFilter =
   | 'all'
   | 'pending'
   | 'confirmed'
+  | 'reschedule_required'
   | 'cancelled'
   | 'completed';
 
@@ -482,7 +483,7 @@ export type StaffRosterRow = {
   services?: SelectedServiceInfo[];
   service: string;
   service_l10n: { ar: string | null; en: string | null };
-  status: 'pending' | 'confirmed' | 'cancelled' | 'completed';
+  status: 'pending' | 'confirmed' | 'reschedule_required' | 'cancelled' | 'completed';
   full_name: string;
   phone: string;
   email: string | null;

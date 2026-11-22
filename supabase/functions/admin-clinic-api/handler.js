@@ -174,6 +174,10 @@ const verdictStatus = (code) => {
     unknown_query_parameter: 400,
     duplicate: 409,
     overlapping_window: 409,
+    preview_required: 409,
+    preview_not_found: 404,
+    preview_used: 409,
+    preview_expired: 409,
   };
   if (fixed[code]) return fixed[code];
   if (typeof code === 'string' && code.startsWith('invalid_')) return 422;
@@ -492,6 +496,20 @@ function validateScheduleExceptionBody(body) {
     patch[field] = value;
   }
   return patch;
+}
+
+function validateScheduleExceptionPreviewBody(body) {
+  return validateScheduleExceptionBody(body);
+}
+
+function validateScheduleExceptionConfirmationBody(body) {
+  if (Object.keys(body).some((key) => key !== 'preview_id')) {
+    throw new ApiError('unknown_field', 400);
+  }
+  if (typeof body.preview_id !== 'string' || !UUID.test(body.preview_id)) {
+    throw new ApiError('invalid_preview', 422);
+  }
+  return body.preview_id;
 }
 
 // ---------------------------------------------------------------------------
@@ -834,15 +852,19 @@ export function makeHandler(deps = {}) {
           if (leaf.length === 1) {
             const date = requireIdDate(leaf[0]);
             if (req.method === 'PUT') {
-              const patch = validateScheduleExceptionBody(await readBody(req));
-              const result = await rpc('admin_set_schedule_exception',
+              const patch = validateScheduleExceptionPreviewBody(await readBody(req));
+              const result = await rpc('admin_prepare_schedule_exception',
                 { p_doctor: doctor, p_date: date, p_patch: patch }, token);
               verdict(result);
-              const exception = narrow(result.exception, SCHEDULE_EXCEPTION_FIELDS);
-              if (!isWellFormed(exception, ['id', 'exception_date', 'kind'])) {
+              if (typeof result.preview_id !== 'string' || !UUID.test(result.preview_id)
+                  || !Array.isArray(result.affected)) {
                 throw new ApiError('backend_unavailable', 503);
               }
-              return send({ data: { exception, changes: narrowScheduleChanges(result.changes) } });
+              return send({ data: {
+                preview: { id: result.preview_id, expires_at: result.expires_at },
+                exception: { doctor, exception_date: date, ...patch },
+                affected: result.affected,
+              } });
             }
             if (req.method === 'DELETE') {
               const result = await rpc('admin_delete_schedule_exception',
@@ -851,6 +873,24 @@ export function makeHandler(deps = {}) {
               return send({ data: { doctor, exception_date: date } });
             }
             throw new ApiError('method_not_allowed', 405);
+          }
+          if (leaf.length === 2 && leaf[1] === 'confirm' && req.method === 'POST') {
+            const previewId = validateScheduleExceptionConfirmationBody(await readBody(req));
+            const result = await rpc('admin_confirm_schedule_exception',
+              { p_doctor: doctor, p_date: requireIdDate(leaf[0]), p_preview_id: previewId }, token);
+            if (result?.code === 'stale_preview') {
+              return send({ error: { code: 'stale_preview' }, data: {
+                preview: { id: result.preview_id, expires_at: result.expires_at },
+                affected: Array.isArray(result.affected) ? result.affected : [],
+              } }, 409);
+            }
+            verdict(result);
+            const exception = narrow(result.exception, SCHEDULE_EXCEPTION_FIELDS);
+            if (!isWellFormed(exception, ['id', 'exception_date', 'kind'])
+                || !Number.isInteger(result.affected_count)) {
+              throw new ApiError('backend_unavailable', 503);
+            }
+            return send({ data: { exception, affected_count: result.affected_count } });
           }
         }
         return fail('not_found', 404);
