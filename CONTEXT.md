@@ -151,6 +151,18 @@ and settled decisions below; the glossary holds the complete term list.
   override without touching eligibility), all audited in
   `clinic_admin_audit`; eligibility listings expose the base, the override,
   and the effective price WITH its source (override/inherited/unset).
+- **Issue #218 (service deposits and clinic payment method)** — each service
+  has an optional administrator-configured `deposit_percentage` from 0 to
+  100 with at most two decimal places; NULL means not configured and 0 is an
+  explicit deposit exemption. Rates are service-level and do not change the
+  existing service base or doctor override prices. The administrator configures
+  one patient-facing payment method name, account/destination, and Arabic and
+  English instructions in the clinic settings surface. These fields are public
+  display data, never credentials; only the allowlisted fields appear in public
+  clinic/service discovery. Settings and service changes go through
+  administrator-authorized, audited RPCs. Deposit-required booking behavior
+  and quote calculation are specified separately in #217 and implemented by
+  later tickets.
 - **Issue #86 (saved prices in patient and staff records)** â€” the patient's
   secure self-service appointment view, the shared staff appointment roster
   detail, and the staff patient record all show ONLY the immutable

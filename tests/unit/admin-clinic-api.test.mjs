@@ -35,6 +35,10 @@ const settingsRow = {
   instagram_url: null,
   twitter_url: null,
   youtube_url: null,
+  payment_method_name: null,
+  payment_method_account: null,
+  payment_instructions_ar: null,
+  payment_instructions_en: null,
   is_published: true,
   updated_at: '2026-11-04T09:00:00Z',
   // Internal columns must never cross the boundary.
@@ -124,13 +128,18 @@ test('administrator can read the allowlisted settings', async () => {
   const { handler, calls } = setup(() => ({ body: { ok: true, settings: settingsRow } }));
   const response = await handler(new Request(BASE, { headers: AUDIENCE_HEADERS }));
   assert.equal(response.status, 200);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   assert.equal(calls[0].url.endsWith('/rpc/admin_get_clinic_settings'), true);
+  assert.equal(calls[1].url.endsWith('/rpc/admin_get_clinic_payment_settings'), true);
   assert.deepEqual(calls[0].body, {});
   const result = await response.json();
   const settings = result.data.settings;
   assert.equal(settings.name_en, 'Pure Smile Dental Clinics');
   assert.equal(settings.is_published, true);
+  assert.equal(settings.payment_method_name, null);
+  assert.equal(settings.payment_method_account, null);
+  assert.equal(settings.payment_instructions_ar, null);
+  assert.equal(settings.payment_instructions_en, null);
   assert.equal(Object.hasOwn(settings, 'created_at'), false);
   assert.equal(Object.hasOwn(settings, 'internal_secret'), false);
 });
@@ -158,15 +167,24 @@ test('administrator update forwards strictly validated fields and reports before
       tagline_en: '  New tagline (68)  ',
       facebook_url: ' https://www.facebook.com/PureSmileTestv01 ',
       map_embed_url: null,
+      payment_method_name: ' InstaPay ',
+      payment_method_account: ' clinic@example ',
+      payment_instructions_ar: ' ادفع العربون ثم أرسل صورة التحويل ',
+      payment_instructions_en: ' Pay the deposit and send the transfer receipt ',
       is_published: false,
     }),
   }));
   assert.equal(response.status, 200);
+  assert.equal(calls[0].url.endsWith('/rpc/admin_update_clinic_settings_with_payment'), true);
   assert.deepEqual(calls[0].body, {
     p_patch: {
       tagline_en: 'New tagline (68)',
       facebook_url: 'https://www.facebook.com/PureSmileTestv01',
       map_embed_url: null,
+      payment_method_name: 'InstaPay',
+      payment_method_account: 'clinic@example',
+      payment_instructions_ar: 'ادفع العربون ثم أرسل صورة التحويل',
+      payment_instructions_en: 'Pay the deposit and send the transfer receipt',
       is_published: false,
     },
   });
@@ -178,7 +196,11 @@ test('administrator update forwards strictly validated fields and reports before
 });
 
 test('update rejects unknown fields, empty patches, and out-of-bounds values', async () => {
-  const { handler, calls } = setup(() => assert.fail('must not call backend for invalid input'));
+  const { handler, calls } = setup((call) => ({
+    body: call.url.endsWith('/rpc/admin_update_clinic_settings_with_payment')
+      ? { ok: true, settings: { ...settingsRow }, changes: [] }
+      : assert.fail('must not call backend for invalid input'),
+  }));
   const cases = [
     ['{ "tagline_en": "x", "secret_flag": true }', 'unknown_field', 400],
     ['{}', 'empty_update', 400],
@@ -191,6 +213,12 @@ test('update rejects unknown fields, empty patches, and out-of-bounds values', a
     ['{ "working_hours": [{ "day": "Sun", "dayEn": "Sun" }] }', 'invalid_working_hours', 422],
     ['{ "map_embed_url": "javascript:alert(1)" }', 'invalid_url', 422],
     ['{ "is_published": "yes" }', 'invalid_is_published', 422],
+    ['{ "payment_method_name": "' + 'x'.repeat(101) + '" }', 'invalid_payment_method_name', 422],
+    ['{ "payment_method_account": "' + 'x'.repeat(201) + '" }', 'invalid_payment_method_account', 422],
+    ['{ "payment_instructions_ar": "' + 'x'.repeat(1001) + '" }', 'invalid_payment_instructions', 422],
+    ['{ "payment_instructions_en": 12 }', 'invalid_payment_instructions', 422],
+    ['{ "payment_method_name": 12 }', 'invalid_payment_method_name', 422],
+    ['{ "payment_method_account": { "x": 1 } }', 'invalid_payment_method_account', 422],
   ];
   for (const [body, code, status] of cases) {
     const response = await handler(new Request(BASE, {
@@ -476,7 +504,7 @@ test('#69: valid service/eligibility/schedule writes forward exactly the support
   const { handler, calls } = setup(() => ({
     body: {
       ok: true,
-      service: { slug: 's-new', name_ar: 'أ', is_active: true },
+      service: { slug: 's-new', name_ar: 'أ', is_active: true, deposit_percentage: null },
       doctor: 'dr-admin',
       eligibility: [],
       weekly_hours: [],
@@ -493,7 +521,7 @@ test('#69: valid service/eligibility/schedule writes forward exactly the support
     body: JSON.stringify({ slug: 's-new', name_ar: 'أ', name_en: 'Service', duration_minutes: 45, buffer_minutes: 0 }),
   }));
   assert.equal(service.status, 201);
-  assert.equal(calls[0].url.endsWith('/rpc/admin_create_service'), true);
+  assert.equal(calls[0].url.endsWith('/rpc/admin_create_service_with_deposit'), true);
   assert.deepEqual(calls[0].body, {
     p_patch: { slug: 's-new', name_ar: 'أ', name_en: 'Service', duration_minutes: 45, buffer_minutes: 0 },
   });
@@ -640,7 +668,7 @@ test('#210: confirmation maps stale snapshots to 409 and requires a preview id o
 
 test('#85: service create/update accept price_egp and refuse bad shapes', async () => {
   const { handler, calls } = setup(() => ({
-    body: { ok: true, service: { slug: 's-pricey', name_ar: 'أ', is_active: true, price_egp: 350 }, changes: [] },
+    body: { ok: true, service: { slug: 's-pricey', name_ar: 'أ', is_active: true, price_egp: 350, deposit_percentage: null }, changes: [] },
   }));
 
   const created = await handler(new Request(SERVICES, {
@@ -648,6 +676,7 @@ test('#85: service create/update accept price_egp and refuse bad shapes', async 
     body: JSON.stringify({ slug: 's-pricey', name_ar: 'أ', name_en: 'S', price_egp: 350 }),
   }));
   assert.equal(created.status, 201);
+  assert.equal(calls[0].url.endsWith('/rpc/admin_create_service_with_deposit'), true);
   assert.deepEqual(calls[0].body, {
     p_patch: { slug: 's-pricey', name_ar: 'أ', name_en: 'S', price_egp: 350 },
   });
@@ -657,6 +686,7 @@ test('#85: service create/update accept price_egp and refuse bad shapes', async 
     body: JSON.stringify({ price_egp: null }),
   }));
   assert.equal(patched.status, 200);
+  assert.equal(calls[1].url.endsWith('/rpc/admin_update_service_with_deposit'), true);
   assert.deepEqual(calls[1].body, { p_service: 's-pricey', p_patch: { price_egp: null } });
 
   for (const bad of [-1, '350', {}]) {
@@ -668,6 +698,39 @@ test('#85: service create/update accept price_egp and refuse bad shapes', async 
     assert.deepEqual(await refused.json(), { error: { code: 'invalid_price' } });
   }
   assert.equal(calls.length, 2, 'nothing invalid may reach the backend');
+});
+
+test('#218: service deposit percentage accepts 0..100, explicit null, and rejects invalid values', async () => {
+  const { handler, calls } = setup((call) => ({
+    body: {
+      ok: true,
+      service: { slug: 's-pricey', name_ar: 'أ', is_active: true, price_egp: 350, deposit_percentage: call.body.p_patch.deposit_percentage },
+      changes: [],
+    },
+  }));
+
+  for (const deposit_percentage of [0, 50, 100, 12.5, 1.15, null]) {
+    const response = await handler(new Request(`${SERVICES}/s-pricey`, {
+      method: 'PATCH', headers: JSON_HEADERS,
+      body: JSON.stringify({ deposit_percentage }),
+    }));
+    assert.equal(response.status, 200);
+    assert.equal(calls.at(-1).url.endsWith('/rpc/admin_update_service_with_deposit'), true);
+    assert.deepEqual(calls.at(-1).body, {
+      p_service: 's-pricey', p_patch: { deposit_percentage },
+    });
+    assert.equal((await response.json()).data.service.deposit_percentage, deposit_percentage);
+  }
+
+  for (const deposit_percentage of [-0.01, 100.01, 12.345, '50', {}, true]) {
+    const response = await handler(new Request(`${SERVICES}/s-pricey`, {
+      method: 'PATCH', headers: JSON_HEADERS,
+      body: JSON.stringify({ deposit_percentage }),
+    }));
+    assert.equal(response.status, 422);
+    assert.deepEqual(await response.json(), { error: { code: 'invalid_deposit_percentage' } });
+  }
+  assert.equal(calls.length, 6, 'invalid values never reach the database');
 });
 
 test('#85: eligibility create accepts an optional price override; listing surfaces price metadata', async () => {

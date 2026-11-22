@@ -41,6 +41,8 @@ export type Catalog = {
     buffer_minutes: number | null;
     /** Effective EGP price for this doctor/service (issue #85). Present after fetchBookingPriceQuote(). */
     price_egp?: number | null;
+    /** Deposit percentage configured for the service (issue #218); null means unset. */
+    deposit_percentage?: number | null;
   }[];
   eligibility: { doctors: string[]; services_by_doctor: Record<string, string[]> };
 };
@@ -90,6 +92,7 @@ const toCatalog = (rows: {
       duration_minutes: s.duration_minutes,
       buffer_minutes: s.buffer_minutes,
       price_egp: s.price_egp ?? null,
+      deposit_percentage: s.deposit_percentage ?? null,
     })),
     eligibility: { doctors: Object.keys(services_by_doctor), services_by_doctor },
   };
@@ -102,6 +105,7 @@ type CatalogCatalogRow = {
   duration_minutes: number | null;
   buffer_minutes: number | null;
   price_egp?: number | null;
+  deposit_percentage?: number | null;
 };
 
 type CatalogDoctorRow = {
@@ -119,7 +123,7 @@ export async function fetchBookingCatalog(): Promise<Catalog | null> {
   const [servicesRes, doctorsRes, eligibilityRes] = await Promise.all([
     supabase
       .from('services')
-      .select('slug, name_ar, name_en, duration_minutes, buffer_minutes, price_egp')
+      .select('slug, name_ar, name_en, duration_minutes, buffer_minutes, price_egp, deposit_percentage')
       .eq('is_active', true),
     supabase
       .from('doctors')

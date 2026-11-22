@@ -33,8 +33,15 @@ const PATCH_FIELDS = [
   'name', 'name_en', 'tagline', 'tagline_en', 'phone', 'whatsapp', 'email',
   'address', 'address_en', 'working_hours', 'map_embed_url',
   'facebook_url', 'instagram_url', 'twitter_url', 'youtube_url',
-  'is_published',
+  'payment_method_name', 'payment_method_account',
+  'payment_instructions_ar', 'payment_instructions_en', 'is_published',
 ];
+
+const PAYMENT_SETTINGS_FIELDS = [
+  'payment_method_name', 'payment_method_account',
+  'payment_instructions_ar', 'payment_instructions_en',
+];
+const SETTING_RESPONSE_FIELDS = ['name', 'is_published', 'updated_at', ...PAYMENT_SETTINGS_FIELDS];
 
 const URL_FIELDS = [
   'map_embed_url', 'facebook_url', 'instagram_url', 'twitter_url', 'youtube_url',
@@ -59,7 +66,7 @@ const DOCTOR_FIELDS = [...DOCTOR_CREATE_FIELDS];
 const SERVICE_PATCH_FIELDS = [
   'name_ar', 'name_en', 'description_ar', 'description_en',
   'duration_minutes', 'buffer_minutes', 'pain_level', 'icon', 'image_url',
-  'is_active', 'price_egp',
+  'is_active', 'price_egp', 'deposit_percentage',
 ];
 const SERVICE_CREATE_FIELDS = ['slug', ...SERVICE_PATCH_FIELDS];
 const SERVICE_FIELDS = [...SERVICE_CREATE_FIELDS];
@@ -153,7 +160,8 @@ const narrowSettings = (value) => narrow(value, SETTINGS_FIELDS);
 
 function isWellFormedSettings(settings) {
   return Boolean(settings)
-    && ['name', 'is_published', 'updated_at'].every((f) => Object.hasOwn(settings, f));
+    && SETTING_RESPONSE_FIELDS
+      .every((f) => Object.hasOwn(settings, f));
 }
 
 const narrowSettingsChanges = narrowChangeList(PATCH_FIELDS);
@@ -261,6 +269,36 @@ function validateSettingsPatch(body) {
       throw new ApiError('invalid_is_published', 422);
     }
     patch.is_published = body.is_published;
+  }
+  if (Object.hasOwn(body, 'updated_at')) throw new ApiError('unknown_field', 400);
+
+  const paymentFieldLimits = {
+    payment_method_name: 100,
+    payment_method_account: 200,
+    payment_instructions_ar: 1000,
+    payment_instructions_en: 1000,
+  };
+  if (Object.hasOwn(body, 'payment_method_name') && body.payment_method_name !== null
+      && typeof body.payment_method_name !== 'string') {
+    throw new ApiError('invalid_payment_method_name', 422);
+  }
+  if (Object.hasOwn(body, 'payment_method_account') && body.payment_method_account !== null
+      && typeof body.payment_method_account !== 'string') {
+    throw new ApiError('invalid_payment_method_account', 422);
+  }
+  for (const [field, max] of Object.entries(paymentFieldLimits)) {
+    if (!Object.hasOwn(body, field)) continue;
+    const raw = body[field];
+    if (raw === null) {
+      patch[field] = null;
+      continue;
+    }
+    const errorCode = field.startsWith('payment_instructions_')
+      ? 'invalid_payment_instructions' : `invalid_${field}`;
+    if (typeof raw !== 'string') throw new ApiError(errorCode, 422);
+    const value = raw.trim();
+    if (value.length > max) throw new ApiError(errorCode, 422);
+    patch[field] = value || null;
   }
 
   return patch;
@@ -403,6 +441,15 @@ function validateServicePatch(body, isCreate) {
       throw new ApiError('invalid_price', 422);
     }
     patch.price_egp = raw;
+  }
+  if (Object.hasOwn(body, 'deposit_percentage')) {
+    const raw = body.deposit_percentage;
+    if (raw !== null
+        && (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 100
+          || !/^(?:0|[1-9]\d{0,2})(?:\.\d{1,2})?$/.test(String(raw)))) {
+      throw new ApiError('invalid_deposit_percentage', 422);
+    }
+    patch.deposit_percentage = raw;
   }
   return patch;
 }
@@ -647,15 +694,19 @@ export function makeHandler(deps = {}) {
       if (resource === 'clinic-settings') {
         if (rest.length !== 0) return fail('not_found', 404);
         if (req.method === 'GET') {
-          const result = await rpc('admin_get_clinic_settings', {}, token);
+          const [result, paymentResult] = await Promise.all([
+            rpc('admin_get_clinic_settings', {}, token),
+            rpc('admin_get_clinic_payment_settings', {}, token),
+          ]);
           verdict(result);
-          const settings = narrowSettings(result.settings);
+          verdict(paymentResult);
+          const settings = narrowSettings({ ...result.settings, ...paymentResult.settings });
           if (!isWellFormedSettings(settings)) throw new ApiError('backend_unavailable', 503);
           return send({ data: { settings } });
         }
         if (req.method === 'PATCH') {
           const patch = validateSettingsPatch(await readBody(req));
-          const result = await rpc('admin_update_clinic_settings', { p_patch: patch }, token);
+          const result = await rpc('admin_update_clinic_settings_with_payment', { p_patch: patch }, token);
           verdict(result);
           const settings = narrowSettings(result.settings);
           if (!isWellFormedSettings(settings)) throw new ApiError('backend_unavailable', 503);
@@ -713,10 +764,10 @@ export function makeHandler(deps = {}) {
           }
           if (req.method === 'POST') {
             const patch = validateServicePatch(await readBody(req), true);
-            const result = await rpc('admin_create_service', { p_patch: patch }, token);
+            const result = await rpc('admin_create_service_with_deposit', { p_patch: patch }, token);
             verdict(result);
             const service = narrow(result.service, SERVICE_FIELDS);
-            if (!isWellFormed(service, ['slug', 'name_ar', 'is_active'])) {
+            if (!isWellFormed(service, ['slug', 'name_ar', 'is_active', 'deposit_percentage'])) {
               throw new ApiError('backend_unavailable', 503);
             }
             return send({ data: { service, changes: narrowServiceChanges(result.changes) } }, 201);
@@ -727,10 +778,10 @@ export function makeHandler(deps = {}) {
           const slug = requireSlug(rest[0]);
           if (req.method === 'PATCH') {
             const patch = validateServicePatch(await readBody(req), false);
-            const result = await rpc('admin_update_service', { p_service: slug, p_patch: patch }, token);
+            const result = await rpc('admin_update_service_with_deposit', { p_service: slug, p_patch: patch }, token);
             verdict(result);
             const service = narrow(result.service, SERVICE_FIELDS);
-            if (!isWellFormed(service, ['slug', 'name_ar', 'is_active'])) {
+            if (!isWellFormed(service, ['slug', 'name_ar', 'is_active', 'deposit_percentage'])) {
               throw new ApiError('backend_unavailable', 503);
             }
             return send({ data: { service, changes: narrowServiceChanges(result.changes) } });

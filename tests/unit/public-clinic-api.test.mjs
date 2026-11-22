@@ -249,6 +249,8 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
       pain_level: 'painless',
       icon: 'Sparkles',
       image_url: 'https://images.example/t.jpeg',
+      price_egp: 300,
+      deposit_percentage: 25,
       // Internal columns a future schema change might ship with the row.
       is_active: true,
       created_at: '2026-01-01T00:00:00Z',
@@ -275,6 +277,8 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
         pain_level: 'painless',
         icon: 'Sparkles',
         image_url: 'https://images.example/t.jpeg',
+        price_egp: 300,
+        deposit_percentage: 25,
       }],
     });
   });
@@ -312,7 +316,7 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
         status: 200,
         body: [
           // Extra keys ride along in the DB row; only the summary shape may cross.
-          { slug: 'teeth-cleaning', name_ar: 'تنظيف الأسنان', name_en: 'Teeth Cleaning', icon: 'Sparkles', duration_minutes: 45, pain_level: 'painless', description_en: 'FULL ROW', buffer_minutes: 10, price_egp: 200 },
+          { slug: 'teeth-cleaning', name_ar: 'تنظيف الأسنان', name_en: 'Teeth Cleaning', icon: 'Sparkles', duration_minutes: 45, pain_level: 'painless', description_en: 'FULL ROW', buffer_minutes: 10, price_egp: 200, deposit_percentage: 30 },
         ],
       })],
     ]);
@@ -330,6 +334,7 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
         pain_level: 'painless',
         // Effective price: the doctor override wins over the base (issue #85).
         price_egp: 199,
+        deposit_percentage: 30,
       },
     ]);
     assert.ok(!JSON.stringify(body).includes('FULL ROW'), 'full service rows must not ride along inside doctors');
@@ -352,8 +357,8 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
       ['/rest/v1/services?', () => ({
         status: 200,
         body: [
-          { slug: 'free-service', name_ar: 'م', name_en: 'Free', icon: null, duration_minutes: 30, pain_level: 'painless', price_egp: 0 },
-          { slug: 'priced-service', name_ar: 'س', name_en: 'Priced', icon: null, duration_minutes: 30, pain_level: 'painless', price_egp: null },
+          { slug: 'free-service', name_ar: 'م', name_en: 'Free', icon: null, duration_minutes: 30, pain_level: 'painless', price_egp: 0, deposit_percentage: 0 },
+          { slug: 'priced-service', name_ar: 'س', name_en: 'Priced', icon: null, duration_minutes: 30, pain_level: 'painless', price_egp: null, deposit_percentage: null },
         ],
       })],
     ]);
@@ -363,6 +368,8 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
     // 0 stays 0 (free) and unset stays null — never conflated (issue #85).
     assert.equal(bySlug['free-service'].price_egp, 0);
     assert.equal(bySlug['priced-service'].price_egp, null);
+    assert.equal(bySlug['free-service'].deposit_percentage, 0);
+    assert.equal(bySlug['priced-service'].deposit_percentage, null);
   });
 
   test('doctor detail: unknown slug is exactly not_found (existence never distinguished)', async () => {
@@ -394,6 +401,11 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
             address: 'شارع التسعين',
             address_en: '90th Street',
             map_embed_url: 'https://maps.example/embed',
+            payment_method_name: 'InstaPay',
+            payment_method_account: 'clinic@example',
+            payment_instructions_ar: 'ادفع العربون إلى الحساب المذكور.',
+            payment_instructions_en: 'Pay the deposit to the listed account.',
+            payment_private_secret: 'must never leak',
             facebook_url: 'https://facebook.example',
             instagram_url: '',
             twitter_url: null,
@@ -415,6 +427,11 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
     assert.ok(
       !('id' in clinic) && !('is_published' in clinic) && !('updated_at' in clinic) && !('created_at' in clinic),
     );
+    assert.equal(clinic.payment_method_name, 'InstaPay');
+    assert.equal(clinic.payment_method_account, 'clinic@example');
+    assert.equal(clinic.payment_instructions_ar, 'ادفع العربون إلى الحساب المذكور.');
+    assert.equal(clinic.payment_instructions_en, 'Pay the deposit to the listed account.');
+    assert.ok(!('payment_private_secret' in clinic));
     assert.equal(clinic.phone, '+20 10 18418390');
     assert.deepEqual(clinic.socials, { facebook_url: 'https://facebook.example' });
     assert.deepEqual(clinic.working_hours, [

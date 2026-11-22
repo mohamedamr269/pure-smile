@@ -1793,6 +1793,10 @@ components:
         phone: { type: [string, 'null'], minLength: 5, maxLength: 32 }
         whatsapp: { type: [string, 'null'], minLength: 5, maxLength: 32 }
         email: { type: [string, 'null'], maxLength: 200, format: email }
+        payment_method_name: { type: [string, 'null'], maxLength: 100, description: Patient-facing payment method label; never a credential. }
+        payment_method_account: { type: [string, 'null'], maxLength: 200, description: Patient-facing account handle, wallet number, or payment link. }
+        payment_instructions_ar: { type: [string, 'null'], maxLength: 1000 }
+        payment_instructions_en: { type: [string, 'null'], maxLength: 1000 }
         address: { type: [string, 'null'], maxLength: 500 }
         address_en: { type: [string, 'null'], maxLength: 500 }
         working_hours:
@@ -1819,7 +1823,7 @@ components:
       type: object
       additionalProperties: false
       minProperties: 1
-      maxProperties: 16
+      maxProperties: 20
       description: >-
         Field-allowlisted partial update; every provided field is validated
         server-side (unknown fields and empty patches are 400, failing values
@@ -1845,6 +1849,10 @@ components:
         instagram_url: { type: [string, 'null'], maxLength: 500, format: uri }
         twitter_url: { type: [string, 'null'], maxLength: 500, format: uri }
         youtube_url: { type: [string, 'null'], maxLength: 500, format: uri }
+        payment_method_name: { type: [string, 'null'], maxLength: 100 }
+        payment_method_account: { type: [string, 'null'], maxLength: 200 }
+        payment_instructions_ar: { type: [string, 'null'], maxLength: 1000 }
+        payment_instructions_en: { type: [string, 'null'], maxLength: 1000 }
         is_published: { type: boolean }
     AdminSettingsChange:
       type: object
@@ -1976,6 +1984,12 @@ components:
           type: [number, 'null']
           minimum: 0
           description: Base EGP price. `null` = unset (not bookable self-service until configured); `0` = free.
+        deposit_percentage:
+          type: [number, 'null']
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+          description: Optional service deposit percentage. `null` = not configured; `0` explicitly exempts the service.
         pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
         icon: { type: [string, 'null'], maxLength: 200 }
         image_url: { type: [string, 'null'], maxLength: 500, format: uri }
@@ -2000,6 +2014,7 @@ components:
         duration_minutes: { type: [integer, 'null'], minimum: 1, maximum: 1440 }
         buffer_minutes: { type: [integer, 'null'], minimum: 0, maximum: 1440 }
         price_egp: { type: [number, 'null'], minimum: 0, description: Base EGP price; explicit null leaves it unset. }
+        deposit_percentage: { type: [number, 'null'], minimum: 0, maximum: 100, multipleOf: 0.01, description: Optional deposit percentage; null is unset and zero is an explicit exemption. }
         pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
         icon: { type: [string, 'null'], minLength: 1, maxLength: 200 }
         image_url: { type: [string, 'null'], maxLength: 500, format: uri }
@@ -2020,6 +2035,7 @@ components:
           type: [number, 'null']
           minimum: 0
           description: Base EGP price. `null` = unset (explicitly not bookable self-service); `0` = free.
+        deposit_percentage: { type: [number, 'null'], minimum: 0, maximum: 100, multipleOf: 0.01, description: Optional deposit percentage; null is unset and zero is an explicit exemption. }
         pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
         icon: { type: [string, 'null'], minLength: 1, maxLength: 200 }
         image_url: { type: [string, 'null'], maxLength: 500, format: uri }
@@ -2548,6 +2564,7 @@ components:
           type: [number, 'null']
           minimum: 0
           description: Base EGP price. `null` = unset (the service is not bookable self-service until the clinic configures it); `0` = free — unset and free are never conflated.
+        deposit_percentage: { type: [number, 'null'], minimum: 0, maximum: 100, multipleOf: 0.01, description: Optional deposit percentage; null is not configured and zero is an explicit exemption. }
         pain_level: { type: [string, 'null'], enum: [painless, mild, moderate, null] }
         icon: { type: [string, 'null'] }
         image_url: { type: [string, 'null'] }
@@ -2574,6 +2591,7 @@ components:
           type: [number, 'null']
           minimum: 0
           description: Effective EGP price for THIS doctor (`price_egp` doctor override, else the service base). `null` = unset — never bookable self-service; `0` = free.
+        deposit_percentage: { type: [number, 'null'], minimum: 0, maximum: 100, multipleOf: 0.01, description: Service-level deposit rate; independent of the doctor-specific price override. }
     Doctor:
       type: object
       required: [slug, name_ar, name_en, services]
@@ -2629,6 +2647,10 @@ components:
         phone: { type: string }
         whatsapp: { type: string }
         email: { type: string }
+        payment_method_name: { type: [string, 'null'], maxLength: 100 }
+        payment_method_account: { type: [string, 'null'], maxLength: 200 }
+        payment_instructions_ar: { type: [string, 'null'], maxLength: 1000 }
+        payment_instructions_en: { type: [string, 'null'], maxLength: 1000 }
         address: { type: string }
         address_en: { type: string }
         map_embed_url: { type: [string, 'null'] }

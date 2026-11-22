@@ -73,6 +73,7 @@ const FUNCTION_BASE = `${URL}/functions/v1/admin-clinic-api/v1/admin/clinic-sett
 const ADMIN_API_BASE = `${URL}/functions/v1/admin-clinic-api/v1/admin`;
 const PUBLIC_CLINIC = `${URL}/functions/v1/public-clinic-api/v1/clinic`;
 const PUBLIC_DOCTORS = `${URL}/functions/v1/public-clinic-api/v1/doctors`;
+const PUBLIC_SERVICES = `${URL}/functions/v1/public-clinic-api/v1/services`;
 const PUBLIC_AVAILABILITY = `${URL}/functions/v1/public-clinic-api/v1/availability`;
 
 // Exactly the fields the settings read/update responses may contain
@@ -81,6 +82,7 @@ const SETTINGS_FIELDS = [
   'name', 'name_en', 'tagline', 'tagline_en', 'phone', 'whatsapp', 'email',
   'address', 'address_en', 'working_hours', 'map_embed_url',
   'facebook_url', 'instagram_url', 'twitter_url', 'youtube_url',
+  'payment_method_name', 'payment_method_account', 'payment_instructions_ar', 'payment_instructions_en',
   'is_published', 'updated_at',
 ];
 
@@ -94,6 +96,10 @@ const GENERIC_PATCH = {
     { day: 'السبت – الخميس', dayEn: 'Saturday – Thursday', time: '10:00 ص – 10:00 م', timeEn: '10:00 AM – 10:00 PM' },
   ],
   is_published: true,
+  payment_method_name: `Test payment ${RUN_TAG}`,
+  payment_method_account: `TEST-${RUN_TAG}`,
+  payment_instructions_ar: `تعليمات اختبار ${RUN_TAG}`,
+  payment_instructions_en: `Test instructions ${RUN_TAG}`,
 };
 
 /** HTTP call against the deployed admin function with the exact credential
@@ -257,6 +263,10 @@ const restoreSettings = async () => {
     instagram_url: settingsSnapshot.instagram_url,
     twitter_url: settingsSnapshot.twitter_url,
     youtube_url: settingsSnapshot.youtube_url,
+    payment_method_name: settingsSnapshot.payment_method_name,
+    payment_method_account: settingsSnapshot.payment_method_account,
+    payment_instructions_ar: settingsSnapshot.payment_instructions_ar,
+    payment_instructions_en: settingsSnapshot.payment_instructions_en,
     is_published: settingsSnapshot.is_published,
     updated_at: settingsSnapshot.updated_at,
   }).eq('id', 1);
@@ -311,7 +321,7 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     // demo pair, eligibility for the demo doctor, and a full-day weekly
     // window on every weekday (each restore-aware, see after()).
     const [svcRow, eligRows, weeklyRows] = await Promise.all([
-      service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp')
+      service.from('services').select('slug, duration_minutes, buffer_minutes, price_egp, deposit_percentage')
         .eq('slug', DEMO_SERVICE).maybeSingle(),
       service.from('doctor_services').select('*').eq('doctor_slug', DEMO_DOCTOR),
       service.from('doctor_weekly_hours').select('*').eq('doctor_slug', DEMO_DOCTOR),
@@ -325,7 +335,7 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
       weeklyHours: weeklyRows.data ?? [],
     };
     const demoService = await service.from('services')
-      .update({ duration_minutes: 30, buffer_minutes: 10, price_egp: DEMO_PRICE_EGP })
+      .update({ duration_minutes: 30, buffer_minutes: 10, price_egp: DEMO_PRICE_EGP, deposit_percentage: null })
       .eq('slug', DEMO_SERVICE);
     assert.ifError(demoService.error);
     const demoElig = await service.from('doctor_services').upsert(
@@ -430,6 +440,7 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
           duration_minutes: demoCatalogSnapshot.serviceRow.duration_minutes,
           buffer_minutes: demoCatalogSnapshot.serviceRow.buffer_minutes,
           price_egp: demoCatalogSnapshot.serviceRow.price_egp,
+          deposit_percentage: demoCatalogSnapshot.serviceRow.deposit_percentage,
         }).eq('slug', DEMO_SERVICE);
         assert.ifError(restored.error);
       }
@@ -1074,6 +1085,11 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     const pub = await publicClinicGet();
     assert.equal(pub.status, 200);
     assert.equal(pub.body.data.tagline, GENERIC_PATCH.tagline);
+    assert.equal(pub.body.data.payment_method_name, GENERIC_PATCH.payment_method_name);
+    assert.equal(pub.body.data.payment_method_account, GENERIC_PATCH.payment_method_account);
+    assert.equal(pub.body.data.payment_instructions_ar, GENERIC_PATCH.payment_instructions_ar);
+    assert.equal(pub.body.data.payment_instructions_en, GENERIC_PATCH.payment_instructions_en);
+    assert.ok(!JSON.stringify(pub.body).match(/secret|audience|token/i));
   });
 
   test('PATCH with unchanged values returns 200 with no changes and no new audit row', async () => {
@@ -1224,17 +1240,42 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
         description_en: 'Created by the admin API integration suite.',
         duration_minutes: 30,
         buffer_minutes: 0,
+        price_egp: 120,
+        deposit_percentage: 15.5,
       },
     });
     assert.equal(createdService.status, 201, JSON.stringify(createdService.body));
     assert.equal(createdService.body.data.service.duration_minutes, 30);
     assert.equal(createdService.body.data.service.buffer_minutes, 0);
+    assert.equal(createdService.body.data.service.deposit_percentage, 15.5);
+    assert.equal(createdService.body.data.service.price_egp, 120);
+
+    const adminServices = await adminCall('/services');
+    assert.equal(adminServices.status, 200, JSON.stringify(adminServices.body));
+    const adminService = adminServices.body.data.find((row) => row.slug === testServiceSlug);
+    assert.equal(adminService?.deposit_percentage, 15.5, 'administrator service listing surfaces the configured rate');
 
     const eligibility = await adminCall('/doctor-services', {
       method: 'POST',
       body: { doctor: testDoctorSlug, service: testServiceSlug },
     });
     assert.equal(eligibility.status, 201, JSON.stringify(eligibility.body));
+
+    const publicServicesResponse = await publicApiGet(PUBLIC_SERVICES);
+    assert.equal(publicServicesResponse.status, 200);
+    const publicService = publicServicesResponse.body.data.find((row) => row.slug === testServiceSlug);
+    assert.ok(publicService, 'active service appears in public catalog');
+    assert.equal(publicService.deposit_percentage, 15.5);
+    assert.deepEqual(Object.keys(publicService).sort(), [
+      'slug', 'name_ar', 'name_en', 'description_ar', 'description_en',
+      'duration_minutes', 'buffer_minutes', 'pain_level', 'icon', 'image_url',
+      'price_egp', 'deposit_percentage',
+    ].sort());
+
+    const publicDoctorsResponse = await publicApiGet(PUBLIC_DOCTORS);
+    assert.equal(publicDoctorsResponse.status, 200);
+    const publicDoctor = publicDoctorsResponse.body.data.find((row) => row.slug === testDoctorSlug);
+    assert.ok(publicDoctor?.services.some((row) => row.slug === testServiceSlug && row.deposit_percentage === 15.5));
 
     const duplicate = await adminCall('/doctor-services', {
       method: 'POST',
@@ -1267,9 +1308,23 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
 
     const serviceUpdated = await adminCall(`/services/${testServiceSlug}`, {
       method: 'PATCH',
-      body: { duration_minutes: 45, buffer_minutes: 0 },
+      body: { duration_minutes: 45, buffer_minutes: 0, deposit_percentage: 0 },
     });
     assert.equal(serviceUpdated.status, 200, JSON.stringify(serviceUpdated.body));
+    assert.equal(serviceUpdated.body.data.service.deposit_percentage, 0);
+    assert.equal(serviceUpdated.body.data.service.price_egp, 120, 'updating deposit configuration preserves the service base price');
+
+    const clearedDeposit = await adminCall(`/services/${testServiceSlug}`, {
+      method: 'PATCH', body: { deposit_percentage: null },
+    });
+    assert.equal(clearedDeposit.status, 200, JSON.stringify(clearedDeposit.body));
+    assert.equal(clearedDeposit.body.data.service.deposit_percentage, null, 'null clears the configured rate back to unset');
+
+    const invalidDeposit = await adminCall(`/services/${testServiceSlug}`, {
+      method: 'PATCH', body: { deposit_percentage: 100.01 },
+    });
+    assert.equal(invalidDeposit.status, 422);
+    assert.equal(invalidDeposit.body.error.code, 'invalid_deposit_percentage');
 
     // The append-only audit recorded the acting administrator for these moves.
     const audit = await service.from('clinic_admin_audit').select('*')
@@ -1713,7 +1768,7 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
     assert.equal(writeDenied.body.error?.code, 'forbidden');
   });
 
-  test('#69: direct RPC calls to the new administrator seams are denied', async () => {
+  test('#69/#218: direct RPC calls to the new administrator seams are denied', async () => {
     for (const [label, token] of [['receptionist', receptionistToken], ['patient', patientToken]]) {
       const client = createClient(URL, ANON_KEY, {
         auth: { persistSession: false },
@@ -1732,6 +1787,25 @@ describe('agent API role composition (issues #65, #66, #67, #68, #69) on isolate
           p_doctor: testDoctorSlug,
           p_date: cairoDate(5),
           p_patch: { kind: 'closed' },
+        }),
+        await client.rpc('admin_get_clinic_payment_settings'),
+        await client.rpc('admin_update_clinic_payment_settings', {
+          p_patch: { payment_method_name: 'Unauthorized test write' },
+        }),
+        await client.rpc('admin_update_clinic_settings_with_payment', {
+          p_patch: { payment_method_name: 'Unauthorized test write' },
+        }),
+        await client.rpc('admin_create_service_with_deposit', {
+          p_patch: {
+            slug: `unauthorized-${RUN_TAG}`,
+            name_ar: 'خدمة ممنوعة',
+            name_en: 'Forbidden Service',
+            deposit_percentage: 25,
+          },
+        }),
+        await client.rpc('admin_update_service_with_deposit', {
+          p_service: testServiceSlug,
+          p_patch: { deposit_percentage: 25 },
         }),
       ];
       for (const { data, error } of verdicts) {

@@ -79,7 +79,7 @@ export const MAX_URL_LENGTH = 2048;
 export const SERVICE_FIELDS = [
   'slug', 'name_ar', 'name_en', 'description_ar', 'description_en',
   'duration_minutes', 'buffer_minutes', 'pain_level', 'icon', 'image_url',
-  'price_egp',
+  'price_egp', 'deposit_percentage',
 ];
 export const DOCTOR_FIELDS = [
   'slug', 'name_ar', 'name_en', 'specialty_ar', 'specialty_en',
@@ -87,7 +87,7 @@ export const DOCTOR_FIELDS = [
 ];
 export const DOCTOR_SERVICE_SUMMARY_FIELDS = [
   'slug', 'name_ar', 'name_en', 'icon', 'duration_minutes', 'pain_level',
-  'price_egp',
+  'price_egp', 'deposit_percentage',
 ];
 export const FAQ_FIELDS = [
   'question_ar', 'question_en', 'answer_ar', 'answer_en', 'display_order',
@@ -96,7 +96,8 @@ export const FAQ_FIELDS = [
 // list of operator-authored display strings).
 export const CLINIC_FIELDS = [
   'name', 'name_en', 'tagline', 'tagline_en', 'phone', 'whatsapp', 'email',
-  'address', 'address_en', 'map_embed_url',
+  'address', 'address_en', 'map_embed_url', 'payment_method_name',
+  'payment_method_account', 'payment_instructions_ar', 'payment_instructions_en',
 ];
 export const CLINIC_SOCIAL_FIELDS = ['facebook_url', 'instagram_url', 'twitter_url', 'youtube_url'];
 export const CLINIC_HOUR_KEYS = ['day', 'dayEn', 'time', 'timeEn'];
