@@ -229,6 +229,37 @@ describe('appointment-webhook handler (Node 22, mocked HTTP)', () => {
     assert.equal(fetchImpl.calls.length, 1, 'only the lookup happened');
   });
 
+  test('deposit-pending appointment delivers payment snapshot and an anytime-before-approval cancellation link', async () => {
+    const pending = {
+      ...APPOINTMENT,
+      status: 'pending',
+      deposit_payment_state: 'awaiting_payment',
+      deposit_amount_egp: 175,
+      deposit_due_at: new Date(NOW + 3_600_000).toISOString(),
+      payment_method_name_snapshot: 'InstaPay',
+      payment_method_account_snapshot: 'pure-smile@example',
+      payment_instructions_ar_snapshot: 'حوّل العربون ثم احتفظ بالإيصال.',
+      payment_instructions_en_snapshot: 'Send the deposit and keep the receipt.',
+    };
+    const fetchImpl = mockFetch(successRoutes({ appointments: [pending] }));
+    const handler = makeHandler({ env: ENV, fetchImpl, randomToken: () => 't'.repeat(43), nowMs: () => NOW });
+    const res = await handler(postRequest({ appointmentId: APPOINTMENT.id }));
+    assert.equal((await res.json()).sent, true);
+    const [call] = webhookCalls(fetchImpl);
+    const event = JSON.parse(call.init.body);
+    assert.equal(event.status, 'pending');
+    assert.deepEqual(event.deposit, {
+      payment_state: 'awaiting_payment',
+      amount_egp: 175,
+      due_at: pending.deposit_due_at,
+      payment_method: 'InstaPay',
+      payment_account: 'pure-smile@example',
+      instructions_ar: 'حوّل العربون ثم احتفظ بالإيصال.',
+      instructions_en: 'Send the deposit and keep the receipt.',
+    });
+    assert.equal(event.self_service.cancel_until, 'anytime before deposit approval (Africa/Cairo)');
+  });
+
   test('abuse guard: only recent bookings may trigger delivery', async () => {
     const fetchImpl = mockFetch(successRoutes({
       appointments: [{ ...APPOINTMENT, created_at: new Date(NOW - RECENT_WINDOW_MS - 60_000).toISOString() }],

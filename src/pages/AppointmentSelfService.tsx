@@ -185,7 +185,9 @@ export default function AppointmentSelfService() {
                   <div className="flex items-center gap-3 text-sm text-neutral-800" data-testid="appointment-status">
                     <CheckCircle2 className="w-5 h-5 text-accent-600 flex-shrink-0" />
                     <span>
-                      {appt.status === 'confirmed'
+                      {appt.status === 'pending' && appt.deposit_payment_state === 'awaiting_payment'
+                        ? bilingual(language, 'الحجز ينتظر اعتماد العربون', 'Appointment is awaiting deposit approval')
+                        : appt.status === 'confirmed'
                         ? bilingual(language, 'الموعد مؤكد', 'Appointment is confirmed')
                         : appt.status === 'reschedule_required'
                           ? bilingual(language, 'هذا الموعد يحتاج إلى إعادة جدولة بسبب تغيير في جدول الطبيب. اختر موعدًا جديدًا أو ألغِ الحجز.', 'This appointment needs rescheduling because the doctor’s schedule changed. Choose a new time or cancel the booking.')
@@ -259,6 +261,16 @@ export default function AppointmentSelfService() {
                       )}
                     </dd>
                   </div>
+                  {appt.deposit_payment_state === 'awaiting_payment' && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-2" data-testid="self-service-deposit-details">
+                      <p className="font-semibold text-amber-950">{bilingual(language, 'العربون المطلوب لتأكيد الحجز', 'Deposit required to confirm')}</p>
+                      <p className="text-sm">{savedPriceEgpLabel(appt.deposit_amount_egp, language)}</p>
+                      {appt.deposit_due_at && <p className="text-sm">{bilingual(language, 'آخر موعد للدفع (القاهرة): ', 'Payment deadline (Cairo): ')}{new Intl.DateTimeFormat(english ? 'en-EG' : 'ar-EG', { timeZone: 'Africa/Cairo', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(appt.deposit_due_at))}</p>}
+                      {appt.payment_method_name && <p className="text-sm"><strong>{appt.payment_method_name}</strong></p>}
+                      {appt.payment_method_account && <p dir="ltr" className="text-sm font-mono">{appt.payment_method_account}</p>}
+                      {(english ? appt.payment_instructions_en ?? appt.payment_instructions_ar : appt.payment_instructions_ar ?? appt.payment_instructions_en) && <p className="text-sm whitespace-pre-wrap">{english ? appt.payment_instructions_en ?? appt.payment_instructions_ar : appt.payment_instructions_ar ?? appt.payment_instructions_en}</p>}
+                    </div>
+                  )}
                 </dl>
 
                 {error && (
@@ -268,10 +280,11 @@ export default function AppointmentSelfService() {
                   </div>
                 )}
 
-                {appt.editable ? (
+                {appt.editable || (appt.status === 'pending' && appt.deposit_payment_state === 'awaiting_payment') ? (
                   mode === 'view' ? (
                     <>
                       <div className="flex flex-col sm:flex-row gap-3">
+                        {appt.editable && (
                         <button
                           onClick={() => {
                             setMode('reschedule');
@@ -283,6 +296,7 @@ export default function AppointmentSelfService() {
                           <Calendar className="w-5 h-5" />
                           {bilingual(language, 'تعديل الموعد', 'Reschedule')}
                         </button>
+                        )}
                         <button
                           onClick={doCancel}
                           disabled={working || !appt.cancellable}
@@ -292,7 +306,7 @@ export default function AppointmentSelfService() {
                           {bilingual(language, 'إلغاء الموعد', 'Cancel')}
                         </button>
                       </div>
-                      {!appt.cancellable && (
+                      {!appt.cancellable && appt.editable && (
                         // Issue #33: inside the last three hours the server
                         // rejects patient cancellation, but rescheduling above
                         // stays buttoned-up and available until the visit.

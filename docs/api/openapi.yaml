@@ -266,7 +266,7 @@ paths:
       operationId: createPatientAppointment
       tags: [patient-appointments]
       summary: Atomically book a patient appointment
-      description: Booking is immediately confirmed when the requested interval remains available. Identical retries replay; a changed payload with the same key is rejected. The booking webhook event and its secure self-service link are optional and never undo a booking.
+      description: Booking reserves the requested interval atomically. Services with an explicitly configured 0% deposit are confirmed immediately; other bookings remain pending until deposit review. Identical retries replay; a changed payload with the same key is rejected. The booking webhook event and its secure self-service link are optional and never undo a booking.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -279,7 +279,7 @@ paths:
             schema: { $ref: '#/components/schemas/PatientBookingRequest' }
       responses:
         '200':
-          description: Confirmed booking or identical retry.
+          description: Confirmed exempt booking, deposit-pending reservation, or identical retry.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PatientBookingResponse' }
@@ -294,7 +294,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
-          description: Slot conflict, key reused with another payload, or the accepted total disagrees with the current server quote — `price_changed` returns the fresh per-service `items` and `total_price_egp` at the top level for patient reconfirmation; the total is never silently booked.
+          description: Slot conflict, key reused with another payload, or accepted price/deposit differs from the current server quote — `price_changed` returns the fresh per-service quote at the top level for patient reconfirmation; the booking is never silently created with a changed amount.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -2757,6 +2757,11 @@ components:
           type: [number, 'null']
           minimum: 0
           description: The accepted quote total the patient confirmed. The server atomically revalidates it under the same doctor lock; a changed amount answers `409 price_changed` with the fresh quote and never books.
+        accepted_deposit_egp:
+          type: [number, 'null']
+          minimum: 0
+          multipleOf: 0.01
+          description: The exact total deposit shown to and accepted by the patient. The server recomputes per-service rounded shares under catalog locks; a changed amount requires reconfirmation.
     PatientBookingResponse:
       type: object
       required: [ok, code, data]
@@ -2765,12 +2770,20 @@ components:
         code: { const: null }
         data:
           type: object
-          required: [booking_reference, replayed]
+          required: [booking_reference, replayed, status, deposit_payment_state, deposit_amount_egp]
           properties:
             booking_reference:
               type: string
               pattern: '^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$'
             replayed: { type: boolean }
+            status: { type: string, enum: [confirmed, pending] }
+            deposit_payment_state: { type: string, enum: [not_required, awaiting_payment] }
+            deposit_amount_egp: { type: number, minimum: 0 }
+            deposit_due_at: { type: [string, 'null'], format: date-time }
+            payment_method_name: { type: [string, 'null'] }
+            payment_method_account: { type: [string, 'null'] }
+            payment_instructions_ar: { type: [string, 'null'] }
+            payment_instructions_en: { type: [string, 'null'] }
             total_price_egp:
               type: number
               minimum: 0

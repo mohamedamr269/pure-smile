@@ -265,7 +265,12 @@ describe('patient booking API boundary (Node 22, mocked HTTP)', () => {
     assert.deepEqual(body, {
       ok: true,
       code: null,
-      data: { booking_reference: '7KQ2XH3M', replayed: false },
+      data: {
+        booking_reference: '7KQ2XH3M', replayed: false, status: 'confirmed',
+        deposit_payment_state: 'not_required', deposit_amount_egp: 0,
+        deposit_due_at: null, payment_method_name: null, payment_method_account: null,
+        payment_instructions_ar: null, payment_instructions_en: null,
+      },
     });
     const raw = JSON.stringify(body);
     assert.ok(!raw.includes('e1f44d55'), 'the appointment UUID must never cross the boundary');
@@ -353,6 +358,62 @@ describe('patient booking API boundary (Node 22, mocked HTTP)', () => {
 
     const rpcCall = fetchImpl.calls.find((c) => c.url.includes('book_appointment_idempotent'));
     assert.equal(rpcCall.body.p_total_price_egp, 450);
+  });
+
+  test('booking with accepted_deposit_egp forwards the exact quote and returns deposit-pending payment details', async () => {
+    const fetchImpl = mockFetch([
+      ...rateLimitRoutes(),
+      rpcRoute('book_appointment_idempotent', () => ({
+        status: 200,
+        body: {
+          ok: true, code: null,
+          id: '8a8a8a8a-1234-4a2a-9e2a-777777777777',
+          booking_reference: '9QQWN2XP', replayed: false,
+          total_price_egp: 450, status: 'pending',
+          deposit_payment_state: 'awaiting_payment', deposit_amount_egp: 112.5,
+          deposit_due_at: '2026-11-05T12:00:00Z',
+          payment_method_name: 'InstaPay', payment_method_account: 'clinic@example.test',
+          payment_instructions_ar: 'حوّل المبلغ', payment_instructions_en: 'Send amount',
+        },
+      })),
+      ['/functions/v1/appointment-webhook', () => ({ status: 200, body: { sent: true } })],
+    ]);
+    const send = callHandler(fetchImpl, '/v1/appointments/booking',
+      jsonRequest('', bookingBody({ total_price_egp: 450, accepted_deposit_egp: 112.5 }), { 'idempotency-key': 'deposit-key' }));
+    const { status, body } = await send();
+    assert.equal(status, 200);
+    assert.equal(body.data.status, 'pending');
+    assert.equal(body.data.deposit_payment_state, 'awaiting_payment');
+    assert.equal(body.data.deposit_amount_egp, 112.5);
+    assert.equal(body.data.payment_method_account, 'clinic@example.test');
+    const rpcCall = fetchImpl.calls.find((c) => c.url.includes('book_appointment_idempotent'));
+    assert.equal(rpcCall.body.p_accepted_deposit_egp, 112.5);
+  });
+
+  test('accepted deposit amount accepts decimal cents despite binary floating-point representation', async () => {
+    const fetchImpl = mockFetch([
+      ...rateLimitRoutes(),
+      rpcRoute('book_appointment_idempotent', () => ({
+        status: 200,
+        body: { ok: false, code: 'price_changed' },
+      })),
+    ]);
+    const send = callHandler(fetchImpl, '/v1/appointments/booking',
+      jsonRequest('', bookingBody({ total_price_egp: 0.58, accepted_deposit_egp: 0.29 }), { 'idempotency-key': 'decimal-cents' }));
+    const { status } = await send();
+    assert.equal(status, 409, 'a valid two-decimal amount reaches the authoritative quote check');
+    const rpcCall = fetchImpl.calls.find((c) => c.url.includes('book_appointment_idempotent'));
+    assert.equal(rpcCall.body.p_accepted_deposit_egp, 0.29);
+  });
+
+  test('accepted deposit amount rejects more than two decimal places before the RPC', async () => {
+    const fetchImpl = mockFetch(rateLimitRoutes());
+    const send = callHandler(fetchImpl, '/v1/appointments/booking',
+      jsonRequest('', bookingBody({ total_price_egp: 1, accepted_deposit_egp: 0.291 }), { 'idempotency-key': 'too-many-cents' }));
+    const { status, body } = await send();
+    assert.equal(status, 400);
+    assert.equal(body.code, 'invalid_input');
+    assert.equal(fetchImpl.calls.some((c) => c.url.includes('book_appointment_idempotent')), false);
   });
 
   test('booking price_changed verdict returns 409 and fresh server quote for reconfirmation (issue #85)', async () => {
