@@ -749,6 +749,270 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     }
   });
 
+  test('disruption resolution (#208): a reschedule-required visit moves to a CURRENT slot, revalidates atomically, and keeps its price snapshot', async () => {
+    await resetRateLimits();
+    const from = addDays(cairoToday(), 5);
+    const to = addDays(cairoToday(), 8);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    assert.equal(availability.status, 200, JSON.stringify(availability.body).slice(0, 200));
+
+    // Only slots the availability system actually returns are candidates;
+    // reserve 40 minutes (30 duration + 10 buffer) plus spacing so two suite
+    // visits never overlap each other.
+    const minInstant = Date.now() + 3 * 60 * 60 * 1000;
+    const wanted = [];
+    for (const day of availability.body.data.days) {
+      for (const slot of day.slots ?? []) {
+        if (day.code !== null) continue;
+        const instant = Date.parse(slot.start);
+        if (instant <= minInstant) continue;
+        if (wanted.every((picked) => Math.abs(Date.parse(picked) - instant) >= 90 * 60 * 1000)) {
+          wanted.push(slot.start);
+        }
+        if (wanted.length === 3) break;
+      }
+      if (wanted.length === 3) break;
+    }
+    assert.equal(wanted.length, 3, 'the fixture schedule must offer three spaced future slots');
+
+    const bookAt = async (slot, suffix, idemTag) => {
+      const booked = await bookViaApi({
+        doctor: DOCTOR,
+        services: [SERVICE],
+        start: slot,
+        full_name: `مريض تعطل ${RUN_TAG}`,
+        phone: phoneFor(suffix),
+      }, `it-${RUN_TAG}-${idemTag}`);
+      assert.equal(booked.status, 200, JSON.stringify(booked.body));
+      return trackCreatedRows(booked.body.data.booking_reference);
+    };
+
+    // The disrupted visit + a blocker visit that keeps the third candidate
+    // slot busy, so the unavailable-slot case is genuine.
+    const subject = await bookAt(wanted[0], '208a', 'disrupt-subject');
+    const blocker = await bookAt(wanted[1], '208b', 'disrupt-blocker');
+    const subjectToken = await mintLinkToken(subject.id);
+
+    const beforeRow = await service.from('appointments')
+      .select('total_price_egp, reschedule_count, status, starts_at')
+      .eq('id', subject.id).single();
+    assert.ifError(beforeRow.error);
+    const beforeItems = await service.from('appointment_services')
+      .select('service, position, price_egp, duration_minutes, buffer_minutes')
+      .eq('appointment_id', subject.id).order('position');
+    assert.ifError(beforeItems.error);
+    assert.ok(beforeItems.data.length > 0, 'the booking carries itemized price snapshots');
+
+    // An administrator confirmed a schedule exception: the visit is marked
+    // reschedule_required and left otherwise untouched (no automatic move).
+    const disrupted = await service.from('appointments')
+      .update({ status: 'reschedule_required' }).eq('id', subject.id)
+      .select('status, starts_at').single();
+    assert.ifError(disrupted.error);
+    assert.equal(disrupted.data.status, 'reschedule_required');
+    assert.equal(Date.parse(disrupted.data.starts_at), Date.parse(wanted[0]),
+      'marking a disruption never moves the appointment');
+
+    // The secure link sees the disrupted state with both resolutions open and
+    // the saved amounts intact.
+    const lookup = await apiCall('/appointments/lookup', { body: { token: subjectToken } });
+    assert.equal(lookup.status, 200, JSON.stringify(lookup.body));
+    const view = lookup.body.data.appointment;
+    assert.equal(view.status, 'reschedule_required');
+    assert.equal(view.editable, true);
+    assert.equal(view.cancellable, true);
+    assert.equal(Number(view.total_price_egp), Number(beforeRow.data.total_price_egp));
+
+    // A booking reference (readable or UUID) alone still grants nothing.
+    const byReference = await apiCall('/appointments/lookup', { body: { token: subject.booking_reference } });
+    assert.equal(byReference.status, 400);
+    assert.equal(byReference.body.code, 'invalid_input');
+    const byUuid = await apiCall('/appointments/lookup', { body: { token: subject.id } });
+    assert.equal(byUuid.status, 404);
+    assert.equal(byUuid.body.code, 'not_found');
+
+    // Invalid and expired credentials are denied identically, and a refused
+    // attempt never mutates the disrupted visit.
+    const invalidToken = crypto.randomBytes(32).toString('base64url');
+    const invalidLookup = await apiCall('/appointments/lookup', { body: { token: invalidToken } });
+    assert.equal(invalidLookup.status, 404);
+    assert.equal(invalidLookup.body.code, 'not_found');
+    const invalidMove = await apiCall('/appointments/reschedule', {
+      body: { token: invalidToken, start: wanted[2] },
+    });
+    assert.equal(invalidMove.status, 404);
+    assert.equal(invalidMove.body.code, 'not_found');
+
+    const expiredSession = await mintSession(subject.id, new Date(Date.now() - 60 * 1000).toISOString());
+    const expiredLookup = await apiCall('/appointments/lookup', { body: { session_token: expiredSession } });
+    assert.equal(expiredLookup.status, 404);
+    assert.equal(expiredLookup.body.code, 'not_found');
+    const expiredMove = await apiCall('/appointments/reschedule', {
+      body: { session_token: expiredSession, start: wanted[2] },
+    });
+    assert.equal(expiredMove.status, 404);
+    assert.equal(expiredMove.body.code, 'not_found');
+
+    const untouched = await service.from('appointments')
+      .select('status, starts_at').eq('id', subject.id).single();
+    assert.ifError(untouched.error);
+    assert.equal(untouched.data.status, 'reschedule_required');
+    assert.equal(Date.parse(untouched.data.starts_at), Date.parse(wanted[0]));
+
+    // A slot returned by availability but already taken by another confirmed
+    // visit is refused at write time; the server never trusts the client.
+    const conflictMove = await apiCall('/appointments/reschedule', {
+      body: { token: subjectToken, start: wanted[1] },
+    });
+    assert.equal(conflictMove.status, 409, JSON.stringify(conflictMove.body));
+    assert.equal(conflictMove.body.code, 'conflict');
+    const afterConflict = await service.from('appointments')
+      .select('status, starts_at').eq('id', subject.id).single();
+    assert.ifError(afterConflict.error);
+    assert.equal(afterConflict.data.status, 'reschedule_required');
+    assert.equal(Date.parse(afterConflict.data.starts_at), Date.parse(wanted[0]));
+
+    // Selecting a current availability slot succeeds atomically: the visit
+    // becomes confirmed and the immutable booking-time snapshots survive.
+    const moved = await apiCall('/appointments/reschedule', {
+      body: { token: subjectToken, start: wanted[2] },
+    });
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    assert.deepEqual(moved.body, { ok: true, code: null, data: { rescheduled: true } });
+
+    const afterRow = await service.from('appointments')
+      .select('total_price_egp, reschedule_count, status, starts_at')
+      .eq('id', subject.id).single();
+    assert.ifError(afterRow.error);
+    assert.equal(afterRow.data.status, 'confirmed');
+    assert.equal(Date.parse(afterRow.data.starts_at), Date.parse(wanted[2]));
+    assert.equal(Number(afterRow.data.total_price_egp), Number(beforeRow.data.total_price_egp),
+      'rescheduling preserves the saved total verbatim');
+    assert.equal(afterRow.data.reschedule_count, (beforeRow.data.reschedule_count ?? 0) + 1);
+
+    const afterItems = await service.from('appointment_services')
+      .select('service, position, price_egp, duration_minutes, buffer_minutes')
+      .eq('appointment_id', subject.id).order('position');
+    assert.ifError(afterItems.error);
+    const shape = (rows) => rows.map((row) => [
+      row.service, row.position, Number(row.price_egp), row.duration_minutes, row.buffer_minutes,
+    ]);
+    assert.deepEqual(shape(afterItems.data), shape(beforeItems.data),
+      'patient rescheduling never re-prices the visit');
+
+    const confirmed = await apiCall('/appointments/lookup', { body: { token: subjectToken } });
+    assert.equal(confirmed.status, 200);
+    assert.equal(confirmed.body.data.appointment.status, 'confirmed');
+    assert.equal(Number(confirmed.body.data.appointment.total_price_egp), Number(beforeRow.data.total_price_egp));
+
+    // The blocker was never touched by the resolution.
+    const blockerRow = await service.from('appointments').select('status').eq('id', blocker.id).single();
+    assert.ifError(blockerRow.error);
+    assert.equal(blockerRow.data.status, 'confirmed');
+  });
+
+  test('disruption resolution (#208): an unresolved visit stays reschedule_required until the patient cancels, which revokes the link', async () => {
+    await resetRateLimits();
+    const from = addDays(cairoToday(), 5);
+    const to = addDays(cairoToday(), 7);
+    const availability = await availabilityWithPatience(
+      `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
+    );
+    assert.equal(availability.status, 200);
+    const minInstant = Date.now() + 3 * 60 * 60 * 1000;
+    const slot = availability.body.data.days
+      .flatMap((day) => (day.code === null ? day.slots ?? [] : []))
+      .find((candidate) => Date.parse(candidate.start) > minInstant);
+    assert.ok(slot, 'the fixture schedule must offer a future bookable slot');
+
+    const booked = await bookViaApi({
+      doctor: DOCTOR, services: [SERVICE], start: slot.start,
+      full_name: `مريض إلغاء ${RUN_TAG}`, phone: phoneFor('208c'),
+    }, `it-${RUN_TAG}-disrupt-cancel`);
+    assert.equal(booked.status, 200, JSON.stringify(booked.body));
+    const appointment = await trackCreatedRows(booked.body.data.booking_reference);
+    const token = await mintLinkToken(appointment.id);
+
+    const marked = await service.from('appointments')
+      .update({ status: 'reschedule_required' }).eq('id', appointment.id)
+      .select('status, total_price_egp').single();
+    assert.ifError(marked.error);
+    assert.equal(marked.data.status, 'reschedule_required');
+
+    // No action leaves the visit unresolved (never auto-cancelled or moved),
+    // and the secure link reports it cancellable.
+    const pending = await apiCall('/appointments/lookup', { body: { token } });
+    assert.equal(pending.status, 200);
+    assert.equal(pending.body.data.appointment.status, 'reschedule_required');
+    assert.equal(pending.body.data.appointment.cancellable, true);
+
+    const cancel = await apiCall('/appointments/cancel', { body: { token } });
+    assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
+    assert.deepEqual(cancel.body, { ok: true, code: null, data: { cancelled: true } });
+
+    const cancelledRow = await service.from('appointments')
+      .select('status, total_price_egp').eq('id', appointment.id).single();
+    assert.ifError(cancelledRow.error);
+    assert.equal(cancelledRow.data.status, 'cancelled');
+    assert.equal(Number(cancelledRow.data.total_price_egp), Number(marked.data.total_price_egp),
+      'cancellation never rewrites the saved price');
+
+    // Cancellation is terminal for every credential on this visit.
+    const tokenRows = await service.from('appointment_access_tokens')
+      .select('token_hash').eq('appointment_id', appointment.id);
+    assert.ifError(tokenRows.error);
+    assert.equal(tokenRows.data.length, 0, 'cancellation revokes the disruption link');
+    const replay = await apiCall('/appointments/cancel', { body: { token } });
+    assert.equal(replay.status, 404);
+    assert.equal(replay.body.code, 'not_found');
+
+    // Issue #208 keeps the existing 3-hour cancellation window for disrupted
+    // visits too: inside the final window the link reports no cancellation
+    // and the server refuses it, while rescheduling stays open until start.
+    const soonStart = new Date(Date.now() + 150 * 60 * 1000);
+    const soonDay = new Intl.DateTimeFormat('en-CA', {
+      timeZone: CAIRO_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(soonStart);
+    const soonTime = new Intl.DateTimeFormat('en-US', {
+      timeZone: CAIRO_TZ, hour: '2-digit', minute: '2-digit', hour12: true,
+    }).format(soonStart);
+    const soonRow = await service.from('appointments').insert({
+      full_name: `مريض قريب ${RUN_TAG}`,
+      phone: phoneFor('208d'),
+      service: SERVICE,
+      doctor: DOCTOR,
+      appointment_date: soonDay,
+      appointment_time: soonTime,
+      starts_at: soonStart.toISOString(),
+      ends_at: new Date(soonStart.getTime() + 40 * 60 * 1000).toISOString(),
+      duration_minutes: 30,
+      buffer_minutes: 10,
+      status: 'reschedule_required',
+    }).select('id').single();
+    assert.ifError(soonRow.error);
+    createdAppointmentIds.push(soonRow.data.id);
+    const soonToken = await mintLinkToken(soonRow.data.id);
+
+    const soonLookup = await apiCall('/appointments/lookup', { body: { token: soonToken } });
+    assert.equal(soonLookup.status, 200);
+    assert.equal(soonLookup.body.data.appointment.status, 'reschedule_required');
+    assert.equal(soonLookup.body.data.appointment.cancellable, false,
+      'inside the three-hour window the view never offers a refused cancellation');
+    assert.equal(soonLookup.body.data.appointment.editable, true,
+      'rescheduling is still available until the visit starts');
+
+    const soonCancel = await apiCall('/appointments/cancel', { body: { token: soonToken } });
+    assert.equal(soonCancel.status, 422, JSON.stringify(soonCancel.body));
+    assert.equal(soonCancel.body.code, 'cutoff');
+    const soonUnchanged = await service.from('appointments').select('status')
+      .eq('id', soonRow.data.id).single();
+    assert.ifError(soonUnchanged.error);
+    assert.equal(soonUnchanged.data.status, 'reschedule_required',
+      'a refused cancellation leaves the unresolved state intact for staff follow-up');
+  });
+
   test('verification request (issue #123): a confirmed reference answers the indistinguishable envelope and stores the code hash-only', async () => {
     // Fixture: a confirmed booking on an otherwise-unused late slot.
     const from = addDays(cairoToday(), 5);

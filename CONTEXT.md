@@ -349,6 +349,23 @@ and settled decisions below; the glossary holds the complete term list.
   reviewed appointments become `reschedule_required`; appointments are never
   moved or cancelled automatically. Patients may use their existing secure
   self-service link to reschedule or cancel, and staff can filter this status.
+- **Issue #208 (secure resolution of disrupted appointments)** — a patient
+  reaches the disruption through the same webhook-delivered self-service
+  token link as any booking; the readable Booking ID and appointment UUID
+  still authorize nothing. The self-service view reports
+  `reschedule_required` with both actions open, and rescheduling offers only
+  slots the availability system currently returns. `self_service_reschedule`
+  revalidates hours, exception windows, alignment, lead time, horizon, and
+  doctor/patient overlap under the appointment and doctor row locks, then
+  moves the visit atomically back to `confirmed` without touching the
+  immutable booking-time price snapshots. Patient cancellation keeps the
+  existing 3-hour cancellation window and token-revocation discipline for
+  disrupted visits too: inside the window the link reports no cancellation,
+  the server refuses it, and staff follow-up remains; a successful cancel
+  deletes the link and session rows. With no patient action the visit stays
+  `reschedule_required`, remaining in the staff roster for follow-up; staff
+  resolve it through the same authorized reschedule/cancel workflow, which
+  re-checks `is_staff()` and the booking rules.
 - **Issue #3 (patient booking confirmation & self-service)** â€” browser flow:
   doctor first â†’ eligible services â†’ real available times â†’ instant on-page
   confirmation; the booking webhook is fire-and-forget with a bounded
