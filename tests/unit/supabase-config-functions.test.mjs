@@ -65,11 +65,13 @@ describe('supabase config: gateway JWT validation scope', () => {
 
     // These functions authenticate independently: chat validates webhook
     // input, the public API enforces RLS/allowlists/rate limits, the worker
-    // checks its delivery token, and the feedback callback checks its own
-    // shared secret.
+    // checks its delivery token, the feedback callback and deposit-review
+    // callback check their own shared secrets, and chat-voice-session
+    // validates its signed-session boundary.
     for (const [name, body] of sections) {
       const value = effective(body, 'verify_jwt');
-      if (['chat-webhook', 'public-clinic-api', 'notification-delivery', 'feedback-analysis-callback'].includes(name)) {
+      if (['chat-webhook', 'chat-voice-session', 'public-clinic-api', 'notification-delivery',
+        'feedback-analysis-callback', 'deposit-payment-review'].includes(name)) {
         assert.equal(value, 'false', `[functions.${name}] must keep its explicitly pinned gateway opt-out`);
         continue;
       }
@@ -85,6 +87,15 @@ describe('supabase config: gateway JWT validation scope', () => {
     assert.match(source, /FEEDBACK_ANALYSIS_CALLBACK_SECRET/);
     assert.match(source, /x-feedback-analysis-secret/);
     assert.match(source, /unauthorized['"]?,\s*401/);
+  });
+
+  test('deposit-payment-review keeps the dedicated payment secret check in its handler', () => {
+    const handlerPath = resolve(dirname(fileURLToPath(import.meta.url)),
+      '../../supabase/functions/deposit-payment-review/handler.js');
+    const source = readFileSync(handlerPath, 'utf8');
+    assert.match(source, /DEPOSIT_PAYMENT_REVIEW_SECRET/);
+    assert.match(source, /x-deposit-review-secret/);
+    assert.match(source, /secretMatches\(/);
   });
 
   test('the handler still performs its own worker-token authentication (the real auth layer)', async () => {

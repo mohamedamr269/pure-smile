@@ -29,3 +29,12 @@ and must not be inferred from scheduled appointments or service prices.
   changed it; no full before/after accounting journal is represented.
 - Reports can group entries by their Cairo-local business date without
   converting a timestamp in the browser.
+
+## Addendum: reviewed appointment deposits (issue #220)
+
+An approved deposit is money the clinic has confirmed receiving, so approval
+creates one positive `revenue` entry categorized as `appointment_deposit` and
+linked to the appointment. The appointment-row lock, terminal payment state,
+and unique partial index make retries idempotent. Rejected or expired deposits
+create no revenue entry. Any refund remains a staff-managed correction or
+separate finance operation; deposit review never triggers an automatic refund.

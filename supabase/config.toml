@@ -439,6 +439,12 @@ verify_jwt = false
 # user JWT. The handler rejects missing/incorrect secrets before database work.
 verify_jwt = false
 
+[functions.deposit-payment-review]
+# A dedicated high-entropy secret guards the narrow n8n decision callback.
+# Caller authentication is implemented by the function; service-role remains
+# inside the Edge Function only.
+verify_jwt = false
+
 # [edge_runtime.secrets]
 # secret_key = "env(SECRET_VALUE)"
 

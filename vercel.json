@@ -34,6 +34,14 @@
       "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/notification-delivery"
     },
     {
+      "source": "/api/v1/deposit-payment-review",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/deposit-payment-review"
+    },
+    {
+      "source": "/api/v1/deposit-payment-review/",
+      "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/deposit-payment-review"
+    },
+    {
       "source": "/api/v1/feedback-analysis-callback",
       "destination": "https://ctjexgtwgmubkhxvjuow.supabase.co/functions/v1/feedback-analysis-callback"
     },

@@ -537,6 +537,13 @@ and settled decisions below; the glossary holds the complete term list.
   (appointment + linked patient profile, existing staff actions reused).
 - `src/components/AdminFinancePanel.tsx` â€” administrator-only revenue and
   expense ledger UI backed by the RLS-protected `clinic_finance_entries` table.
+- `src/components/StaffDepositReviewPanel.tsx` â€” receptionist/admin queue for
+  deposit-pending bookings; the locked `review_appointment_deposit` RPC confirms
+  or cancels them, records review attribution, and adds one linked income entry
+  only after approval (issue #220, ADR-0005 addendum).
+- `supabase/functions/deposit-payment-review/` â€” secret-authenticated n8n
+  payment-review callback; sender allowlisting remains in the trusted n8n
+  workflow, while the function keeps service-role credentials server-side.
 - `src/components/StaffPatientCrmPanel.tsx` â€” staff CRM panel (demographics,
   administrative notes, contact log, multi-service appointment history).
 - `src/components/StaffWaitlistPanel.tsx` â€” staff waitlist management (preferences,

@@ -35,6 +35,7 @@ import AdminFinancePanel from '../components/AdminFinancePanel';
 import StaffPatientCrmPanel from '../components/StaffPatientCrmPanel';
 import StaffReceptionDashboard from '../components/StaffReceptionDashboard';
 import StaffFeedbackDashboard from '../components/StaffFeedbackDashboard';
+import StaffDepositReviewPanel from '../components/StaffDepositReviewPanel';
 import StaffWaitlistPanel from '../components/StaffWaitlistPanel';
 import AdminAnalyticsPanel from '../components/AdminAnalyticsPanel';
 import PatientRecordMatchCandidates from '../components/PatientRecordMatchCandidates';
@@ -1362,6 +1363,7 @@ export default function Staff() {
                 both the receptionist and the administrator */}
             {activeTab === 'appointments' && (
               <div className="card p-6 rounded-t-none space-y-5 animate-fade-in">
+                <StaffDepositReviewPanel onReviewed={refreshDashboard} />
                 <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-neutral-100 pb-4">
                   <h4 className="font-bold text-neutral-900 text-base">
                     {bilingual(language, 'قائمة المواعيد', 'Appointment Roster')}

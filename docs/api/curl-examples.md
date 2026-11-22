@@ -1352,3 +1352,31 @@ Other codes: `400 empty_update`/`invalid_body`/`unknown_field`,
 `invalid_time`/`invalid_window`/`invalid_date`/`invalid_kind`/
 `invalid_reason`/`invalid_id`, and `503 backend_not_configured` when the
 audience secret (or platform wiring) is missing on the deployment.
+
+### POST /v1/deposit-payment-review
+
+Use this server-to-server endpoint from the clinic-owned n8n payment workflow
+after the payment staff sender has passed n8n's allowlist check. Store the same
+high-entropy secret as the Supabase Edge Function secret
+`DEPOSIT_PAYMENT_REVIEW_SECRET` and an n8n credential; do not use an anon key,
+administrator JWT, or service-role key here. `reviewer_identity` must be
+derived by the trusted workflow from the verified sender, not accepted as a
+free-form patient value.
+
+```sh
+curl -sS "$BASE/v1/deposit-payment-review" -X POST \
+  -H "Content-Type: application/json" \
+  -H "x-deposit-review-secret: $DEPOSIT_PAYMENT_REVIEW_SECRET" \
+  -d '{"booking_reference":"ABCD2345","decision":"approved","reviewer_identity":"payment-staff-1"}'
+```
+
+Use `decision: "rejected"` to reject the deposit and cancel/release the
+appointment. The first database-serialized terminal decision wins; an exact
+repeat is safe and idempotent, while a conflicting decision returns `409`.
+Approval confirms the appointment and creates one linked `appointment_deposit`
+revenue entry. The endpoint never refunds money. Expired or disrupted bookings
+cannot be approved through this route. The authenticated staff panel uses the
+database RPC directly and does not use this server-to-server secret.
+The scheduled 30-minute reminder and automatic deadline worker belong to
+issue #221; this review endpoint still enforces expiry if a decision arrives
+after the deadline before that worker has run.
