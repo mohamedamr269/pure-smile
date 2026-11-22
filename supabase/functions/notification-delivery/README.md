@@ -1,9 +1,10 @@
 # Notification delivery function
 
 The server-side boundary between the delivery worker (n8n, issue #35) and the
-appointment notification tracking seam (issues #34 and #211). The worker polls
-this function to claim due WhatsApp reminders, feedback requests, and
-schedule-disruption notices, then reports each send's outcome.
+appointment notification tracking seam (issues #34, #211 and #221). The worker
+polls this function to claim due appointment reminders, feedback requests,
+schedule-disruption notices, and deposit lifecycle events, then reports each
+send's outcome.
 
 n8n never holds a Supabase service-role key and never touches the tracking
 table directly. This function holds the server credentials internally and
@@ -54,6 +55,31 @@ Response:
 
 Only these fields are returned — no e-mail address, no tracking metadata, no
 clinical data. An empty `items` array means nothing is due.
+
+Deposit bookings use the same queue and `report` operation. The initial
+`appointment.created` webhook omits payment details and marks
+`payment_instructions_delivery: "notification_queue"`, avoiding a duplicate
+patient message. The queue returns minimal event objects with a stable
+`notification_id` / `delivery_id`:
+
+- `appointment.deposit_payment_instructions` — booking reference, patient
+  name/phone, deposit amount/deadline, and payment terms snapshotted at booking.
+- `appointment.deposit_payment_reminder` — the same approved payment details,
+  due 30 minutes after booking. It is suppressed after review, cancellation,
+  expiry, or while disruption resolution is active.
+- `appointment.deposit_review_requested` — booking reference, patient name,
+  doctor, amount, deadline. It intentionally omits the patient's phone; the
+  workflow uses its configured payment-review group recipient.
+- `appointment.deposit_approved`, `appointment.deposit_rejected`, and
+  `appointment.deposit_expired` — minimal patient outcome events. Delivery
+  failures do not change payment state.
+
+Supabase Cron runs the database-owned expiry routine every minute using the
+database clock. Review and expiry serialize on the appointment row; the first
+valid database transition wins, and expiry wins at/after the deadline. The
+notification poll can also run expiry before claiming, so an expired event can
+be delivered in that same poll. Retries use the same queue UUID as
+`delivery_id`; the clinic-owned n8n consumer must deduplicate it.
 
 Schedule disruption rows have a separate minimal event shape so the existing
 reminder/feedback contract remains unchanged:
@@ -140,8 +166,9 @@ or loosened, restore `verify_jwt = true` — the gateway check is deliberately
 off, not a replacement for authentication.
 
 Apply `supabase/migrations/20261101000000_appointment_notification_provider_message_id.sql`
-first so the provider-id stamp exists. The claim/report RPCs themselves are
-the merged issue #34 migration and are unchanged.
+and `supabase/migrations/20261122220000_deposit_reminders_and_expiry.sql` so
+the provider-id stamp and deposit event types exist. The claim/report RPCs are
+database-owned; this repository does not create or modify an n8n workflow.
 
 The function never sends WhatsApp messages, never builds SQL from message or
 provider content, and treats everything n8n sends as validated data. n8n owns

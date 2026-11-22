@@ -385,15 +385,7 @@ export function makeHandler(deps = {}) {
         type: 'appointment.created',
         booking_reference: appointment.booking_reference ?? null,
         status: appointment.status,
-        deposit: depositPending ? {
-          payment_state: appointment.deposit_payment_state,
-          amount_egp: Number(appointment.deposit_amount_egp),
-          due_at: appointment.deposit_due_at,
-          payment_method: appointment.payment_method_name_snapshot ?? null,
-          payment_account: appointment.payment_method_account_snapshot ?? null,
-          instructions_ar: appointment.payment_instructions_ar_snapshot ?? null,
-          instructions_en: appointment.payment_instructions_en_snapshot ?? null,
-        } : null,
+        ...(depositPending ? { payment_instructions_delivery: 'notification_queue' } : {}),
         patient: {
           name: appointment.full_name ?? null,
           phone: appointment.phone ?? null,

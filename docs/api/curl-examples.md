@@ -11,7 +11,9 @@ source repository.
 DELIVERY_URL=https://pure-smile-clinic-egypt.vercel.app/api/v1/notification-delivery
 DELIVERY_TOKEN='<N8N_DELIVERY_TOKEN>'
 
-# Claim due reminders/feedback requests. An empty items array means nothing is due.
+# Claim due notifications. Deposit bookings return event objects with a stable
+# delivery_id; route by `event` and deduplicate before sending. An empty items
+# array means nothing is due.
 curl -sS "$DELIVERY_URL" -X POST \
   -H "Authorization: Bearer $DELIVERY_TOKEN" \
   -H "Content-Type: application/json" \
@@ -28,6 +30,18 @@ For a failed send, report `"ok":false` and an allowlisted safe `reason` such
 as `provider_unavailable`; never send raw provider errors or patient data in
 the reason field. The endpoint tracks notifications and authorizes the worker;
 it does not send WhatsApp itself.
+
+Deposit lifecycle events use this same queue and report contract: payment
+instructions at booking, a patient reminder 30 minutes later, a minimal
+payment-group review request, and approved/rejected/expired patient outcomes.
+Each event has `notification_id` and stable `delivery_id` (same UUID) for
+at-least-once retries. The payment-review group event contains booking
+reference, patient name, doctor, amount, and deadline, but no patient phone.
+Patient events include only the delivery phone and the booking-time payment
+snapshot needed for the selected message. A scheduled Supabase database job
+expires unpaid reservations at one hour using database time; n8n remains the
+sender and must deduplicate by `delivery_id`. No workflow is created or
+modified by the repository.
 
 ## Production base URL (canonical)
 

@@ -97,8 +97,14 @@ the platform and must never be set manually in code.
 
 The webhook keeps the existing creation contract and adds two event types:
 
-- `appointment.created` — a newly confirmed booking. `status` is `confirmed`;
-  includes the one-time secure `self_service.url` as before.
+- `appointment.created` — a newly created booking. A no-deposit booking has
+  `status: "confirmed"`; a deposit booking remains `pending` until review. Both
+  include the one-time secure `self_service.url` as before.
+- For a deposit-pending booking, `appointment.created` has `status: "pending"`
+  and `payment_instructions_delivery: "notification_queue"`; payment details
+  are intentionally omitted here to prevent duplicate delivery. The
+  `notification-delivery` claim contract is the retry-safe source for the
+  patient instructions and the separate payment-review group request.
 - `appointment.rescheduled` — emitted when a patient or staff member changes
   the appointment start. Includes `previous_schedule`, the new `schedule`,
   and `self_service` with a fresh valid URL plus the existing cutoff policy
