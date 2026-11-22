@@ -19,10 +19,11 @@ const SPA_FALLBACK = { source: '/(.*)', destination: '/index.html' };
 
 const rewrites = vercel.rewrites;
 const functions = (destination) =>
-  /(public-clinic-api|staff-patient-api|staff-appointment-api|admin-clinic-api|notification-delivery|feedback-analysis-callback)/.exec(destination)?.[1] ?? null;
+  /(public-clinic-api|staff-patient-api|staff-appointment-api|admin-clinic-api|notification-delivery|feedback-analysis-callback|deposit-payment-review)/.exec(destination)?.[1] ?? null;
 
 // Route-group function each documented path is expected to resolve to.
 const groupFunction = (path) => {
+  if (path === '/v1/deposit-payment-review') return 'deposit-payment-review';
   if (path.startsWith('/v1/staff/patients')) return 'staff-patient-api';
   if (path.startsWith('/v1/staff/appointments')) return 'staff-appointment-api';
   if (path.startsWith('/v1/admin')) return 'admin-clinic-api';
@@ -41,6 +42,8 @@ test('vercel.json is a rewrite map with the specific staff/admin routes before t
   const publicCatchAll = find((r) => r.source === '/api/v1/:path*');
   const notificationDelivery = find((r) => r.source === '/api/v1/notification-delivery');
   const feedbackCallback = find((r) => r.source === '/api/v1/feedback-analysis-callback');
+  const depositReview = find((r) => r.source === '/api/v1/deposit-payment-review');
+  const depositReviewSlash = find((r) => r.source === '/api/v1/deposit-payment-review/');
   const spa = find((r) => r.source === SPA_FALLBACK.source);
 
   assert.notEqual(staffPatients, -1, 'staff patient routes must be rewritten');
@@ -50,6 +53,8 @@ test('vercel.json is a rewrite map with the specific staff/admin routes before t
   assert.notEqual(publicCatchAll, -1, 'a remaining /api/v1 catch-all rewrite must exist');
   assert.notEqual(notificationDelivery, -1, 'notification delivery must have a stable Vercel URL');
   assert.notEqual(feedbackCallback, -1, 'the feedback analysis callback must have a stable Vercel URL');
+  assert.notEqual(depositReview, -1, 'deposit review must have a stable Vercel URL');
+  assert.notEqual(depositReviewSlash, -1, 'deposit review with a trailing slash must use the same function');
   assert.notEqual(spa, -1, 'the SPA fallback must stay after the API rewrites');
 
   // Priority: specific groups before the public catch-all, API before SPA.
@@ -59,6 +64,8 @@ test('vercel.json is a rewrite map with the specific staff/admin routes before t
   assert.ok(admin < publicCatchAll, 'specific rewrites come before the public catch-all');
   assert.ok(notificationDelivery < publicCatchAll, 'notification delivery must not fall through to the public API');
   assert.ok(feedbackCallback < publicCatchAll, 'the feedback analysis callback must not fall through to the public API');
+  assert.ok(depositReview < publicCatchAll, 'deposit review must not fall through to the public API');
+  assert.ok(depositReviewSlash < publicCatchAll, 'deposit review slash route must not fall through to the public API');
   assert.ok(publicCatchAll < spa, 'API rewrites come before the SPA fallback');
   assert.equal(rewrites.at(-1).source, SPA_FALLBACK.source, 'the SPA fallback stays last');
   assert.equal(rewrites.at(-1).destination, SPA_FALLBACK.destination, 'the SPA fallback stays unchanged');
@@ -85,6 +92,16 @@ test('rewrite destinations target the documented Pure Smile project from the can
       assert.equal(destination.pathname, '/functions/v1/feedback-analysis-callback');
       continue;
     }
+    if (rewrite.source === '/api/v1/deposit-payment-review') {
+      assert.equal(fn, 'deposit-payment-review');
+      assert.equal(destination.pathname, '/functions/v1/deposit-payment-review');
+      continue;
+    }
+    if (rewrite.source === '/api/v1/deposit-payment-review/') {
+      assert.equal(fn, 'deposit-payment-review');
+      assert.equal(destination.pathname, '/functions/v1/deposit-payment-review');
+      continue;
+    }
     // Suffix preservation: the upstream pathname mirrors the source path
     // after the /api/v1 gateway prefix, keeping the /v1 version prefix.
     const sourceSuffix = rewrite.source.slice('/api/v1'.length);
@@ -99,6 +116,7 @@ test('rewrite destinations target the documented Pure Smile project from the can
   assert.equal(functions(bare('/api/v1/:path*').destination), 'public-clinic-api');
   assert.equal(functions(bare('/api/v1/notification-delivery').destination), 'notification-delivery');
   assert.equal(functions(bare('/api/v1/feedback-analysis-callback').destination), 'feedback-analysis-callback');
+  assert.equal(functions(bare('/api/v1/deposit-payment-review').destination), 'deposit-payment-review');
 
   assert.match(rewrites.find((r) => r.source === '/api/v1/staff/patients').destination,
     /\/functions\/v1\/staff-patient-api\/v1\/staff\/patients$/);
@@ -238,6 +256,11 @@ test('every OpenAPI operation has a matching copyable curl example against the c
       assert.match(section, /apikey: \$SUPABASE_ANON_KEY/, `${method} ${path} needs the gateway anon-key header`);
       assert.match(section, /Authorization: Bearer \$[A-Z_]+_ACCESS_TOKEN/, `${method} ${path} needs an authenticated admin token`);
       assert.match(section, /x-admin-audience: \$ADMIN_API_AUDIENCE/, `${method} ${path} needs the administrator audience header`);
+    } else if (path === '/v1/deposit-payment-review') {
+      assert.match(section, /x-deposit-review-secret: \$DEPOSIT_PAYMENT_REVIEW_SECRET/,
+        `${method} ${path} uses its dedicated server-to-server secret`);
+      assert.doesNotMatch(section, /apikey: \$ANON/,
+        `${method} ${path} must not present the public anon key as its authentication`);
     } else {
       assert.match(section, /apikey: \$ANON/, `${method} ${path} needs the public gateway anon-key header required by OpenAPI`);
     }

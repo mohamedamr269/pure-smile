@@ -78,6 +78,7 @@ tags:
   - name: admin-doctors
   - name: admin-services
   - name: admin-schedule
+  - name: payment-review
 paths:
   /v1/services:
     get:
@@ -1686,6 +1687,77 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AdminScheduleExceptionStaleResponse' }
         '422': { description: 'Invalid date, doctor, or preview ID.', content: { application/json: { schema: { $ref: '#/components/schemas/StaffApiError' } } } }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/deposit-payment-review:
+    post:
+      tags: [payment-review]
+      operationId: reviewAppointmentDeposit
+      summary: Record a deposit decision from the trusted payment workflow
+      description: >-
+        Server-to-server boundary for the clinic-owned n8n workflow. The
+        caller must authenticate with the dedicated DEPOSIT_PAYMENT_REVIEW_SECRET
+        in `x-deposit-review-secret`; it does not accept Supabase user JWTs or
+        the clinic anon key. n8n must verify the sender against its configured
+        payment-staff allowlist and pass the verified sender identity. Database
+        locking decides approval, rejection, expiry, disruption, idempotent
+        replay, and conflicts. Approval confirms the appointment and records
+        one linked positive EGP deposit-income entry. Rejection cancels and
+        releases the appointment. This endpoint never performs refunds.
+      security: []
+      parameters:
+        - name: x-deposit-review-secret
+          in: header
+          required: true
+          description: Dedicated secret configured as DEPOSIT_PAYMENT_REVIEW_SECRET in Supabase and held as an n8n credential.
+          schema: { type: string, minLength: 32 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [booking_reference, decision, reviewer_identity]
+              properties:
+                booking_reference: { type: string, pattern: '^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$' }
+                decision: { type: string, enum: [approved, rejected] }
+                reviewer_identity: { type: string, minLength: 1, maxLength: 160, description: Verified identity supplied by the trusted n8n sender allowlist boundary. }
+      responses:
+        '200':
+          description: Decision committed, including an idempotent replay of the same terminal decision.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, outcome, replayed, booking_reference, appointment_status, deposit_payment_state, deposit_amount_egp]
+                properties:
+                  ok: { const: true }
+                  code: { type: 'null' }
+                  outcome: { type: string, enum: [approved, rejected] }
+                  replayed: { type: boolean }
+                  booking_reference: { type: string }
+                  appointment_status: { type: string, enum: [confirmed, cancelled] }
+                  deposit_payment_state: { type: string, enum: [approved, rejected] }
+                  deposit_amount_egp: { type: number, minimum: 0 }
+                  finance_entry_id: { type: string, format: uuid }
+        '400': { description: Invalid request fields., content: { application/json: { schema: { $ref: '#/components/schemas/StaffApiError' } } } }
+        '401': { description: Missing or invalid dedicated payment-review secret., content: { application/json: { schema: { $ref: '#/components/schemas/StaffApiError' } } } }
+        '404': { description: Booking reference not found., content: { application/json: { schema: { $ref: '#/components/schemas/StaffApiError' } } } }
+        '409':
+          description: Expired, disrupted, already terminal, or otherwise not reviewable.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '413':
+          description: Request body exceeds 8 KiB.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
+        '415':
+          description: Content-Type must be application/json.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StaffApiError' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
 components:
