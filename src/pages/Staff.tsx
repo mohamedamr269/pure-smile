@@ -91,6 +91,21 @@ type ServiceRow = {
   buffer_minutes: number | null;
   is_active: boolean;
   price_egp?: number | null;
+  deposit_percentage?: number | null;
+};
+
+type ClinicPaymentSettings = {
+  payment_method_name: string;
+  payment_method_account: string;
+  payment_instructions_ar: string;
+  payment_instructions_en: string;
+};
+
+const emptyClinicPaymentSettings: ClinicPaymentSettings = {
+  payment_method_name: '',
+  payment_method_account: '',
+  payment_instructions_ar: '',
+  payment_instructions_en: '',
 };
 
 type WeeklyHourRow = {
@@ -193,6 +208,8 @@ export default function Staff() {
   // Shared clinic state
   const [doctors, setDoctors] = useState<DoctorRow[]>([]);
   const [services, setServices] = useState<ServiceRow[]>([]);
+  const [clinicPaymentSettings, setClinicPaymentSettings] = useState<ClinicPaymentSettings>(emptyClinicPaymentSettings);
+  const [savingClinicPaymentSettings, setSavingClinicPaymentSettings] = useState(false);
   const [doctorServices, setDoctorServices] = useState<{ doctor_slug: string; service_slug: string; price_egp?: number | null }[]>([]);
 
   // Appointment roster (issue #28): server-filtered, sorted, and paged; the
@@ -345,12 +362,13 @@ export default function Staff() {
       setLoadingData(true);
       try {
         if (isAdmin) {
-          const [docRes, srvRes, dsRes, whRes, exRes] = await Promise.all([
+          const [docRes, srvRes, dsRes, whRes, exRes, paymentSettingsRes] = await Promise.all([
             supabase.from('doctors').select('*').order('name_en'),
             supabase.from('services').select('*').order('name_en'),
             supabase.from('doctor_services').select('*'),
             supabase.from('doctor_weekly_hours').select('*').order('weekday'),
             supabase.from('schedule_exceptions').select('*').order('exception_date', { ascending: false }),
+            supabase.rpc('admin_get_clinic_payment_settings'),
           ]);
           if (cancelled) return;
           if (docRes.data) {
@@ -358,6 +376,15 @@ export default function Staff() {
             setSelectedDoctorSlug((prev) => prev || docRes.data[0]?.slug || '');
           }
           if (srvRes.data) setServices(srvRes.data);
+          if (!paymentSettingsRes.error && paymentSettingsRes.data?.ok && paymentSettingsRes.data.settings) {
+            const settings = paymentSettingsRes.data.settings;
+            setClinicPaymentSettings({
+              payment_method_name: settings.payment_method_name ?? '',
+              payment_method_account: settings.payment_method_account ?? '',
+              payment_instructions_ar: settings.payment_instructions_ar ?? '',
+              payment_instructions_en: settings.payment_instructions_en ?? '',
+            });
+          }
           if (dsRes.data) setDoctorServices(dsRes.data);
           if (whRes.data) setWeeklyHours(whRes.data);
           if (exRes.data) setExceptions(exRes.data);
@@ -952,19 +979,21 @@ export default function Staff() {
     }
   };
 
-  // Service Configuration (duration, buffer, price, eligibility)
+  // Service Configuration (duration, buffer, price, deposit, eligibility)
   const handleSaveService = async (service: ServiceRow) => {
     if (!supabase) return;
     try {
-      const { error } = await supabase
-        .from('services')
-        .update({
+      const { data, error } = await supabase.rpc('admin_update_service_with_deposit', {
+        p_service: service.slug,
+        p_patch: {
           duration_minutes: service.duration_minutes,
           buffer_minutes: service.buffer_minutes,
           price_egp: service.price_egp !== undefined ? service.price_egp : null,
-        })
-        .eq('slug', service.slug);
+          deposit_percentage: service.deposit_percentage ?? null,
+        },
+      });
       if (error) throw error;
+      if (!data?.ok) throw new Error(data?.code || 'service_update_failed');
       setBannerMessage({
         type: 'success',
         text: bilingual(
@@ -976,6 +1005,32 @@ export default function Staff() {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Error saving service';
       setBannerMessage({ type: 'error', text: msg });
+    }
+  };
+
+  const handleSaveClinicPaymentSettings = async () => {
+    if (!supabase) return;
+    setSavingClinicPaymentSettings(true);
+    try {
+      const { data, error } = await supabase.rpc('admin_update_clinic_payment_settings', {
+        p_patch: {
+          payment_method_name: clinicPaymentSettings.payment_method_name.trim() || null,
+          payment_method_account: clinicPaymentSettings.payment_method_account.trim() || null,
+          payment_instructions_ar: clinicPaymentSettings.payment_instructions_ar.trim() || null,
+          payment_instructions_en: clinicPaymentSettings.payment_instructions_en.trim() || null,
+        },
+      });
+      if (error) throw error;
+      if (!data?.ok) throw new Error(data?.code || 'payment_settings_update_failed');
+      setBannerMessage({
+        type: 'success',
+        text: bilingual(language, 'تم حفظ وسيلة الدفع وتعليماتها الظاهرة للمرضى.', 'Saved the patient-facing payment method and instructions.'),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error saving clinic payment settings';
+      setBannerMessage({ type: 'error', text: msg });
+    } finally {
+      setSavingClinicPaymentSettings(false);
     }
   };
 
@@ -2736,6 +2791,29 @@ export default function Staff() {
                 (administrator only) */}
             {activeTab === 'services' && isAdmin && (
               <div className="card p-6 rounded-t-none space-y-6 animate-fade-in">
+                <section className="rounded-xl border border-primary-200 bg-primary-50/50 p-4 space-y-3">
+                  <div>
+                    <h4 className="font-bold text-neutral-900 text-sm">{bilingual(language, 'وسيلة الدفع وتعليماتها للمرضى', 'Patient Payment Method & Instructions')}</h4>
+                    <p className="mt-1 text-xs text-neutral-600">{bilingual(language, 'هذه البيانات عامة وتظهر للمرضى. لا تضع هنا كلمات مرور أو مفاتيح API أو بيانات سرية.', 'These details are public and shown to patients. Do not enter passwords, API keys, or secrets here.')}</p>
+                  </div>
+                  <div className="grid md:grid-cols-2 gap-3">
+                    <label className="text-xs text-neutral-600">{bilingual(language, 'اسم وسيلة الدفع', 'Payment method name')}
+                      <input className="input-field mt-1 w-full" maxLength={100} value={clinicPaymentSettings.payment_method_name} onChange={(event) => setClinicPaymentSettings((value) => ({ ...value, payment_method_name: event.target.value }))} placeholder={bilingual(language, 'مثال: إنستاباي', 'e.g. InstaPay')} />
+                    </label>
+                    <label className="text-xs text-neutral-600">{bilingual(language, 'رقم الحساب أو رابط الدفع', 'Account number or payment link')}
+                      <input className="input-field mt-1 w-full" maxLength={200} value={clinicPaymentSettings.payment_method_account} onChange={(event) => setClinicPaymentSettings((value) => ({ ...value, payment_method_account: event.target.value }))} />
+                    </label>
+                    <label className="text-xs text-neutral-600">{bilingual(language, 'تعليمات الدفع بالعربية', 'Arabic payment instructions')}
+                      <textarea className="input-field mt-1 w-full" rows={3} maxLength={1000} value={clinicPaymentSettings.payment_instructions_ar} onChange={(event) => setClinicPaymentSettings((value) => ({ ...value, payment_instructions_ar: event.target.value }))} />
+                    </label>
+                    <label className="text-xs text-neutral-600">{bilingual(language, 'تعليمات الدفع بالإنجليزية', 'English payment instructions')}
+                      <textarea className="input-field mt-1 w-full" rows={3} maxLength={1000} value={clinicPaymentSettings.payment_instructions_en} onChange={(event) => setClinicPaymentSettings((value) => ({ ...value, payment_instructions_en: event.target.value }))} />
+                    </label>
+                  </div>
+                  <button type="button" onClick={() => void handleSaveClinicPaymentSettings()} disabled={savingClinicPaymentSettings} className="btn-primary py-2 px-4 text-xs disabled:opacity-50">
+                    {savingClinicPaymentSettings ? bilingual(language, 'جارٍ الحفظ…', 'Saving…') : bilingual(language, 'حفظ وسيلة الدفع', 'Save Payment Method')}
+                  </button>
+                </section>
                 <div>
                   <h4 className="font-bold text-neutral-900 text-base mb-1">
                     {bilingual(language, 'إعدادات الخدمات وتأهيل الأطباء', 'Service Durations & Doctor Eligibility')}
@@ -2844,6 +2922,24 @@ export default function Staff() {
                                   );
                                 }}
                                 className="input-field w-24 py-1 text-xs"
+                              />
+                            </div>
+
+                            <div className="flex items-center gap-1.5 text-xs">
+                              <span className="text-neutral-500">{bilingual(language, 'العربون %:', 'Deposit %:')}</span>
+                              <input
+                                type="number"
+                                min="0"
+                                max="100"
+                                step="0.01"
+                                placeholder={bilingual(language, 'غير محدد', 'Unset')}
+                                value={s.deposit_percentage ?? ''}
+                                onChange={(e) => {
+                                  const val = e.target.value === '' ? null : Number(e.target.value);
+                                  setServices((prev) => prev.map((item) => item.slug === s.slug ? { ...item, deposit_percentage: val === null || Number.isNaN(val) ? null : val } : item));
+                                }}
+                                className="input-field w-20 py-1 text-xs"
+                                title={bilingual(language, 'اتركه فارغًا حتى يضبط الأدمن النسبة؛ 0% يعني لا يلزم عربون.', 'Leave unset until configured; 0% means no deposit is required.')}
                               />
                             </div>
 

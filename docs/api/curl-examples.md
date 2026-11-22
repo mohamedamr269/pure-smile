@@ -154,6 +154,7 @@ curl -sS "$BASE/v1/services" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
       "duration_minutes": 45,
       "buffer_minutes": 10,
       "price_egp": 300,
+      "deposit_percentage": 15,
       "pain_level": "painless",
       "icon": "Sparkles",
       "image_url": "https://images.pexels.com/photos/6502543/...&w=940"
@@ -165,7 +166,9 @@ curl -sS "$BASE/v1/services" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
 `created_at`, `is_active`, and any other internal column are never returned.
 `price_egp` is the base EGP price. A `null` price means the service is not
 bookable self-service until the clinic configures it — this is distinct from
-`0`, which is a real (free) price.
+`0`, which is a real (free) price. `deposit_percentage` is the optional
+service-level rate: `null` means unconfigured, while `0` explicitly exempts
+the service. It is independent of a doctor's price override.
 
 ---
 
@@ -198,7 +201,8 @@ curl -sS "$BASE/v1/doctors" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
           "icon": "Sparkles",
           "duration_minutes": 45,
           "pain_level": "painless",
-          "price_egp": 300
+          "price_egp": 300,
+          "deposit_percentage": 15
         }
       ]
     }
@@ -209,7 +213,8 @@ curl -sS "$BASE/v1/doctors" -H "apikey: $ANON" -H "Authorization: Bearer $ANON"
 Each service in a doctor's `services` list carries the effective EGP price
 for THAT doctor: the doctor-specific override when one is set, otherwise the
 service base price. `null` stays unset (not bookable self-service); `0` is a
-real free price.
+real free price. `deposit_percentage` is configured per service, not per
+doctor.
 
 ## GET /v1/doctors/{slug} — one doctor
 
@@ -843,6 +848,10 @@ curl -sS "$ADMIN_BASE/v1/admin/clinic-settings" \
       "instagram_url": null,
       "twitter_url": null,
       "youtube_url": null,
+      "payment_method_name": "InstaPay",
+      "payment_method_account": "clinic@example",
+      "payment_instructions_ar": "حوّل المبلغ إلى الحساب ثم احتفظ بإيصال التحويل.",
+      "payment_instructions_en": "Transfer to the account and keep your receipt.",
       "is_published": true,
       "updated_at": "2026-11-04T12:00:00Z"
     }
@@ -855,8 +864,10 @@ curl -sS "$ADMIN_BASE/v1/admin/clinic-settings" \
 Send only the fields being changed from `name`, `name_en`, `tagline`,
 `tagline_en`, `phone`, `whatsapp`, `email`, `address`, `address_en`,
 `working_hours`, `map_embed_url`, `facebook_url`, `instagram_url`,
-`twitter_url`, `youtube_url`, and `is_published`. URL fields may be `null` to
-clear them.
+`twitter_url`, `youtube_url`, `is_published`, `payment_method_name`,
+`payment_method_account`, `payment_instructions_ar`, and
+`payment_instructions_en`. Payment fields are patient-facing text only, never
+credentials; they may be `null` to clear them.
 
 ```sh
 curl -sS "$ADMIN_BASE/v1/admin/clinic-settings" -X PATCH \
@@ -866,6 +877,10 @@ curl -sS "$ADMIN_BASE/v1/admin/clinic-settings" -X PATCH \
   -H "Content-Type: application/json" \
   -d '{
     "whatsapp": "201018418390",
+    "payment_method_name": "InstaPay",
+    "payment_method_account": "clinic@example",
+    "payment_instructions_ar": "حوّل المبلغ إلى الحساب ثم احتفظ بإيصال التحويل.",
+    "payment_instructions_en": "Transfer to the account and keep your receipt.",
     "working_hours": [
       { "day": "السبت – الخميس", "dayEn": "Saturday – Thursday", "time": "10:00 ص – 10:00 م", "timeEn": "10:00 AM – 10:00 PM" },
       { "day": "الجمعة", "dayEn": "Friday", "time": "مواعيد بالحجز", "timeEn": "By appointment" }
