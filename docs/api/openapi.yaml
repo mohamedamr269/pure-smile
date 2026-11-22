@@ -1794,7 +1794,7 @@ components:
         whatsapp: { type: [string, 'null'], minLength: 5, maxLength: 32 }
         email: { type: [string, 'null'], maxLength: 200, format: email }
         payment_method_name: { type: [string, 'null'], maxLength: 100, description: Patient-facing payment method label; never a credential. }
-        payment_method_account: { type: [string, 'null'], maxLength: 200, description: Patient-facing account handle, wallet number, or payment link. }
+        payment_method_account: { type: [string, 'null'], maxLength: 200, description: "Patient-facing account handle, wallet number, or payment link." }
         payment_instructions_ar: { type: [string, 'null'], maxLength: 1000 }
         payment_instructions_en: { type: [string, 'null'], maxLength: 1000 }
         address: { type: [string, 'null'], maxLength: 500 }
