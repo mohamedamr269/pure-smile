@@ -115,6 +115,7 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
   let service;
   let anon;
   let staff;
+  let administrator;
   const DOCTOR = 'dr-mariam-ahmed';
   const SERVICE = 'teeth-cleaning';
   const SPAN = 40; // fixture service duration (30) + fixture buffer (10)
@@ -127,6 +128,7 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
   const STAFF_EMAIL = `notify-staff-${RUN_TAG}@clinic-test.local`;
 
   const createdUserIds = [];
+  const testExceptionDates = new Set();
   let suiteErrors = [];
   let snapshot = null;
 
@@ -164,6 +166,14 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
   const cleanupOwnedPatientRecords = async () => {
     const del = await service.from('patient_records').delete().like('phone', `${PHONE_PREFIX}%`);
     assert.ifError(del.error);
+  };
+
+  const cleanupOwnedScheduleExceptions = async () => {
+    for (const date of testExceptionDates) {
+      const del = await service.from('schedule_exceptions').delete()
+        .eq('doctor_slug', DOCTOR).eq('exception_date', date);
+      assert.ifError(del.error);
+    }
   };
 
   const restoreWeeklyHours = async () => {
@@ -219,6 +229,25 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
       user_id: created.data.user.id, display_name: 'Notify Test Reception', is_active: true, role: 'receptionist',
     });
     assert.ifError(roster.error);
+  }
+
+  async function createAdministratorAccount() {
+    const email = `notify-admin-${RUN_TAG}@clinic-test.local`;
+    const created = await service.auth.admin.createUser({
+      email, password: STAFF_PASSWORD, email_confirm: true,
+    });
+    assert.ifError(created.error);
+    createdUserIds.push(created.data.user.id);
+    const roster = await service.from('staff_members').upsert({
+      user_id: created.data.user.id, display_name: 'Notify Test Administrator',
+      is_active: true, role: 'administrator',
+    });
+    assert.ifError(roster.error);
+    administrator = createClient(URL, ANON_KEY, { auth: { persistSession: false } });
+    const signedIn = await administrator.auth.signInWithPassword({
+      email, password: STAFF_PASSWORD,
+    });
+    assert.ifError(signedIn.error);
   }
 
   /** Book a visit through the exact public RPC the patient browser calls. */
@@ -288,12 +317,13 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
     // from previously crashed runs share exact prefixes and get removed.
     const users = await service.auth.admin.listUsers();
     for (const u of users.data?.users ?? []) {
-      if (/^notify-staff-[a-z0-9]+@clinic-test\.local$/.test(u.email ?? '')) {
+      if (/^notify-(staff|admin)-[a-z0-9]+@clinic-test\.local$/.test(u.email ?? '')) {
         await service.auth.admin.deleteUser(u.id);
       }
     }
 
     await createStaffAccount();
+    await createAdministratorAccount();
     const { error: signInError } = await staff.auth.signInWithPassword({
       email: STAFF_EMAIL, password: STAFF_PASSWORD,
     });
@@ -323,6 +353,7 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
     if (service) {
       await track('appointments+tokens', () => cleanupOwnedAppointments());
       await track('patient records', () => cleanupOwnedPatientRecords());
+      await track('schedule exceptions', () => cleanupOwnedScheduleExceptions());
       await track('weekly hours', () => restoreWeeklyHours());
       await track('eligibility', () => restoreEligibility());
       await track(`service ${SERVICE}`, () => restoreService());
@@ -374,6 +405,143 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
     }
   });
 
+  test('#211 queues one disruption notice through the existing claim/report seam', async () => {
+    const visit = await bookPublicly(21, 4, 10, 0);
+    const disruption = await service.from('appointments')
+      .update({ status: 'reschedule_required' })
+      .eq('id', visit.id)
+      .select('id,status,disruption_cycle_id')
+      .single();
+    assert.ifError(disruption.error);
+    assert.equal(disruption.data.status, 'reschedule_required');
+    assert.ok(disruption.data.disruption_cycle_id, 'the first disruption gets a cycle identity');
+
+    let { byType, rows } = await notificationsOf(visit.id);
+    const notice = byType.get('schedule_disruption');
+    assert.ok(notice, 'the appointment status change enqueues the notice transactionally');
+    assert.equal(notice.disruption_cycle_id, disruption.data.disruption_cycle_id);
+    assert.equal(notice.status, 'pending');
+    assert.equal(rows.filter((row) => row.type === 'schedule_disruption').length, 1);
+    assert.equal(byType.get('reminder').status, 'pending', 'the existing reminder stays pending while disrupted');
+    assert.equal(byType.get('feedback_request').status, 'pending', 'feedback stays pending and gated');
+
+    const claimed = await claim([visit.id]);
+    assert.deepEqual(claimed.map((item) => item.type), ['schedule_disruption']);
+    assert.equal(claimed[0].disruption_cycle_id, disruption.data.disruption_cycle_id);
+
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const storedLink = await service.rpc('store_schedule_disruption_link', {
+      p_notification_id: notice.id,
+      p_token_hash: tokenHash,
+      p_token_envelope: 'v1.YWJj.ZGVm',
+    });
+    assert.ifError(storedLink.error);
+    assert.equal(storedLink.data.ok, true, JSON.stringify(storedLink.data));
+    assert.equal(storedLink.data.token_envelope, 'v1.YWJj.ZGVm');
+    const accessToken = await service.from('appointment_access_tokens')
+      .select('appointment_id,token_hash,is_primary')
+      .eq('token_hash', tokenHash)
+      .single();
+    assert.ifError(accessToken.error);
+    assert.equal(accessToken.data.appointment_id, visit.id);
+    assert.equal(accessToken.data.is_primary, false);
+
+    const delivered = await report(notice.id, true);
+    assert.equal(delivered.ok, true, JSON.stringify(delivered));
+    assert.equal(delivered.notification.status, 'sent');
+
+    const replay = await claim([visit.id]);
+    assert.deepEqual(replay, [], 'a successful report prevents another claim of the same delivery id');
+    ({ byType, rows } = await notificationsOf(visit.id));
+    assert.equal(byType.get('schedule_disruption').status, 'sent');
+    assert.equal(byType.get('schedule_disruption').self_service_token_envelope, null,
+      'terminal delivery removes the encrypted token copy while preserving the hash-only access token');
+    const linkHash = await service.from('appointment_access_tokens')
+      .select('token_hash').eq('token_hash', tokenHash).maybeSingle();
+    assert.ifError(linkHash.error);
+    assert.equal(linkHash.data?.token_hash, tokenHash);
+    assert.equal(rows.filter((row) => row.type === 'schedule_disruption').length, 1);
+  });
+
+  test('#211 restoration cancels an unclaimed notice and corrects a possibly delivered one', async () => {
+    let dayOffset = 20;
+    let date;
+    for (; dayOffset < 30; dayOffset++) {
+      const candidate = addDays(cairoToday(), dayOffset);
+      const [exception, appointments] = await Promise.all([
+        service.from('schedule_exceptions').select('id')
+          .eq('doctor_slug', DOCTOR).eq('exception_date', candidate),
+        service.from('appointments').select('id')
+          .eq('doctor', DOCTOR)
+          .gte('starts_at', instantForCairoWall(candidate, 0, 0))
+          .lt('starts_at', instantForCairoWall(addDays(candidate, 1), 0, 0)),
+      ]);
+      assert.ifError(exception.error);
+      assert.ifError(appointments.error);
+      if ((exception.data ?? []).length === 0 && (appointments.data ?? []).length === 0) {
+        date = candidate;
+        break;
+      }
+    }
+    assert.ok(date, 'find an unused future fixture date for exception lifecycle coverage');
+    testExceptionDates.add(date);
+    const insertException = async () => {
+      const inserted = await service.from('schedule_exceptions').insert({
+        doctor_slug: DOCTOR, exception_date: date, kind: 'closed',
+        starts_at_local: null, ends_at_local: null,
+        reason_ar: 'سبب عام للاختبار', reason_en: 'Test closure',
+      });
+      assert.ifError(inserted.error);
+    };
+    const disrupt = async (n) => {
+      const visit = await bookPublicly(n, dayOffset, n === 22 ? 10 : 11, 0);
+      await insertException();
+      const changed = await service.from('appointments')
+        .update({ status: 'reschedule_required' }).eq('id', visit.id).select('disruption_cycle_id').single();
+      assert.ifError(changed.error);
+      return { ...visit, cycleId: changed.data.disruption_cycle_id };
+    };
+    const restore = async () => {
+      const deleted = await administrator.rpc('admin_delete_schedule_exception', {
+        p_doctor: DOCTOR, p_date: date,
+      });
+      assert.ifError(deleted.error);
+      assert.equal(deleted.data.ok, true, JSON.stringify(deleted.data));
+      assert.equal(deleted.data.restored_count, 1);
+    };
+
+    // Before the first delivery claim, restoring the appointment cancels the
+    // queued notice without sending a correction to a patient who heard none.
+    const neverSent = await disrupt(22);
+    await restore();
+    let rows = (await notificationsOf(neverSent.id)).rows;
+    assert.equal(rows.find((row) => row.type === 'schedule_disruption')?.status, 'cancelled');
+    assert.equal(rows.filter((row) => row.type === 'schedule_disruption_correction').length, 0);
+    const restored = await service.from('appointments').select('status')
+      .eq('id', neverSent.id).single();
+    assert.ifError(restored.error);
+    assert.equal(restored.data.status, 'confirmed');
+
+    // Once the original notice has been reported sent, a later restoration
+    // enqueues one generic correction and keeps it in the same cycle.
+    const mayHaveHeard = await disrupt(23);
+    const original = (await notificationsOf(mayHaveHeard.id)).byType.get('schedule_disruption');
+    assert.ok(original);
+    assert.deepEqual((await claim([mayHaveHeard.id])).map((item) => item.id), [original.id]);
+    assert.equal((await report(original.id, true)).notification.status, 'sent');
+    await restore();
+    rows = (await notificationsOf(mayHaveHeard.id)).rows;
+    const correction = rows.find((row) => row.type === 'schedule_disruption_correction');
+    assert.ok(correction);
+    assert.equal(correction.status, 'pending');
+    assert.equal(correction.disruption_cycle_id, mayHaveHeard.cycleId);
+    assert.equal(rows.filter((row) => row.type === 'schedule_disruption_correction').length, 1);
+    const claimed = await claim([mayHaveHeard.id]);
+    assert.deepEqual(claimed.map((item) => item.type), ['schedule_disruption_correction']);
+    assert.equal(claimed[0].disruption_cycle_id, mayHaveHeard.cycleId);
+  });
+
   test('anonymous callers cannot read tracking rows or use the worker seam', async () => {
     const read = await anon.from('appointment_notifications').select('*');
     assert.ok(read.error || (Array.isArray(read.data) && read.data.length === 0),
@@ -385,6 +553,12 @@ describeHelper('appointment notification tracking (issue #34) on isolated Supaba
       p_notification_id: crypto.randomUUID(), p_ok: true,
     });
     assert.ok(reportAttempt.error, 'the report RPC is not granted to anon');
+    const storeAttempt = await anon.rpc('store_schedule_disruption_link', {
+      p_notification_id: crypto.randomUUID(),
+      p_token_hash: 'a'.repeat(64),
+      p_token_envelope: 'v1.YWJj.ZGVm',
+    });
+    assert.ok(storeAttempt.error, 'the disruption-link storage RPC is not granted to anon');
   });
 
   test('reschedule re-times pending rows transactionally; sent rows never move', async () => {

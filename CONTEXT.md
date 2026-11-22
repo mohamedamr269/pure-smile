@@ -349,6 +349,13 @@ and settled decisions below; the glossary holds the complete term list.
   reviewed appointments become `reschedule_required`; appointments are never
   moved or cancelled automatically. Patients may use their existing secure
   self-service link to reschedule or cancel, and staff can filter this status.
+- **Issue #211 (schedule-disruption notices)** — each newly affected appointment
+  gets one queue row per disruption cycle. The existing `notification-delivery`
+  claim/report boundary returns a minimal event and secure self-service link;
+  retries retain one `delivery_id` for n8n deduplication. Removing all causes
+  before delivery cancels the notice; after a possibly delivered notice it
+  queues a generic correction. Patient reschedule/cancel resolves the cycle
+  without a correction. Reminder and feedback eligibility stays status-gated.
 - **Issue #208 (secure resolution of disrupted appointments)** — a patient
   reaches the disruption through the same webhook-delivered self-service
   token link as any booking; the readable Booking ID and appointment UUID

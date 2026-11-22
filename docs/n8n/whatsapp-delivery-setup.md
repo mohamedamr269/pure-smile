@@ -216,3 +216,18 @@ Never point the workflow at real patients during setup:
 - Provider message ids are recorded when the provider returns them.
 - Retry/attempt limits and the lease-recovery rules live in the database RPCs
   (issue #34) — the workflow cannot widen them.
+
+### Schedule-disruption events (#211)
+
+The same `claim` operation can also return `appointment.schedule_disruption`
+or `appointment.disruption_cleared` items. Use `delivery_id` as the stable
+idempotency key before sending: claims are at-least-once and retries keep the
+same id. A disruption event includes the booking reference, patient name and
+phone, doctor, Cairo-local visit time, a generic patient-facing message, and a
+secure self-service URL. The correction event says the original appointment
+remains valid and has no self-service URL. Use `patient_message` as patient-facing
+copy; never include internal exception details. Report success or
+a business-safe failure with the same `notification_id` using the existing
+`report` operation. The workflow itself is unchanged by the API implementation;
+the operator must map these event names to message templates and deduplicate by
+`delivery_id` in n8n before enabling these notices.

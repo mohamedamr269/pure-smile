@@ -20,7 +20,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { makeHandler, RETURNS_FIELDS, ALLOWED_REASONS } = await import(
+const { makeHandler, RETURNS_FIELDS, ALLOWED_REASONS, encryptDisruptionTokenEnvelope } = await import(
   '../../supabase/functions/notification-delivery/handler.js'
 );
 
@@ -254,6 +254,140 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
     assert.deepEqual(items.map((i) => i.type), ['feedback_request']);
     const report = rpcCalls(fetchImpl, 'report_appointment_notification')[0];
     assert.equal(report.body.p_notification_id, CLAIM_ITEM.id);
+  });
+
+  test('schedule disruption claim returns a minimal event payload with one stable delivery id and a secure link', async () => {
+    const cycleId = 'c4d5e6f7-a8b9-4c0d-8e1f-2a3b4c5d6e7f';
+    const token = 'a'.repeat(43);
+    const envelope = await encryptDisruptionTokenEnvelope(token, SERVICE_KEY);
+    const event = {
+      ...CLAIM_ITEM,
+      type: 'schedule_disruption',
+      disruption_cycle_id: cycleId,
+      booking_reference: 'AB23CDEF',
+      doctor: { slug: 'dr-mariam-ahmed', name_ar: 'د. مريم أحمد' },
+      visit_time_local: '2026-12-03 04:30 PM',
+      patient_message: 'Your appointment needs to be rescheduled because the doctor is unavailable.',
+      // This is an internal schedule-exception reason and must never escape.
+      internal_reason: 'private leave details',
+    };
+    const fetchImpl = mockFetch([
+      ['/rpc/claim_appointment_notifications', () => ({ status: 200, body: { ok: true, items: [event] } })],
+      ['/rest/v1/appointments?', () => ({ status: 200, body: [{
+        id: APPOINTMENT_ID, status: 'reschedule_required', disruption_cycle_id: cycleId,
+      }] })],
+      ['/rpc/store_schedule_disruption_link', () => ({ status: 200, body: {
+        ok: true, code: null, token_envelope: envelope,
+      } })],
+    ]);
+    const handler = makeHandler({ env: { ...ENV, PUBLIC_APP_URL: 'https://clinic.example.test/' }, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    const body = await res.json();
+
+    assert.equal(res.status, 200);
+    assert.equal(body.items.length, 1);
+    assert.deepEqual(body.items[0], {
+      notification_id: NOTIFICATION_ID,
+      delivery_id: NOTIFICATION_ID,
+      event: 'appointment.schedule_disruption',
+      booking_reference: 'AB23CDEF',
+      patient: { name: CLAIM_ITEM.patient_name, phone: CLAIM_ITEM.appointment_phone },
+      doctor: event.doctor,
+      visit_time_local: event.visit_time_local,
+      patient_message: event.patient_message,
+      self_service_url: `https://clinic.example.test/appointment/${token}`,
+    });
+    assert.ok(!JSON.stringify(body).includes('private leave details'));
+    assert.deepEqual(fetchImpl.calls.map((call) => new URL(call.url).pathname), [
+      '/rest/v1/rpc/claim_appointment_notifications',
+      '/rest/v1/appointments',
+      '/rest/v1/rpc/store_schedule_disruption_link',
+    ], 'the function only calls Supabase and delegates message delivery to n8n');
+  });
+
+  test('reclaiming a disruption notice reuses its delivery identity and self-service URL', async () => {
+    const cycleId = 'c4d5e6f7-a8b9-4c0d-8e1f-2a3b4c5d6e7f';
+    const token = 'b'.repeat(43);
+    const envelope = await encryptDisruptionTokenEnvelope(token, SERVICE_KEY);
+    const event = {
+      ...CLAIM_ITEM,
+      type: 'schedule_disruption',
+      disruption_cycle_id: cycleId,
+      booking_reference: 'AB23CDEF',
+      doctor: { slug: 'dr-mariam-ahmed', name_ar: 'د. مريم أحمد' },
+      visit_time_local: '2026-12-03 04:30 PM',
+      patient_message: 'Your appointment needs to be rescheduled because the doctor is unavailable.',
+    };
+    const fetchImpl = mockFetch([
+      ['/rpc/claim_appointment_notifications', () => ({ status: 200, body: { ok: true, items: [event] } })],
+      ['/rest/v1/appointments?', () => ({ status: 200, body: [{
+        id: APPOINTMENT_ID, status: 'reschedule_required', disruption_cycle_id: cycleId,
+      }] })],
+      ['/rpc/store_schedule_disruption_link', () => ({ status: 200, body: {
+        ok: true, code: null, token_envelope: envelope,
+      } })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const first = await (await boundaryRequest(handler, { op: 'claim' })).json();
+    const second = await (await boundaryRequest(handler, { op: 'claim' })).json();
+    assert.equal(first.items[0].delivery_id, second.items[0].delivery_id);
+    assert.equal(first.items[0].self_service_url, second.items[0].self_service_url);
+    assert.equal(rpcCalls(fetchImpl, 'store_schedule_disruption_link').length, 2);
+  });
+
+  test('a cleared disruption returns a minimal correction with no self-service link', async () => {
+    const cycleId = 'c4d5e6f7-a8b9-4c0d-8e1f-2a3b4c5d6e7f';
+    const event = {
+      ...CLAIM_ITEM,
+      type: 'schedule_disruption_correction',
+      disruption_cycle_id: cycleId,
+      booking_reference: 'AB23CDEF',
+      doctor: { slug: 'dr-mariam-ahmed', name_ar: 'د. مريم أحمد' },
+      visit_time_local: '2026-12-03 04:30 PM',
+      patient_message: 'لم يعد موعدك متأثرًا. يُرجى الاحتفاظ بموعدك الأصلي.',
+      self_service_token_envelope: 'must-not-leak',
+    };
+    const fetchImpl = mockFetch(claimRoutes({
+      claimItems: [event],
+      statuses: [{ id: APPOINTMENT_ID, status: 'confirmed', disruption_cycle_id: cycleId }],
+    }));
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.deepEqual(body.items, [{
+      notification_id: NOTIFICATION_ID,
+      delivery_id: NOTIFICATION_ID,
+      booking_reference: 'AB23CDEF',
+      patient: { name: CLAIM_ITEM.patient_name, phone: CLAIM_ITEM.appointment_phone },
+      doctor: event.doctor,
+      visit_time_local: event.visit_time_local,
+      event: 'appointment.disruption_cleared',
+      patient_message: event.patient_message,
+    }]);
+    assert.ok(!JSON.stringify(body).includes('must-not-leak'));
+    assert.equal(fetchImpl.calls.length, 2, 'no link-storage or provider request is made for a correction');
+  });
+
+  test('claim re-check drops stale disruption and correction events after resolution or a newer cycle', async () => {
+    const cycleId = 'c4d5e6f7-a8b9-4c0d-8e1f-2a3b4c5d6e7f';
+    const event = {
+      ...CLAIM_ITEM,
+      type: 'schedule_disruption',
+      disruption_cycle_id: cycleId,
+      booking_reference: 'AB23CDEF',
+      doctor: { slug: 'dr-mariam-ahmed', name_ar: 'د. مريم أحمد' },
+      visit_time_local: '2026-12-03 04:30 PM',
+      patient_message: 'Generic schedule disruption.',
+    };
+    const fetchImpl = mockFetch(claimRoutes({
+      claimItems: [event],
+      statuses: [{ id: APPOINTMENT_ID, status: 'confirmed', disruption_cycle_id: cycleId }],
+    }));
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const res = await boundaryRequest(handler, { op: 'claim' });
+    assert.deepEqual((await res.json()).items, []);
+    assert.equal(rpcCalls(fetchImpl, 'report_appointment_notification')[0].body.p_reason, null);
   });
 
   test('claim failure: an upstream database error is a 502 that leaks nothing', async () => {

@@ -1,9 +1,9 @@
 # Notification delivery function
 
 The server-side boundary between the delivery worker (n8n, issue #35) and the
-appointment notification tracking seam (issue #34). The worker polls this
-function to claim due WhatsApp reminders/feedback requests and to report each
-send's outcome.
+appointment notification tracking seam (issues #34 and #211). The worker polls
+this function to claim due WhatsApp reminders, feedback requests, and
+schedule-disruption notices, then reports each send's outcome.
 
 n8n never holds a Supabase service-role key and never touches the tracking
 table directly. This function holds the server credentials internally and
@@ -29,9 +29,10 @@ Claims due notification rows through the atomic
 `claim_appointment_notifications` RPC (row-locked, lease-guarded; retries and
 attempt limits live in the database, not here). Before answering, the claimed
 batch is re-checked against the current appointment status, so a cancelled
-visit is never handed out as a reminder and a feedback request is never
-handed out before the visit is completed; ineligible rows are reported back
-as failed so their lease is released.
+visit is never handed out as a reminder, a feedback request is never handed
+out before the visit is completed, and a disruption event is returned only
+while its appointment is still in the matching disruption cycle; ineligible
+rows are reported back so their lease is released.
 
 Response:
 
@@ -53,6 +54,40 @@ Response:
 
 Only these fields are returned — no e-mail address, no tracking metadata, no
 clinical data. An empty `items` array means nothing is due.
+
+Schedule disruption rows have a separate minimal event shape so the existing
+reminder/feedback contract remains unchanged:
+
+```json
+{
+  "notification_id": "stable queue UUID",
+  "delivery_id": "same stable UUID; use it as the n8n deduplication key",
+  "event": "appointment.schedule_disruption",
+  "booking_reference": "8-character reference",
+  "patient": { "name": "…", "phone": "+2012…" },
+  "doctor": { "slug": "dr-example", "name_ar": "…", "name_en": "…" },
+  "visit_time_local": "2026-11-22 04:30 PM",
+  "patient_message": "نعتذر، طبيبك غير متاح في موعدك الحالي. استخدم الرابط الآمن لاختيار موعد بديل.",
+  "self_service_url": "https://pure-smile-clinic-egypt.vercel.app/appointment/<token>"
+}
+```
+
+The correction event uses `event: "appointment.disruption_cleared"`, the same
+minimal booking/patient/doctor/time fields, a generic message that the original
+appointment remains valid, and no self-service URL. Both event types use a
+stable `delivery_id` across retries (at-least-once); the n8n sender must
+deduplicate by this id before sending. Other internal exception details,
+database ids, disruption-cycle ids, token hashes, and encrypted token material
+never leave this function. The self-service token is generated and encrypted
+inside the server boundary, and its ciphertext is discarded after terminal
+delivery.
+
+One notice is queued per appointment/disruption cycle. Overlapping exceptions
+do not create duplicates. Restoring an appointment before any send attempt
+cancels it; restoration after a notice has had any claim attempt creates one
+correction because delivery may have succeeded before its report failed.
+Patient reschedule/cancellation resolves the cycle without a correction.
+Reminder and feedback rows remain governed by their existing status gates.
 
 ### `POST { "op": "report", "notification_id": "…", "ok": true, "reason": null, "message_id": null }`
 
@@ -109,4 +144,6 @@ first so the provider-id stamp exists. The claim/report RPCs themselves are
 the merged issue #34 migration and are unchanged.
 
 The function never sends WhatsApp messages, never builds SQL from message or
-provider content, and treats everything n8n sends as validated data.
+provider content, and treats everything n8n sends as validated data. n8n owns
+message formatting and provider delivery; this change adds only the queue
+event contract and does not alter workflow logic.

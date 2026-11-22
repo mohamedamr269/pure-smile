@@ -91,6 +91,51 @@ export const sha256Hex = async (raw) => {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 };
 
+const bytesToBase64Url = (bytes) => {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+
+const base64UrlToBytes = (value) => {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const binary = atob(base64 + '='.repeat((4 - (base64.length % 4)) % 4));
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+};
+
+const deriveDisruptionEnvelopeKey = async (serviceRoleKey, usages) => {
+  const material = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(serviceRoleKey), 'HKDF', false, ['deriveKey'],
+  );
+  return crypto.subtle.deriveKey({
+    name: 'HKDF',
+    hash: 'SHA-256',
+    salt: new TextEncoder().encode('pure-smile:schedule-disruption-link-envelope:v1'),
+    info: new TextEncoder().encode('notification-delivery/self-service-token'),
+  }, material, { name: 'AES-GCM', length: 256 }, false, usages);
+};
+
+export const encryptDisruptionTokenEnvelope = async (token, serviceRoleKey) => {
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveDisruptionEnvelopeKey(serviceRoleKey, ['encrypt']);
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: nonce }, key, new TextEncoder().encode(token),
+  );
+  return `v1.${bytesToBase64Url(nonce)}.${bytesToBase64Url(new Uint8Array(ciphertext))}`;
+};
+
+const decryptDisruptionTokenEnvelope = async (envelope, serviceRoleKey) => {
+  const match = /^v1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(envelope);
+  if (!match) throw new Error('invalid_disruption_token_envelope');
+  const key = await deriveDisruptionEnvelopeKey(serviceRoleKey, ['decrypt']);
+  const plaintext = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: base64UrlToBytes(match[1]) }, key, base64UrlToBytes(match[2]),
+  );
+  return new TextDecoder().decode(plaintext);
+};
+
+const randomToken = () => bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+
 /** Constant-time string equality over both digests (no Node/Deno globals). */
 const timingSafeEqualStrings = (a, b) => {
   let diff = a.length ^ b.length;
@@ -173,9 +218,19 @@ export function makeHandler(deps = {}) {
    * owes no messages at all, a completed visit only its feedback request.
    * Dropped rows are reported back as failures so a held lease is released.
    */
-  const isEligible = (item, status) => {
+  const isEligible = (item, status, disruptionCycleId) => {
     if (item.type === 'reminder') return status === 'pending' || status === 'confirmed';
     if (item.type === 'feedback_request') return status === 'completed';
+    if (item.type === 'schedule_disruption') {
+      return status === 'reschedule_required'
+        && typeof item.disruption_cycle_id === 'string'
+        && item.disruption_cycle_id === disruptionCycleId;
+    }
+    if (item.type === 'schedule_disruption_correction') {
+      return status === 'confirmed'
+        && typeof item.disruption_cycle_id === 'string'
+        && item.disruption_cycle_id === disruptionCycleId;
+    }
     return false; // future message types must be gated explicitly, never assumed deliverable
   };
 
@@ -183,7 +238,7 @@ export function makeHandler(deps = {}) {
     const ids = [...new Set(items.map((i) => i.appointment_id))];
     const query = new URLSearchParams({
       id: `in.(${ids.map((id) => `"${id}"`).join(',')})`,
-      select: 'id,status',
+      select: 'id,status,disruption_cycle_id',
     });
     const response = await fetchImpl(
       `${env.SUPABASE_URL}/rest/v1/appointments?${query}`,
@@ -193,7 +248,7 @@ export function makeHandler(deps = {}) {
     let rows;
     try { rows = await response.json(); } catch { return null; }
     if (!Array.isArray(rows)) return null;
-    return new Map(rows.map((r) => [r.id, r.status]));
+    return new Map(rows.map((r) => [r.id, r]));
   };
 
   const narrowItem = (item) => {
@@ -218,7 +273,7 @@ export function makeHandler(deps = {}) {
     });
     if (!claimed) return { status: 502, body: { ok: false, error: 'upstream_unavailable' } };
 
-    const items = (Array.isArray(claimed.items) ? claimed.items : []).map(narrowItem);
+    const items = Array.isArray(claimed.items) ? claimed.items : [];
     if (items.length === 0) return { status: 200, body: { ok: true, items: [] } };
 
     const statuses = await recheckEligibility(items);
@@ -226,8 +281,65 @@ export function makeHandler(deps = {}) {
 
     const deliverable = [];
     for (const item of items) {
-      if (isEligible(item, statuses.get(item.appointment_id))) {
-        deliverable.push(item);
+      const appointment = statuses.get(item.appointment_id);
+      if (isEligible(item, appointment?.status, appointment?.disruption_cycle_id)) {
+        if (item.type === 'schedule_disruption' || item.type === 'schedule_disruption_correction') {
+          const common = {
+            notification_id: item.id,
+            delivery_id: item.id,
+            booking_reference: item.booking_reference,
+            patient: { name: item.patient_name, phone: item.appointment_phone },
+            doctor: item.doctor,
+            visit_time_local: item.visit_time_local,
+          };
+          if (item.type === 'schedule_disruption') {
+            try {
+              let envelope = item.self_service_token_envelope;
+              if (!envelope) {
+                const token = randomToken();
+                const stored = await callRpc('store_schedule_disruption_link', {
+                  p_notification_id: item.id,
+                  p_token_hash: await sha256Hex(token),
+                  p_token_envelope: await encryptDisruptionTokenEnvelope(
+                    token, env.SUPABASE_SERVICE_ROLE_KEY,
+                  ),
+                });
+                if (!stored || typeof stored.token_envelope !== 'string') {
+                  throw new Error('disruption_link_store_failed');
+                }
+                envelope = stored.token_envelope;
+              }
+              const token = await decryptDisruptionTokenEnvelope(envelope, env.SUPABASE_SERVICE_ROLE_KEY);
+              const publicUrl = new URL(env.PUBLIC_APP_URL ?? 'https://pure-smile-clinic-egypt.vercel.app');
+              if (publicUrl.protocol !== 'https:'
+                  && !['localhost', '127.0.0.1', '[::1]'].includes(publicUrl.hostname)) {
+                throw new Error('invalid_public_app_url');
+              }
+              deliverable.push({
+                ...common,
+                event: 'appointment.schedule_disruption',
+                patient_message: item.patient_message,
+                self_service_url: `${publicUrl.origin}/appointment/${encodeURIComponent(token)}`,
+              });
+            } catch {
+              await callRpc('report_appointment_notification', {
+                p_notification_id: item.id,
+                p_ok: false,
+                p_reason: 'send_failed',
+                p_max_attempts: 5,
+                p_now: null,
+              });
+            }
+          } else {
+            deliverable.push({
+              ...common,
+              event: 'appointment.disruption_cleared',
+              patient_message: item.patient_message,
+            });
+          }
+        } else {
+          deliverable.push(narrowItem(item));
+        }
         continue;
       }
       // The row lost eligibility after the atomic claim; report the failure
