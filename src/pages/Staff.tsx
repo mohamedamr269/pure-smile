@@ -1342,7 +1342,7 @@ export default function Staff() {
                     <button
                       key={tab.id}
                       onClick={() => setCurrentTab(tab.id as typeof currentTab)}
-                      className={`flex items-center gap-2 py-4 px-4 text-sm font-semibold border-b-2 transition-all whitespace-nowrap ${
+                      className={`flex items-center gap-2 py-4 px-4 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
                         active
                           ? 'border-primary-600 text-primary-700'
                           : 'border-transparent text-neutral-500 hover:text-neutral-800'
@@ -1397,7 +1397,7 @@ export default function Staff() {
                         type="button"
                         data-testid={`roster-status-${s}`}
                         onClick={() => patchRosterFilters({ status: s })}
-                        className={`px-3 py-1.5 rounded-lg capitalize font-medium transition-all ${
+                        className={`px-3 py-1.5 rounded-lg capitalize font-medium transition-colors ${
                           rosterFilters.status === s
                             ? 'bg-white shadow text-neutral-900 font-semibold'
                             : 'text-neutral-500 hover:text-neutral-800'
@@ -2128,7 +2128,7 @@ export default function Staff() {
                           <div
                             key={d.slug}
                             data-doctor-slug={d.slug}
-                            className={`p-4 rounded-xl border-2 transition-all ${
+                            className={`p-4 rounded-xl border-2 transition-colors ${
                               d.is_active
                                 ? 'border-neutral-200 bg-white'
                                 : 'border-neutral-300 bg-neutral-50/70'
@@ -2185,7 +2185,7 @@ export default function Staff() {
                                 <button
                                   type="button"
                                   onClick={() => handleToggleDoctorActive(d)}
-                                  className={`py-1 px-3 text-xs rounded-lg font-medium transition-all flex items-center gap-1 border ${
+                                  className={`py-1 px-3 text-xs rounded-lg font-medium transition-colors flex items-center gap-1 border ${
                                     d.is_active
                                       ? 'border-red-200 text-red-700 bg-red-50 hover:bg-red-100'
                                       : 'border-emerald-200 text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
@@ -2355,7 +2355,7 @@ export default function Staff() {
                                           key={s.slug}
                                           type="button"
                                           onClick={() => toggleDoctorService(d.slug, s.slug, isAssigned)}
-                                          className={`px-3 py-1 rounded-lg text-xs font-medium border transition-all flex items-center gap-1.5 ${
+                                          className={`px-3 py-1 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 ${
                                             isAssigned
                                               ? 'bg-primary-50 border-primary-400 text-primary-800'
                                               : 'bg-neutral-50 border-neutral-200 text-neutral-500 hover:border-neutral-300'
@@ -2839,7 +2839,7 @@ export default function Staff() {
                     return (
                       <div
                         key={s.slug}
-                        className={`p-4 rounded-xl border-2 transition-all ${
+                        className={`p-4 rounded-xl border-2 transition-colors ${
                           isBookable
                             ? 'border-neutral-200 bg-white'
                             : 'border-amber-200 bg-amber-50/40'
@@ -2971,7 +2971,7 @@ export default function Staff() {
                                   <button
                                     type="button"
                                     onClick={() => toggleDoctorService(d.slug, s.slug, isAssigned)}
-                                    className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-all flex items-center gap-1.5 ${
+                                    className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors flex items-center gap-1.5 ${
                                       isAssigned
                                         ? 'bg-primary-50 border-primary-400 text-primary-800'
                                         : 'bg-white border-neutral-200 text-neutral-500 hover:border-neutral-300'

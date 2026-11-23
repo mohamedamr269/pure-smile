@@ -14,9 +14,9 @@ function BlogCard({ post, index }: { post: BlogPost; index: number }) {
         <img
           src={post.image}
           alt={post.title}
-          className="w-full h-full object-cover hover:scale-105 transition-transform duration-500"
+          className="w-full h-full object-cover"
         />
-        <span className="absolute top-4 left-4 px-3 py-1.5 rounded-full bg-white/90 backdrop-blur-sm text-xs font-semibold text-primary-700">
+        <span className="absolute top-4 start-4 px-3 py-1.5 rounded-lg bg-white/90 text-xs font-semibold text-primary-700">
           {post.category}
         </span>
       </div>
@@ -35,7 +35,7 @@ function BlogCard({ post, index }: { post: BlogPost; index: number }) {
           {post.title}
         </h3>
         <p className="text-sm text-neutral-500 leading-relaxed">{post.excerpt}</p>
-        <button className="inline-flex items-center gap-1 mt-4 text-sm font-semibold text-primary-600 hover:gap-2 transition-all">
+        <button className="inline-flex items-center gap-1 mt-4 text-sm font-semibold text-primary-600 hover:text-primary-800 transition-colors">
           Read Article
           <ArrowRight className="w-4 h-4" />
         </button>
@@ -74,7 +74,7 @@ export default function Blog() {
           <div className="card overflow-hidden grid lg:grid-cols-2 animate-fade-in-up">
             <div className="relative h-64 lg:h-auto overflow-hidden">
               <img src={featured.image} alt={featured.title} className="w-full h-full object-cover" />
-              <span className="absolute top-4 left-4 px-3 py-1.5 rounded-full bg-accent-500 text-white text-xs font-semibold">
+              <span className="absolute top-4 start-4 px-3 py-1.5 rounded-lg bg-accent-500 text-white text-xs font-semibold">
                 Featured
               </span>
             </div>
@@ -97,7 +97,7 @@ export default function Blog() {
                 {featured.title}
               </h2>
               <p className="text-neutral-500 leading-relaxed">{featured.excerpt}</p>
-              <button className="inline-flex items-center gap-2 mt-6 text-primary-600 font-semibold hover:gap-3 transition-all self-start">
+              <button className="inline-flex items-center gap-2 mt-6 text-primary-600 font-semibold hover:text-primary-800 transition-colors self-start">
                 Read Full Article
                 <ArrowRight className="w-4 h-4" />
               </button>
@@ -111,13 +111,13 @@ export default function Blog() {
         <div className="container-page">
           <div className="flex flex-col lg:flex-row gap-4 items-stretch lg:items-center justify-between">
             <div className="relative flex-1 max-w-md">
-              <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-neutral-400" />
+              <Search className="absolute start-4 top-1/2 -translate-y-1/2 w-5 h-5 text-neutral-400" />
               <input
                 type="text"
                 placeholder="Search articles..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                className="input-field pl-12"
+                className="input-field ps-12"
               />
             </div>
             <div className="flex flex-wrap gap-2">
@@ -125,7 +125,7 @@ export default function Blog() {
                 <button
                   key={cat}
                   onClick={() => setActiveCategory(cat)}
-                  className={`px-4 py-2 rounded-full text-sm font-medium transition-all duration-200 ${
+                  className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors duration-200 ${
                     activeCategory === cat
                       ? 'bg-primary-600 text-white'
                       : 'bg-white border border-neutral-200 text-neutral-600 hover:border-primary-200 hover:text-primary-700'

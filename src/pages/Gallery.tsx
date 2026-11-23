@@ -32,9 +32,9 @@ export default function Gallery() {
               <button
                 key={cat}
                 onClick={() => setActiveCategory(cat)}
-                className={`px-5 py-2.5 rounded-full text-sm font-semibold transition-all duration-200 ${
+                className={`px-5 py-2.5 rounded-lg text-sm font-semibold transition-colors duration-200 ${
                   activeCategory === cat
-                    ? 'bg-primary-600 text-white shadow-lg shadow-primary-600/20'
+                    ? 'bg-primary-600 text-white'
                     : 'bg-white border border-neutral-200 text-neutral-600 hover:border-primary-200 hover:text-primary-700'
                 }`}
               >
@@ -48,20 +48,20 @@ export default function Gallery() {
               <button
                 key={item.id}
                 onClick={() => setLightbox(item)}
-                className="group relative rounded-2xl overflow-hidden aspect-[4/3] shadow-sm hover:shadow-xl transition-all duration-300 animate-fade-in-up"
+                className="group relative rounded-2xl overflow-hidden aspect-[4/3] border border-neutral-200 transition-colors duration-200 animate-fade-in-up"
                 style={{ animationDelay: `${i * 0.05}s` }}
               >
                 <img
                   src={item.image}
                   alt={item.title}
-                  className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-500"
+                  className="w-full h-full object-cover"
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-neutral-900/70 via-neutral-900/0 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
-                <div className="absolute bottom-0 left-0 right-0 p-4 text-left translate-y-2 group-hover:translate-y-0 opacity-0 group-hover:opacity-100 transition-all duration-300">
+                <div className="absolute bottom-0 inset-x-0 p-4 text-start opacity-0 group-hover:opacity-100 transition-opacity duration-200">
                   <p className="text-white font-semibold text-sm">{item.title}</p>
                   <p className="text-primary-200 text-xs">{item.category}</p>
                 </div>
-                <div className="absolute top-4 right-4 w-9 h-9 rounded-full bg-white/90 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all duration-300">
+                <div className="absolute top-4 end-4 w-9 h-9 rounded-full bg-white/90 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-200">
                   <ZoomIn className="w-4 h-4 text-neutral-700" />
                 </div>
               </button>
@@ -76,7 +76,7 @@ export default function Gallery() {
           onClick={() => setLightbox(null)}
         >
           <button
-            className="absolute top-6 right-6 w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white transition-colors"
+            className="absolute top-6 end-6 w-11 h-11 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center text-white transition-colors"
             onClick={() => setLightbox(null)}
           >
             <X className="w-6 h-6" />

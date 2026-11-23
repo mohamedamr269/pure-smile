@@ -62,9 +62,9 @@ function ServiceCard({ service, index }: { service: Service; index: number }) {
           <img
             src={service.image}
             alt={service.title}
-            className="w-full h-full object-cover hover:scale-105 transition-transform duration-500"
+            className="w-full h-full object-cover"
           />
-          <div className="absolute top-4 left-4 w-12 h-12 rounded-xl bg-white/90 backdrop-blur-sm flex items-center justify-center shadow-lg">
+          <div className="absolute top-4 start-4 w-12 h-12 rounded-xl bg-white/90 flex items-center justify-center border border-neutral-200">
             <Icon className="w-6 h-6 text-primary-600" />
           </div>
         </div>
@@ -121,7 +121,7 @@ export default function Services() {
               { icon: Star, title: bilingual(language, 'أطباء متخصصون', 'Specialist Dentists'), text: bilingual(language, 'خبرات متخصصة في علاجات الأسنان', 'Specialist experience across dental treatments') },
             ].map((item, i) => (
               <div key={i} className="flex items-start gap-4 card p-6 animate-fade-in-up" style={{ animationDelay: `${i * 0.1}s` }}>
-                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-primary-50 to-accent-50 flex items-center justify-center flex-shrink-0">
+                <div className="w-12 h-12 rounded-2xl bg-primary-50 flex items-center justify-center flex-shrink-0">
                   <item.icon className="w-6 h-6 text-primary-600" />
                 </div>
                 <div>

@@ -563,7 +563,7 @@ export default function Feedback() {
 
   if (feedbackCode) {
     return (
-      <div className="pt-16 lg:pt-20 min-h-screen flex items-center bg-gradient-to-br from-primary-50 via-white to-accent-50">
+      <div className="pt-16 lg:pt-20 min-h-screen flex items-center bg-neutral-50">
         <div className="container-page py-12">
           <div className="max-w-xl mx-auto text-center card p-8 sm:p-10 shadow-xl border border-neutral-100">
             <div className="w-20 h-20 rounded-full bg-accent-50 flex items-center justify-center mx-auto mb-6 animate-scale-in">
@@ -613,7 +613,7 @@ export default function Feedback() {
   }
 
   return (
-    <div className="pt-16 lg:pt-20 min-h-screen bg-gradient-to-br from-primary-50 via-white to-accent-50">
+    <div className="pt-16 lg:pt-20 min-h-screen bg-neutral-50">
       <div className="container-page py-12">
         <div className="max-w-xl mx-auto">
           <div className="text-center mb-8">

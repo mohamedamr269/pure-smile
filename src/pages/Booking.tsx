@@ -506,7 +506,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
 
   if (success) {
     return (
-      <div className="pt-16 lg:pt-20 min-h-screen flex items-center bg-gradient-to-br from-primary-50 via-white to-accent-50">
+      <div className="pt-16 lg:pt-20 min-h-screen flex items-center bg-neutral-50">
         <div className="container-page py-12">
           <div className="max-w-xl mx-auto text-center card p-8 sm:p-10 shadow-xl border border-neutral-100">
             <div className="w-20 h-20 rounded-full bg-accent-50 flex items-center justify-center mx-auto mb-6 animate-scale-in">
@@ -677,11 +677,11 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                 <div key={i} className="flex items-center flex-1 last:flex-none">
                   <div className="flex flex-col items-center gap-2">
                     <div
-                      className={`w-10 h-10 rounded-full flex items-center justify-center font-semibold text-sm transition-all duration-300 ${
+                      className={`w-10 h-10 rounded-full flex items-center justify-center font-medium text-sm transition-colors duration-150 ${
                         done
                           ? 'bg-accent-500 text-white'
                           : active
-                            ? 'bg-primary-600 text-white shadow-lg shadow-primary-600/30 scale-110'
+                            ? 'bg-primary-700 text-white'
                             : 'bg-neutral-100 text-neutral-400'
                       }`}
                     >
@@ -697,7 +697,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   </div>
                   {i < 2 && (
                     <div
-                      className={`flex-1 h-0.5 mx-2 sm:mx-4 rounded transition-all duration-300 ${
+                      className={`flex-1 h-0.5 mx-2 sm:mx-4 rounded transition-colors duration-150 ${
                         done ? 'bg-accent-500' : 'bg-neutral-200'
                       }`}
                     />
@@ -736,7 +736,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                           key={d.slug}
                           type="button"
                           onClick={() => handleSelectDoctor(d)}
-                          className={`flex items-center gap-3 text-left rtl:text-right p-3.5 rounded-xl border-2 transition-all duration-200 ${
+                          className={`flex items-center gap-3 text-start p-4 rounded-xl border transition-colors duration-150 ${
                             form.doctor_slug === d.slug
                               ? 'border-primary-500 bg-primary-50 ring-2 ring-primary-500/20'
                               : 'border-neutral-200 hover:border-primary-200 hover:bg-neutral-50'
@@ -819,7 +819,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                             disabled={!isBookable}
                             onClick={() => handleToggleService(s)}
                             aria-pressed={isSelected}
-                            className={`text-left rtl:text-right p-4 rounded-xl border-2 transition-all duration-200 flex flex-col justify-between ${
+                            className={`text-start p-4 rounded-xl border transition-colors duration-150 flex flex-col justify-between ${
                               !isBookable
                                 ? 'border-neutral-200 bg-neutral-100 opacity-60 cursor-not-allowed'
                                 : isSelected
@@ -1000,9 +1000,9 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                             key={slot.start}
                             type="button"
                             onClick={() => handleSelectSlot(slot)}
-                            className={`py-2.5 px-3 rounded-xl text-sm font-medium border-2 transition-all duration-200 ${
+                            className={`py-2.5 px-3 rounded-lg text-sm font-medium border transition-colors duration-150 ${
                               isSelected
-                                ? 'border-primary-500 bg-primary-600 text-white shadow-md shadow-primary-600/20'
+                                ? 'border-primary-500 bg-primary-600 text-white'
                                 : 'border-neutral-200 text-neutral-700 hover:border-primary-200 hover:bg-neutral-50'
                             }`}
                           >

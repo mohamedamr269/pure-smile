@@ -63,8 +63,7 @@ export default function Testimonials() {
       <section className="py-16 bg-neutral-50">
         <div className="container-page">
           <div className="text-center max-w-2xl mx-auto mb-10">
-            <span className="label-eyebrow">{bilingual(language, 'قصص نجاح', 'Success Stories')}</span>
-            <h2 className="section-title mt-2">{bilingual(language, 'خطوات نحو ابتسامة صحية', 'Steps Toward a Healthier Smile')}</h2>
+            <h2 className="section-title">{bilingual(language, 'قصص نجاح: خطوات نحو ابتسامة صحية', 'Steps Toward a Healthier Smile')}</h2>
           </div>
           <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6 max-w-5xl mx-auto">
             {[

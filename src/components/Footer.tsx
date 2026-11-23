@@ -23,7 +23,7 @@ export default function Footer() {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-10 lg:gap-8">
           <div className="lg:col-span-1">
             <div className="flex items-center gap-2 mb-4">
-              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-primary-500 to-primary-700 flex items-center justify-center text-white font-display font-bold text-lg">
+              <div className="w-10 h-10 rounded-xl bg-primary-700 flex items-center justify-center text-white font-display font-semibold text-lg">
                 {bilingual(language, 'ب', 'P')}
               </div>
               <span className="font-display font-bold text-xl text-white">{bilingual(language, 'بيور سمايل', 'Pure Smile')}</span>

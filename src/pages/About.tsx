@@ -59,8 +59,7 @@ export default function About() {
               </div>
             </div>
             <div>
-              <span className="label-eyebrow">{bilingual(language, 'قصتنا', 'Our Story')}</span>
-              <h2 className="section-title mt-2">
+              <h2 className="section-title">
                 {bilingual(language, 'رعاية أسنان تضع المريض أولاً', 'Dental Care That Puts Patients First')}
               </h2>
               <div className="space-y-4 mt-6 text-neutral-600 leading-relaxed">
@@ -74,7 +73,7 @@ export default function About() {
                   {bilingual(language, 'يضم فريقنا أطباء مصريين في تخصصات متعددة، من الفحص والتنظيف الدوري إلى التقويم والزراعة وعلاج الجذور.', 'Our Egyptian dental team covers a range of specialties, from checkups and cleanings to orthodontics, implants, and root canal care.')}
                 </p>
               </div>
-              <Link to="/doctors" className="inline-flex items-center gap-2 mt-8 text-primary-600 font-semibold hover:gap-3 transition-all">
+              <Link to="/doctors" className="inline-flex items-center gap-2 mt-8 text-primary-600 font-semibold hover:text-primary-800 transition-colors">
                 {bilingual(language, 'تعرف على أطبائنا', 'Meet our doctors')}
                 <ArrowRight className="w-4 h-4" />
               </Link>
@@ -117,13 +116,12 @@ export default function About() {
       <section className="py-16 lg:py-24">
         <div className="container-page">
           <div className="text-center max-w-2xl mx-auto mb-12">
-            <span className="label-eyebrow">What We Stand For</span>
-            <h2 className="section-title mt-2">Our Core Values</h2>
+            <h2 className="section-title">Our Core Values</h2>
           </div>
           <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
             {values.map((val, i) => (
               <div key={i} className="card card-hover p-6 text-center animate-fade-in-up" style={{ animationDelay: `${i * 0.1}s` }}>
-                <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-primary-50 to-accent-50 flex items-center justify-center mx-auto mb-4">
+                <div className="w-14 h-14 rounded-2xl bg-primary-50 flex items-center justify-center mx-auto mb-4">
                   <val.icon className="w-7 h-7 text-primary-600" />
                 </div>
                 <h3 className="font-display font-semibold text-neutral-900 mb-2">{val.title}</h3>
@@ -135,7 +133,7 @@ export default function About() {
       </section>
 
       {/* Why Choose Us */}
-      <section className="py-16 lg:py-24 bg-gradient-to-br from-primary-50 via-white to-accent-50">
+      <section className="py-16 lg:py-24 bg-neutral-50">
         <div className="container-page">
           <div className="grid lg:grid-cols-2 gap-12 items-center">
             <div>
@@ -146,8 +144,7 @@ export default function About() {
               />
             </div>
             <div>
-              <span className="label-eyebrow">Why Choose Us</span>
-              <h2 className="section-title mt-2">{bilingual(language, 'رعاية بيور سمايل', 'The Pure Smile Difference')}</h2>
+              <h2 className="section-title">{bilingual(language, 'رعاية بيور سمايل', 'The Pure Smile Difference')}</h2>
               <p className="section-subtitle">
                 We do not just fix teeth — we build relationships. Here is what sets us apart.
               </p>
@@ -179,7 +176,7 @@ export default function About() {
               { icon: Sparkles, value: '98%', label: 'Satisfaction Rate' },
             ].map((stat, i) => (
               <div key={i} className="text-center animate-fade-in-up" style={{ animationDelay: `${i * 0.1}s` }}>
-                <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-primary-50 to-accent-50 flex items-center justify-center mx-auto mb-3">
+                <div className="w-14 h-14 rounded-2xl bg-primary-50 flex items-center justify-center mx-auto mb-3">
                   <stat.icon className="w-7 h-7 text-primary-600" />
                 </div>
                 <p className="font-display font-bold text-3xl text-neutral-900">{stat.value}</p>
