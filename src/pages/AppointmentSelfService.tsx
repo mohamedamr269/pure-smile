@@ -15,6 +15,9 @@ import {
   selfServiceGet,
   selfServiceCancel,
   selfServiceReschedule,
+  selfServiceAcceptDisruptedReplacement,
+  fetchBookingCatalog,
+  fetchBookingPriceQuote,
   fetchSlots,
   formatSlotLabel,
   formatInstantLabel,
@@ -24,6 +27,8 @@ import {
   bookingCodeMessage,
   type SelfServiceInfo,
   type SlotDay,
+  type Catalog,
+  type PriceQuote,
 } from '../lib/onlineBooking';
 
 // Patient self-service opens only through the secure webhook-delivered token link.
@@ -44,6 +49,11 @@ export default function AppointmentSelfService() {
   const [slotsLoading, setSlotsLoading] = useState(false);
   const [chosen, setChosen] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [replacementDoctor, setReplacementDoctor] = useState('');
+  const [replacementQuote, setReplacementQuote] = useState<PriceQuote | null>(null);
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const [acceptedReplacementQuote, setAcceptedReplacementQuote] = useState(false);
 
   const activeReference = routeReference ?? '';
 
@@ -72,6 +82,24 @@ export default function AppointmentSelfService() {
   }, [activeReference, load]);
 
   const appt = info?.ok ? info.appointment : null;
+  const depositDisrupted = Boolean(appt?.status === 'reschedule_required'
+    && ['paused_for_disruption', 'approved'].includes(appt.deposit_payment_state ?? ''));
+  const appointmentServices = appt?.services?.map((service) => service.service)
+    .filter((slug): slug is string => Boolean(slug)) ?? (appt?.service_slug ? [appt.service_slug] : []);
+  const eligibleReplacementDoctors = catalog?.doctors.filter((doctor) =>
+    appointmentServices.every((service) => catalog.eligibility.services_by_doctor[doctor.slug]?.includes(service))) ?? [];
+
+  const loadReplacementQuote = async (doctor: string) => {
+    if (!appt || !doctor || !appointmentServices.length) return;
+    setQuoteLoading(true);
+    setReplacementQuote(null);
+    setAcceptedReplacementQuote(false);
+    try {
+      setReplacementQuote(await fetchBookingPriceQuote(doctor, appointmentServices));
+    } finally {
+      setQuoteLoading(false);
+    }
+  };
 
   const loadSlots = async (d: string) => {
     if (!appt || !d) return;
@@ -79,8 +107,8 @@ export default function AppointmentSelfService() {
     setChosen(null);
     try {
       const result = await fetchSlots(
-        appt.doctor_slug,
-        appt.services?.map((service) => service.service).filter((slug): slug is string => Boolean(slug)) ?? [appt.service_slug],
+        depositDisrupted ? replacementDoctor || appt.doctor_slug : appt.doctor_slug,
+        appointmentServices,
         d,
       );
       setSlots(result);
@@ -109,14 +137,27 @@ export default function AppointmentSelfService() {
     setWorking(true);
     setError(null);
     try {
-      const result = await selfServiceReschedule(activeReference, chosen);
+      const result = depositDisrupted
+        ? await selfServiceAcceptDisruptedReplacement(
+          activeReference,
+          replacementDoctor || appt?.doctor_slug || '',
+          chosen,
+          replacementQuote?.total_price_egp ?? -1,
+          replacementQuote?.total_deposit_egp ?? -1,
+        )
+        : await selfServiceReschedule(activeReference, chosen);
       if (result.ok) {
         setMode('view');
         setDay('');
         setSlots(null);
         await load();
       } else {
-        setError(bookingCodeMessage(result.code, language));
+        if (result.code === 'price_changed') {
+          await loadReplacementQuote(replacementDoctor || appt?.doctor_slug || '');
+          setError(bilingual(language, 'تغيّر السعر أو العربون. راجع العرض الجديد وأكّد موافقتك عليه.', 'The price or deposit changed. Review the new quote and confirm it again.'));
+        } else {
+          setError(bookingCodeMessage(result.code, language));
+        }
       }
     } catch {
       setError(bookingCodeMessage(null, language));
@@ -271,6 +312,19 @@ export default function AppointmentSelfService() {
                       {(english ? appt.payment_instructions_en ?? appt.payment_instructions_ar : appt.payment_instructions_ar ?? appt.payment_instructions_en) && <p className="text-sm whitespace-pre-wrap">{english ? appt.payment_instructions_en ?? appt.payment_instructions_ar : appt.payment_instructions_ar ?? appt.payment_instructions_en}</p>}
                     </div>
                   )}
+                  {appt.deposit_payment_state === 'paused_for_disruption' && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-2" data-testid="self-service-deposit-paused">
+                      <p className="font-semibold text-amber-950">{bilingual(language, 'تم إيقاف مهلة العربون مؤقتًا', 'The deposit deadline is paused')}</p>
+                      <p className="text-sm">{bilingual(language, 'اختر موعدًا بديلًا. سنعرض السعر والعربون الجديدين، ولن يتغير الحجز قبل موافقتك.', 'Choose a replacement appointment. We will show the new price and deposit, and the booking will not change until you accept them.')}</p>
+                    </div>
+                  )}
+                  {appt.deposit_payment_state === 'approved' && (appt.deposit_amount_egp ?? 0) > 0 && (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 space-y-1" data-testid="self-service-deposit-credit">
+                      <p className="font-semibold text-emerald-950">{bilingual(language, 'العربون المعتمد المحفوظ', 'Approved deposit carried forward')}</p>
+                      <p className="text-sm">{savedPriceEgpLabel(appt.deposit_amount_egp, language)}</p>
+                      {(appt.deposit_unapplied_credit_egp ?? 0) > 0 && <p className="text-xs">{bilingual(language, 'أي رصيد زائد تتم تسويته يدويًا بواسطة العيادة.', 'Any surplus credit is settled manually by the clinic.')}</p>}
+                    </div>
+                  )}
                 </dl>
 
                 {error && (
@@ -289,6 +343,14 @@ export default function AppointmentSelfService() {
                           onClick={() => {
                             setMode('reschedule');
                             setError(null);
+                            setReplacementDoctor(appt.doctor_slug);
+                            setAcceptedReplacementQuote(false);
+                            if (depositDisrupted) {
+                              void fetchBookingCatalog().then((value) => {
+                                setCatalog(value);
+                                if (value) void loadReplacementQuote(appt.doctor_slug);
+                              });
+                            }
                             loadSlots(day || cairoToday());
                           }}
                           className="btn-primary flex-1"
@@ -328,6 +390,51 @@ export default function AppointmentSelfService() {
                     </>
                   ) : (
                     <div className="space-y-5">
+                      {depositDisrupted && (
+                        <div>
+                          <label className="text-sm font-semibold text-neutral-700 mb-2 block" htmlFor="replacement-doctor">
+                            {bilingual(language, 'اختر الطبيب البديل للخدمات نفسها', 'Choose another doctor for the same services')}
+                          </label>
+                          <select
+                            id="replacement-doctor"
+                            value={replacementDoctor}
+                            onChange={(event) => {
+                              const doctor = event.target.value;
+                              setReplacementDoctor(doctor);
+                              setChosen(null);
+                              setSlots(null);
+                              void loadReplacementQuote(doctor);
+                              if (day) void fetchSlots(doctor, appointmentServices, day).then(setSlots);
+                            }}
+                            className="input-field"
+                            data-testid="replacement-doctor"
+                          >
+                            {eligibleReplacementDoctors.map((doctor) => (
+                              <option key={doctor.slug} value={doctor.slug}>
+                                {english ? doctor.name_en : doctor.name_ar}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                      {depositDisrupted && (quoteLoading ? (
+                        <p className="text-sm text-neutral-500">{bilingual(language, 'جارٍ حساب السعر والعربون…', 'Calculating price and deposit…')}</p>
+                      ) : replacementQuote?.ok ? (
+                        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-2" data-testid="replacement-quote">
+                          <p className="font-semibold">{bilingual(language, 'عرض الموعد البديل', 'Replacement appointment quote')}</p>
+                          <p className="text-sm">{bilingual(language, 'إجمالي الخدمات: ', 'Services total: ')}{savedPriceEgpLabel(replacementQuote.total_price_egp, language)}</p>
+                          <p className="text-sm">{bilingual(language, 'العربون الجديد: ', 'New deposit: ')}{savedPriceEgpLabel(replacementQuote.total_deposit_egp, language)}</p>
+                          {appt.deposit_payment_state === 'approved' && (appt.deposit_amount_egp ?? 0) > 0 && (
+                            <p className="text-xs text-neutral-700">{bilingual(language, 'سيُحتسب العربون المعتمد السابق كرصيد. سيحدد الخادم أي مبلغ إضافي أو رصيد يحتاج تسوية يدوية.', 'Your approved deposit will be carried as credit. The server will calculate any additional amount or manual credit settlement.')}</p>
+                          )}
+                          <label className="flex items-start gap-2 text-sm">
+                            <input type="checkbox" checked={acceptedReplacementQuote} onChange={(event) => setAcceptedReplacementQuote(event.target.checked)} />
+                            <span>{bilingual(language, 'أوافق على السعر والعربون الجديدين للطبيب البديل.', 'I accept the new price and deposit for this replacement doctor.')}</span>
+                          </label>
+                        </div>
+                      ) : depositDisrupted ? (
+                        <p role="alert" className="text-sm text-red-700">{bookingCodeMessage(replacementQuote?.code ?? null, language)}</p>
+                      ) : null)}
                       <div>
                         <label className="text-sm font-semibold text-neutral-700 mb-2 block">
                           {bilingual(language, 'اختر تاريخاً جديداً', 'Choose a new date')}
@@ -385,7 +492,7 @@ export default function AppointmentSelfService() {
                         </button>
                         <button
                           onClick={doReschedule}
-                          disabled={!chosen || working}
+                          disabled={!chosen || working || (depositDisrupted && (!acceptedReplacementQuote || !replacementQuote?.ok || quoteLoading))}
                           className="btn-primary flex-1 disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           {working ? (

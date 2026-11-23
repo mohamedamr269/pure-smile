@@ -86,7 +86,7 @@ describeIsolated('deposit payment review and income (issue #220) on isolated Sup
       payment_instructions_en_snapshot: 'Test instructions',
     };
     const { data: appointment, error: appointmentError } = await service.from('appointments')
-      .insert(row).select('id,booking_reference').single();
+      .insert(row).select('id,booking_reference,deposit_payment_cycle_id').single();
     assert.ifError(appointmentError);
     appointmentIds.push(appointment.id);
     createdAppointments.push(appointment);
@@ -98,6 +98,7 @@ describeIsolated('deposit payment review and income (issue #220) on isolated Sup
     p_decision: decision,
     p_channel: 'staff',
     p_actor_identity: null,
+    p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
   });
 
   before(async () => {
@@ -127,7 +128,7 @@ describeIsolated('deposit payment review and income (issue #220) on isolated Sup
   test('reception and admin can review; approved income is linked and idempotent; plain users are denied', async () => {
     const appointment = await createPendingDeposit('1');
     const denied = await plain.rpc('review_appointment_deposit', {
-      p_booking_reference: appointment.booking_reference, p_decision: 'approved', p_channel: 'staff', p_actor_identity: null,
+      p_booking_reference: appointment.booking_reference, p_decision: 'approved', p_channel: 'staff', p_actor_identity: null, p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
     });
     assert.ifError(denied.error);
     assert.deepEqual(denied.data, { ok: false, code: 'forbidden' });
@@ -144,11 +145,12 @@ describeIsolated('deposit payment review and income (issue #220) on isolated Sup
     assert.deepEqual(Object.keys(queueItem).sort(), [
       'appointment_id', 'appointment_status', 'booking_reference', 'deposit_amount_egp',
       'deposit_due_at', 'deposit_payment_state', 'doctor', 'doctor_name_ar', 'doctor_name_en',
+      'deposit_payment_cycle_id', 'deposit_total_required_egp', 'deposit_credit_applied_egp', 'deposit_unapplied_credit_egp',
       'patient_name', 'patient_phone', 'service', 'service_name_ar', 'service_name_en', 'visit_starts_at',
     ].sort());
 
     const approved = await receptionist.rpc('review_appointment_deposit', {
-      p_booking_reference: appointment.booking_reference, p_decision: 'approved', p_channel: 'staff', p_actor_identity: null,
+      p_booking_reference: appointment.booking_reference, p_decision: 'approved', p_channel: 'staff', p_actor_identity: null, p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
     });
     assert.ifError(approved.error);
     assert.equal(approved.data.ok, true);
@@ -158,7 +160,7 @@ describeIsolated('deposit payment review and income (issue #220) on isolated Sup
       .update({ deposit_due_at: new Date(Date.now() - 1000).toISOString() }).eq('id', appointment.id);
     assert.ifError(pastDeadline.error);
     const replay = await administrator.rpc('review_appointment_deposit', {
-      p_booking_reference: appointment.booking_reference, p_decision: 'approved', p_channel: 'staff', p_actor_identity: null,
+      p_booking_reference: appointment.booking_reference, p_decision: 'approved', p_channel: 'staff', p_actor_identity: null, p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
     });
     assert.ifError(replay.error);
     assert.equal(replay.data.ok, true);
@@ -186,13 +188,13 @@ describeIsolated('deposit payment review and income (issue #220) on isolated Sup
   test('explicit rejection cancels the appointment and a conflicting later approval cannot reverse it', async () => {
     const appointment = await createPendingDeposit('2');
     const rejected = await administrator.rpc('review_appointment_deposit', {
-      p_booking_reference: appointment.booking_reference, p_decision: 'rejected', p_channel: 'staff', p_actor_identity: null,
+      p_booking_reference: appointment.booking_reference, p_decision: 'rejected', p_channel: 'staff', p_actor_identity: null, p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
     });
     assert.ifError(rejected.error);
     assert.equal(rejected.data.ok, true);
     assert.equal(rejected.data.outcome, 'rejected');
     const conflict = await receptionist.rpc('review_appointment_deposit', {
-      p_booking_reference: appointment.booking_reference, p_decision: 'approved', p_channel: 'staff', p_actor_identity: null,
+      p_booking_reference: appointment.booking_reference, p_decision: 'approved', p_channel: 'staff', p_actor_identity: null, p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
     });
     assert.ifError(conflict.error);
     assert.equal(conflict.data.ok, false);
@@ -212,6 +214,7 @@ describeIsolated('deposit payment review and income (issue #220) on isolated Sup
       p_decision: 'approved',
       p_channel: 'n8n',
       p_actor_identity: 'forged-payment-sender',
+      p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
     });
     assert.ifError(forged.error);
     assert.deepEqual(forged.data, { ok: false, code: 'forbidden' });
@@ -221,6 +224,7 @@ describeIsolated('deposit payment review and income (issue #220) on isolated Sup
       p_decision: 'approved',
       p_channel: 'n8n',
       p_actor_identity: 'verified-payment-staff-7',
+      p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
     });
     assert.ifError(approved.error);
     assert.equal(approved.data.ok, true);
@@ -242,11 +246,11 @@ describeIsolated('deposit payment review and income (issue #220) on isolated Sup
     const [approve, reject] = await Promise.all([
       receptionist.rpc('review_appointment_deposit', {
         p_booking_reference: appointment.booking_reference,
-        p_decision: 'approved', p_channel: 'staff', p_actor_identity: null,
+        p_decision: 'approved', p_channel: 'staff', p_actor_identity: null, p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
       }),
       administrator.rpc('review_appointment_deposit', {
         p_booking_reference: appointment.booking_reference,
-        p_decision: 'rejected', p_channel: 'staff', p_actor_identity: null,
+        p_decision: 'rejected', p_channel: 'staff', p_actor_identity: null, p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
       }),
     ]);
     assert.ifError(approve.error);
@@ -279,7 +283,7 @@ describeIsolated('deposit payment review and income (issue #220) on isolated Sup
     assert.ifError(update.error);
 
     const late = await receptionist.rpc('review_appointment_deposit', {
-      p_booking_reference: appointment.booking_reference, p_decision: 'approved', p_channel: 'staff', p_actor_identity: null,
+      p_booking_reference: appointment.booking_reference, p_decision: 'approved', p_channel: 'staff', p_actor_identity: null, p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
     });
     assert.ifError(late.error);
     assert.equal(late.data.ok, false);

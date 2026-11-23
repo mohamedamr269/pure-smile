@@ -55,7 +55,7 @@ describeIsolated('deposit reminder/expiry queue (#221) against isolated Supabase
       buffer_minutes: 10,
     };
     const { data, error } = await service.from('appointments').insert(appointment)
-      .select('id,booking_reference,created_at,deposit_due_at,doctor,starts_at').single();
+      .select('id,booking_reference,created_at,deposit_due_at,doctor,starts_at,deposit_payment_cycle_id').single();
     assert.ifError(error);
     appointmentIds.push(data.id);
     const depositUpdate = await service.from('appointments').update({
@@ -70,7 +70,7 @@ describeIsolated('deposit reminder/expiry queue (#221) against isolated Supabase
     }).eq('id', data.id);
     assert.ifError(depositUpdate.error);
     const { data: created, error: createdError } = await service.from('appointments')
-      .select('id,booking_reference,created_at,deposit_due_at,doctor,starts_at').eq('id', data.id).single();
+      .select('id,booking_reference,created_at,deposit_due_at,doctor,starts_at,deposit_payment_cycle_id').eq('id', data.id).single();
     assert.ifError(createdError);
     return created;
   };
@@ -94,6 +94,7 @@ describeIsolated('deposit reminder/expiry queue (#221) against isolated Supabase
     p_decision: decision,
     p_channel: 'n8n',
     p_actor_identity: `test:${RUN_TAG}`,
+    p_deposit_payment_cycle_id: appointment.deposit_payment_cycle_id,
   });
 
   before(() => { service = createClient(URL, SERVICE_KEY, { auth: { persistSession: false } }); });
@@ -119,32 +120,39 @@ describeIsolated('deposit reminder/expiry queue (#221) against isolated Supabase
     assert.equal(rows.length, 3);
     const byType = Object.fromEntries(rows.map((row) => [row.type, row]));
     const createdAt = Date.parse(appointment.created_at);
-    assert.equal(Date.parse(byType.deposit_payment_instructions.scheduled_for), createdAt);
-    assert.equal(Date.parse(byType.deposit_review_request.scheduled_for), createdAt);
+    assert.ok(
+      Math.abs(Date.parse(byType.deposit_payment_instructions.scheduled_for) - createdAt) < 1_000,
+      'the instruction event is queued immediately when payment becomes required',
+    );
+    assert.ok(
+      Math.abs(Date.parse(byType.deposit_review_request.scheduled_for) - createdAt) < 1_000,
+      'the payment-review event is queued immediately when payment becomes required',
+    );
     assert.ok(
       Math.abs(Date.parse(byType.deposit_payment_reminder.scheduled_for) - (createdAt + 30 * 60_000)) < 1_000,
       'the reminder is scheduled 30 minutes after the booking timestamp',
     );
 
     const freshNow = new Date();
-    const freshClaim = await claim(appointment, freshNow);
+    const nowForQueue = new Date(Date.now() + 60_000);
+    const freshClaim = await claim(appointment, nowForQueue);
     assert.ifError(freshClaim.error);
     assert.deepEqual(freshClaim.data.items.map((item) => item.type).sort(), [
       'deposit_payment_instructions', 'deposit_review_request',
     ]);
-    for (const item of freshClaim.data.items) assert.ifError((await report(item, true, freshNow)).error);
+    for (const item of freshClaim.data.items) assert.ifError((await report(item, true, nowForQueue)).error);
 
     // Verify it is not eligible before the 30-minute schedule. Then advance
     // this isolated fixture's due timestamp to just before the DB clock.
     const at30 = new Date();
-    const beforeReminder = await claim(appointment, at30);
+    const beforeReminder = await claim(appointment, new Date(at30.getTime() + 60_000));
     assert.ifError(beforeReminder.error);
     assert.deepEqual(beforeReminder.data.items, []);
     const dueAt = new Date(Date.now() - 1_000);
     assert.ifError((await service.from('appointment_notifications')
       .update({ scheduled_for: dueAt.toISOString() }).eq('appointment_id', appointment.id)
       .eq('type', 'deposit_payment_reminder')).error);
-    const dueReminder = await claim(appointment, new Date());
+    const dueReminder = await claim(appointment, new Date(Date.now() + 60_000));
     assert.ifError(dueReminder.error);
     assert.deepEqual(dueReminder.data.items.map((item) => item.type), ['deposit_payment_reminder']);
     const reminder = dueReminder.data.items[0];
@@ -196,7 +204,7 @@ describeIsolated('deposit reminder/expiry queue (#221) against isolated Supabase
     assert.ok(second.id !== appointment.id);
 
     const now = new Date();
-    const claimed = await claim(appointment, now);
+    const claimed = await claim(appointment, new Date(now.getTime() + 60_000));
     assert.ifError(claimed.error);
     assert.deepEqual(claimed.data.items.map((item) => item.type), ['deposit_expired']);
     assert.equal(claimed.data.items[0].booking_reference, appointment.booking_reference);
@@ -213,9 +221,16 @@ describeIsolated('deposit reminder/expiry queue (#221) against isolated Supabase
     const approvedResult = await review(approved, 'approved');
     assert.ifError(approvedResult.error);
     assert.equal(approvedResult.data?.ok, true);
+    const approvedEvents = await service.from('appointment_notifications')
+      .select('id,type,status,scheduled_for,deposit_payment_cycle_id')
+      .eq('appointment_id', approved.id).like('type', 'deposit_%');
+    assert.ifError(approvedEvents.error);
     const approvedClaim = await claim(approved, new Date());
     assert.ifError(approvedClaim.error);
-    assert.deepEqual(approvedClaim.data.items.map((item) => item.type), ['deposit_approved']);
+    assert.deepEqual(approvedClaim.data.items.map((item) => item.type), ['deposit_approved'], JSON.stringify({
+      cycle: approved.deposit_payment_cycle_id, events: approvedEvents.data,
+      response: approvedClaim.data,
+    }));
 
     const rejected = await createPendingDeposit('rejected');
     const rejectedResult = await review(rejected, 'rejected');

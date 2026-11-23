@@ -165,12 +165,24 @@ answers `401 unauthorized` otherwise. If that handler check is ever removed
 or loosened, restore `verify_jwt = true` — the gateway check is deliberately
 off, not a replacement for authentication.
 
-Apply `supabase/migrations/20261101000000_appointment_notification_provider_message_id.sql`
-and `supabase/migrations/20261122220000_deposit_reminders_and_expiry.sql` so
-the provider-id stamp and deposit event types exist. The claim/report RPCs are
-database-owned; this repository does not create or modify an n8n workflow.
+Apply `supabase/migrations/20261101000000_appointment_notification_provider_message_id.sql`,
+`supabase/migrations/20261122220000_deposit_reminders_and_expiry.sql`, and
+`supabase/migrations/20261123090000_carry_deposit_appointments_through_disruptions.sql`
+so the provider-id stamp, deposit event types, and payment-cycle identity
+exist. The claim/report RPCs are database-owned; this repository does not
+create or modify an n8n workflow.
 
 The function never sends WhatsApp messages, never builds SQL from message or
 provider content, and treats everything n8n sends as validated data. n8n owns
 message formatting and provider delivery; this change adds only the queue
 event contract and does not alter workflow logic.
+
+### Deposit payment-cycle identity (#222)
+
+Every deposit queue item carries `deposit_payment_cycle_id`. In particular,
+the `deposit_review_request` cycle id must be passed unchanged to the
+`deposit-payment-review` callback. The callback rejects an older cycle with
+`409 stale_payment_cycle`, so n8n must not replace the id with a newer value
+when handling a delayed WhatsApp response. Claims from a paused or replaced
+cycle are not eligible for delivery; only the current cycle's deposit events
+can be sent.

@@ -218,25 +218,30 @@ export function makeHandler(deps = {}) {
    * owes no messages at all, a completed visit only its feedback request.
    * Dropped rows are reported back as failures so a held lease is released.
    */
-  const isEligible = (item, status, disruptionCycleId, depositPaymentState) => {
+  const isEligible = (item, status, disruptionCycleId, depositPaymentState, depositPaymentCycleId) => {
     if (item.type === 'reminder') {
       return (status === 'pending' || status === 'confirmed')
         && !['awaiting_payment', 'paused_for_disruption'].includes(depositPaymentState);
     }
     if (item.type === 'feedback_request') return status === 'completed';
     if (['deposit_payment_instructions', 'deposit_payment_reminder', 'deposit_review_request'].includes(item.type)) {
-      return status === 'pending' && depositPaymentState === 'awaiting_payment';
+      return status === 'pending' && depositPaymentState === 'awaiting_payment'
+        && typeof item.deposit_payment_cycle_id === 'string'
+        && item.deposit_payment_cycle_id === depositPaymentCycleId;
     }
-    if (item.type === 'deposit_approved') return depositPaymentState === 'approved';
-    if (item.type === 'deposit_rejected') return depositPaymentState === 'rejected';
-    if (item.type === 'deposit_expired') return depositPaymentState === 'expired';
+    if (item.type === 'deposit_approved') return depositPaymentState === 'approved'
+      && item.deposit_payment_cycle_id === depositPaymentCycleId;
+    if (item.type === 'deposit_rejected') return depositPaymentState === 'rejected'
+      && item.deposit_payment_cycle_id === depositPaymentCycleId;
+    if (item.type === 'deposit_expired') return depositPaymentState === 'expired'
+      && item.deposit_payment_cycle_id === depositPaymentCycleId;
     if (item.type === 'schedule_disruption') {
       return status === 'reschedule_required'
         && typeof item.disruption_cycle_id === 'string'
         && item.disruption_cycle_id === disruptionCycleId;
     }
     if (item.type === 'schedule_disruption_correction') {
-      return status === 'confirmed'
+      return (status === 'confirmed' || status === 'pending')
         && typeof item.disruption_cycle_id === 'string'
         && item.disruption_cycle_id === disruptionCycleId;
     }
@@ -247,7 +252,7 @@ export function makeHandler(deps = {}) {
     const ids = [...new Set(items.map((i) => i.appointment_id))];
     const query = new URLSearchParams({
       id: `in.(${ids.map((id) => `"${id}"`).join(',')})`,
-      select: 'id,status,disruption_cycle_id,deposit_payment_state',
+      select: 'id,status,disruption_cycle_id,deposit_payment_state,deposit_payment_cycle_id',
     });
     const response = await fetchImpl(
       `${env.SUPABASE_URL}/rest/v1/appointments?${query}`,
@@ -293,6 +298,7 @@ export function makeHandler(deps = {}) {
       const appointment = statuses.get(item.appointment_id);
       if (isEligible(
         item, appointment?.status, appointment?.disruption_cycle_id, appointment?.deposit_payment_state,
+        appointment?.deposit_payment_cycle_id,
       )) {
         if (item.type === 'schedule_disruption' || item.type === 'schedule_disruption_correction') {
           const common = {
@@ -353,6 +359,7 @@ export function makeHandler(deps = {}) {
             notification_id: item.id,
             delivery_id: item.id,
             booking_reference: item.booking_reference,
+            deposit_payment_cycle_id: item.deposit_payment_cycle_id,
           };
           if (item.type === 'deposit_review_request') {
             deliverable.push({

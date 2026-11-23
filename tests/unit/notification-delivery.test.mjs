@@ -249,6 +249,7 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
       id: `a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c${String(index).padStart(2, '0')}`,
       appointment_id: `b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5${String(index).padStart(3, '0')}`,
       type,
+      deposit_payment_cycle_id: '11111111-1111-4111-8111-111111111111',
       deposit_payment_state: paymentState,
       booking_reference: 'QVFTDJWJ',
       deposit_amount_egp: 175,
@@ -265,6 +266,7 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
       status: item.type === 'deposit_approved' ? 'confirmed'
         : ['deposit_rejected', 'deposit_expired'].includes(item.type) ? 'cancelled' : 'pending',
       deposit_payment_state: item.deposit_payment_state,
+      deposit_payment_cycle_id: item.deposit_payment_cycle_id,
     }));
     const fetchImpl = mockFetch(claimRoutes({ claimItems: depositEvents, statuses }));
     const handler = makeHandler({ env: ENV, fetchImpl });
@@ -281,6 +283,7 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
     assert.deepEqual(items[0], {
       notification_id: depositEvents[0].id,
       delivery_id: depositEvents[0].id,
+      deposit_payment_cycle_id: depositEvents[0].deposit_payment_cycle_id,
       event: 'appointment.deposit_payment_instructions',
       booking_reference: 'QVFTDJWJ',
       patient: { name: CLAIM_ITEM.patient_name, phone: CLAIM_ITEM.appointment_phone },
@@ -296,6 +299,7 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
     assert.deepEqual(items[2], {
       notification_id: depositEvents[2].id,
       delivery_id: depositEvents[2].id,
+      deposit_payment_cycle_id: depositEvents[2].deposit_payment_cycle_id,
       event: 'appointment.deposit_review_requested',
       booking_reference: 'QVFTDJWJ',
       patient_name: CLAIM_ITEM.patient_name,
@@ -309,16 +313,38 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
 
   test('deposit instructions, reminder, and review request are withheld after payment leaves awaiting state', async () => {
     for (const type of ['deposit_payment_instructions', 'deposit_payment_reminder', 'deposit_review_request']) {
-      const event = { ...CLAIM_ITEM, type, deposit_payment_state: 'awaiting_payment' };
+      const event = { ...CLAIM_ITEM, type, deposit_payment_state: 'awaiting_payment', deposit_payment_cycle_id: '11111111-1111-4111-8111-111111111111' };
       const fetchImpl = mockFetch(claimRoutes({
         claimItems: [event],
-        statuses: [{ id: APPOINTMENT_ID, status: 'confirmed', deposit_payment_state: 'approved' }],
+        statuses: [{ id: APPOINTMENT_ID, status: 'confirmed', deposit_payment_state: 'approved', deposit_payment_cycle_id: event.deposit_payment_cycle_id }],
       }));
       const handler = makeHandler({ env: ENV, fetchImpl });
       const response = await boundaryRequest(handler, { op: 'claim' });
       assert.deepEqual((await response.json()).items, [], `${type} should be suppressed after approval`);
       assert.equal(rpcCalls(fetchImpl, 'report_appointment_notification')[0].body.p_ok, false);
     }
+  });
+
+  test('a deposit event from an old payment cycle is reported unsendable', async () => {
+    const event = {
+      ...CLAIM_ITEM,
+      type: 'deposit_review_request',
+      deposit_payment_state: 'awaiting_payment',
+      deposit_payment_cycle_id: '11111111-1111-4111-8111-111111111111',
+    };
+    const fetchImpl = mockFetch(claimRoutes({
+      claimItems: [event],
+      statuses: [{
+        id: APPOINTMENT_ID,
+        status: 'pending',
+        deposit_payment_state: 'awaiting_payment',
+        deposit_payment_cycle_id: '22222222-2222-4222-8222-222222222222',
+      }],
+    }));
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const response = await boundaryRequest(handler, { op: 'claim' });
+    assert.deepEqual((await response.json()).items, []);
+    assert.equal(rpcCalls(fetchImpl, 'report_appointment_notification')[0].body.p_ok, false);
   });
 
   test('the ordinary pre-visit reminder is suppressed while a deposit or disruption is unresolved', async () => {

@@ -656,3 +656,10 @@ and settled decisions below; the glossary holds the complete term list.
   body parsing), booking orchestration seam, the booking free-text
   cap mirror (client `maxLength` ↔ schema CHECK lockstep), and patient
   record helpers.
+- Schedule-disrupted deposit appointments (#222) retain quote history and
+  collected funds. Unpaid deadlines pause, and payment decisions require the
+  active payment-cycle id. Patients must accept a server-revalidated quote
+  for the same services with an available doctor before a replacement takes
+  effect; remaining deposits get a new one-hour window. Existing deposits
+  carry as credit, excess is settled manually, and collected income is never
+  duplicated or automatically refunded.
