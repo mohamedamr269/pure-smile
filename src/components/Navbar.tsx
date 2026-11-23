@@ -15,7 +15,8 @@ export default function Navbar() {
 
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 20);
-    window.addEventListener('scroll', onScroll);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
@@ -40,13 +41,7 @@ export default function Navbar() {
   }, [isOpen]);
 
   return (
-    <header
-      className={`fixed inset-x-0 top-0 z-50 transition-colors duration-150 ${
-        scrolled
-          ? 'bg-white border-b border-neutral-200'
-          : 'bg-white/95 border-b border-transparent'
-      }`}
-    >
+    <header data-scrolled={scrolled} className="site-header-material fixed inset-x-0 top-0 z-50">
       <nav className="container-page flex items-center justify-between h-16 lg:h-20">
         <Link to="/" className="flex items-center gap-2 group">
           <div className="w-10 h-10 rounded-xl bg-primary-700 flex items-center justify-center text-white font-display font-semibold text-lg transition-colors group-hover:bg-primary-800">
