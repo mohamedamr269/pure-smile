@@ -467,7 +467,7 @@ export default function AppointmentSelfService() {
                               <button
                                 key={s.start}
                                 onClick={() => setChosen(s.start)}
-                                className={`py-2.5 px-3 rounded-lg text-sm font-medium border-2 transition-all duration-200 ${
+                                className={`py-2.5 px-3 rounded-lg text-sm font-medium border-2 transition-colors duration-200 ${
                                   chosen === s.start
                                     ? 'border-primary-500 bg-primary-500 text-white'
                                     : 'border-neutral-200 text-neutral-700 hover:border-primary-200 hover:bg-neutral-50'

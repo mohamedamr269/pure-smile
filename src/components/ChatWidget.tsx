@@ -8,7 +8,6 @@ import {
   Calendar,
   Stethoscope,
   Clock,
-  Sparkles,
   MessageCircle,
   Phone,
   Copy,
@@ -67,7 +66,7 @@ const quickReplies = [
 // Shared shape for the chat entry options (issue #135): both actions keep
 // the same layout and keyboard-focus ring; color tokens differ per action.
 const ENTRY_OPTION_BASE_CLASS =
-  'flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition-all duration-200 text-left shadow-sm w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400';
+  'flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors duration-150 text-start shadow-sm w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400';
 
 const botResponses: Record<string, string> = {
   booking: "I'd be happy to help you book an appointment! You can reserve a slot right here on our booking page. Just tap the button below to get started.",
@@ -128,6 +127,9 @@ export default function ChatWidget() {
   const recentTypedVoiceMessagesRef = useRef<Array<{ text: string; timestamp: number }>>([]);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const chatPanelRef = useRef<HTMLDivElement>(null);
+  const launcherRef = useRef<HTMLButtonElement>(null);
+  const messageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -423,12 +425,30 @@ export default function ChatWidget() {
     void sendChatMessage('text', route.text);
   };
 
-  const closeChat = () => {
+  const closeChat = useCallback(() => {
     if (voiceConversationRef.current || voiceStartAbortRef.current || voiceStatus !== 'idle') {
       void endVoiceConversation();
     }
     setIsOpen(false);
-  };
+    requestAnimationFrame(() => launcherRef.current?.focus());
+  }, [voiceStatus]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const frame = requestAnimationFrame(() => messageInputRef.current?.focus({ preventScroll: true }));
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') closeChat();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isOpen, closeChat]);
+
+  useEffect(() => {
+    chatPanelRef.current?.toggleAttribute('inert', !isOpen);
+  }, [isOpen]);
 
   const handleQuickReply = (action: string) => {
     void sendChatMessage('text', quickReplies.find((reply) => reply.action === action)?.label ?? action);
@@ -520,17 +540,17 @@ export default function ChatWidget() {
   return (
     <>
       {/* Floating Button */}
-      <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end gap-3">
+      <div className="fixed bottom-6 end-6 z-50 flex flex-col items-end gap-3">
         {showNotification && !isOpen && (
-          <div className="bg-white rounded-2xl shadow-xl border border-neutral-100 p-4 max-w-[240px] animate-slide-in-right relative">
+          <div className="bg-white rounded-2xl shadow-lg shadow-neutral-900/10 border border-neutral-200 p-4 max-w-[240px] relative">
             <button
               onClick={() => setShowNotification(false)}
-              className="absolute -top-2 -right-2 w-6 h-6 rounded-full bg-neutral-200 hover:bg-neutral-300 flex items-center justify-center transition-colors"
+              className="absolute -top-2 end-0 w-6 h-6 rounded-full bg-neutral-200 hover:bg-neutral-300 flex items-center justify-center transition-colors"
             >
               <X className="w-3.5 h-3.5 text-neutral-600" />
             </button>
             <div className="flex items-center gap-2 mb-1">
-              <Sparkles className="w-4 h-4 text-primary-500" />
+              <MessageCircle className="w-4 h-4 text-neutral-500" />
               <span className="font-semibold text-sm text-neutral-900">{isArabic ? 'مساعد العيادة' : 'Clinic Assistant'}</span>
             </div>
             <p className="text-xs text-neutral-500 leading-relaxed">
@@ -540,9 +560,12 @@ export default function ChatWidget() {
         )}
 
         <button
-          onClick={() => setIsOpen(!isOpen)}
-          className="relative w-16 h-16 rounded-full bg-gradient-to-br from-primary-500 to-primary-700 flex items-center justify-center shadow-2xl shadow-primary-600/30 hover:scale-105 transition-all duration-300 group"
+          ref={launcherRef}
+          onClick={() => isOpen ? closeChat() : setIsOpen(true)}
+          className="relative w-14 h-14 rounded-full bg-primary-700 flex items-center justify-center shadow-lg shadow-neutral-900/15 hover:bg-primary-800 transition-colors duration-150 active:scale-95 group"
           aria-label={isArabic ? 'افتح مساعد بيور سمايل' : 'Open Pure Smile chat assistant'}
+          aria-expanded={isOpen}
+          aria-controls="public-chat-panel"
         >
           {/* Launcher artwork: the clinic's supplied Pure Smile icon asset.
               Used only here — never as the site logo. */}
@@ -552,39 +575,42 @@ export default function ChatWidget() {
             <img
               src="/pure-smile-chatbot-icon.jpeg"
               alt=""
-              className="w-14 h-14 rounded-full object-cover group-hover:scale-105 transition-transform"
+              className="w-full h-full rounded-full object-cover"
             />
-          )}
-
-          {/* Pulsing ring */}
-          {!isOpen && (
-            <span className="absolute inset-0 rounded-full bg-primary-500 animate-ping opacity-20" />
           )}
 
           {/* Unread badge */}
           {unreadCount > 0 && !isOpen && (
-            <span className="absolute -top-1 -right-1 w-5 h-5 bg-red-500 rounded-full text-white text-xs font-bold flex items-center justify-center border-2 border-white">
+            <span className="absolute -top-1 end-0 w-5 h-5 bg-red-600 rounded-full text-white text-xs font-medium flex items-center justify-center border-2 border-white tabular-nums">
               {unreadCount}
             </span>
           )}
 
           {/* Online indicator */}
           {!isOpen && (
-            <span className="absolute bottom-1 right-1 w-3.5 h-3.5 bg-accent-400 rounded-full border-2 border-white" />
+            <span className="absolute bottom-1 end-1 w-3 h-3 bg-accent-600 rounded-full border-2 border-white" />
           )}
         </button>
       </div>
 
       {/* Chat Window */}
-      {isOpen && (
-        <div className="fixed bottom-24 right-4 sm:right-6 z-50 w-[calc(100vw-2rem)] sm:w-[400px] h-[600px] max-h-[calc(100vh-7rem)] bg-white rounded-3xl shadow-2xl border border-neutral-100 flex flex-col overflow-hidden animate-fade-in-up">
+        <div
+          id="public-chat-panel"
+          ref={chatPanelRef}
+          data-open={isOpen}
+          aria-hidden={!isOpen}
+          className="chat-panel fixed bottom-24 end-4 sm:end-6 z-50 w-[min(400px,calc(100vw-2rem))] h-[min(600px,calc(100dvh-7rem))] max-h-[calc(100vh-7rem)] bg-white rounded-2xl shadow-xl shadow-neutral-900/15 border border-neutral-200 flex flex-col overflow-hidden"
+          role="dialog"
+          aria-modal="false"
+          aria-label={isArabic ? 'محادثة مساعد العيادة' : 'Clinic assistant chat'}
+        >
           {/* Header */}
-          <div className="bg-gradient-to-r from-primary-600 to-primary-700 px-5 py-4 flex items-center gap-3 flex-shrink-0">
+          <div className="bg-primary-700 px-5 py-4 flex items-center gap-3 flex-shrink-0">
             <div className="relative">
-              <div className="w-11 h-11 rounded-full bg-white/20 flex items-center justify-center backdrop-blur-sm">
+              <div className="w-11 h-11 rounded-full bg-white/15 flex items-center justify-center">
                 <MessageCircle className="w-5 h-5 text-white" strokeWidth={1.8} />
               </div>
-              <span className="absolute bottom-0 right-0 w-3 h-3 bg-accent-400 rounded-full border-2 border-primary-700" />
+              <span className="absolute bottom-0 end-0 w-3 h-3 bg-accent-400 rounded-full border-2 border-primary-700" />
             </div>
             <div className="flex-1">
               <h3 className="font-display font-bold text-white text-base">{isArabic ? 'مساعد العيادة' : 'Clinic Assistant'}</h3>
@@ -608,7 +634,7 @@ export default function ChatWidget() {
                 <div className="w-8 h-8 rounded-full bg-primary-100 flex items-center justify-center flex-shrink-0">
                   <MessageCircle className="w-4 h-4 text-primary-600" strokeWidth={1.8} />
                 </div>
-                <div className="bg-white rounded-2xl rounded-bl-md px-4 py-3 shadow-sm border border-neutral-100">
+                <div className="chat-bubble-agent bg-white rounded-2xl px-4 py-3 border border-neutral-200">
                   <div className="flex gap-1">
                     <span className="w-2 h-2 bg-neutral-300 rounded-full animate-bounce" style={{ animationDelay: '0s' }} />
                     <span className="w-2 h-2 bg-neutral-300 rounded-full animate-bounce" style={{ animationDelay: '0.15s' }} />
@@ -696,7 +722,7 @@ export default function ChatWidget() {
                     key={qr.action}
                     onClick={() => handleQuickReply(qr.action)}
                     disabled={typing}
-                    className="flex items-center gap-2 px-4 py-2.5 bg-white border border-primary-100 rounded-xl text-sm font-medium text-primary-700 hover:bg-primary-50 hover:border-primary-300 transition-all duration-200 text-left shadow-sm"
+                    className="flex items-center gap-2 px-4 py-2.5 bg-white border border-neutral-200 rounded-xl text-sm font-medium text-primary-700 hover:bg-primary-50 hover:border-primary-300 transition-colors duration-150 text-start"
                   >
                     <qr.icon className="w-4 h-4 text-primary-500" />
                     {qr.label}
@@ -713,10 +739,10 @@ export default function ChatWidget() {
             <div className="px-4 py-3 bg-red-50 border-t border-red-100 flex items-center gap-3">
               <div className="flex items-center gap-2 flex-1">
                 <span className="w-3 h-3 bg-red-500 rounded-full animate-pulse" />
-                <span className="text-sm font-medium text-red-700">Recording... {formatTime(recordingTime)}</span>
+                <span className="text-sm font-medium text-red-700">{isArabic ? 'جارٍ التسجيل' : 'Recording'} · {formatTime(recordingTime)}</span>
               </div>
-              <button onClick={stopRecording} className="px-4 py-1.5 bg-red-500 text-white text-sm font-semibold rounded-lg hover:bg-red-600 transition-colors">
-                Stop & Send
+              <button onClick={stopRecording} className="px-4 py-1.5 bg-red-600 text-white text-sm font-medium rounded-lg hover:bg-red-700 transition-colors">
+                {isArabic ? 'إيقاف وإرسال' : 'Stop and send'}
               </button>
             </div>
           )}
@@ -736,7 +762,7 @@ export default function ChatWidget() {
                   <button
                     onClick={() => fileInputRef.current?.click()}
                     disabled={typing || voiceStatus === 'connecting'}
-                    className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
+                    className="w-9 h-9 rounded-lg flex items-center justify-center text-neutral-500 hover:text-primary-700 hover:bg-primary-50 transition-colors duration-150 flex-shrink-0"
                     aria-label={isArabic ? 'رفع صورة' : 'Upload image'}
                   >
                     <ImagePlus className="w-5 h-5" />
@@ -744,7 +770,7 @@ export default function ChatWidget() {
                   <button
                     onClick={startRecording}
                     disabled={typing || voiceStatus === 'connecting'}
-                    className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
+                    className="w-9 h-9 rounded-lg flex items-center justify-center text-neutral-500 hover:text-primary-700 hover:bg-primary-50 transition-colors duration-150 flex-shrink-0"
                     aria-label={isArabic ? 'تسجيل رسالة صوتية' : 'Record voice message'}
                   >
                     <Mic className="w-5 h-5" />
@@ -755,7 +781,7 @@ export default function ChatWidget() {
                 <button
                   type="button"
                   onClick={() => { void startVoiceConversation(); }}
-                  className="w-9 h-9 rounded-full flex items-center justify-center text-primary-600 hover:bg-primary-50 transition-all flex-shrink-0"
+                  className="w-9 h-9 rounded-lg flex items-center justify-center text-primary-700 hover:bg-primary-50 transition-colors duration-150 flex-shrink-0"
                   aria-label={entryCopy.voiceCall}
                   title={entryCopy.voiceCall}
                 >
@@ -763,6 +789,7 @@ export default function ChatWidget() {
                 </button>
               )}
               <input
+                ref={messageInputRef}
                 type="text"
                 maxLength={MAX_TEXT_LENGTH}
                 value={input}
@@ -770,20 +797,19 @@ export default function ChatWidget() {
                 onKeyDown={(e) => e.key === 'Enter' && sendTextMessage()}
                 disabled={typing || voiceStatus === 'connecting'}
                 placeholder={isArabic ? 'اكتب رسالة…' : 'Type a message...'}
-                className="flex-1 px-3 py-2 text-sm rounded-full bg-neutral-100 border-0 focus:outline-none focus:ring-2 focus:ring-primary-300 transition-all"
+                className="flex-1 min-w-0 px-3 py-2 text-sm rounded-lg bg-neutral-100 border border-transparent focus:outline-none focus:ring-2 focus:ring-primary-500 transition-colors duration-150"
               />
               <button
                 onClick={sendTextMessage}
                 disabled={!input.trim() || typing || voiceStatus === 'connecting'}
-                className="w-9 h-9 rounded-full bg-primary-600 text-white flex items-center justify-center hover:bg-primary-700 transition-all flex-shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
-                aria-label="Send message"
+                className="w-10 h-10 rounded-lg bg-primary-700 text-white flex items-center justify-center hover:bg-primary-800 transition-colors duration-150 active:scale-95 flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                aria-label={isArabic ? 'إرسال الرسالة' : 'Send message'}
               >
                 <Send className="w-4 h-4" />
               </button>
             </div>
           )}
         </div>
-      )}
     </>
   );
 }
@@ -813,7 +839,7 @@ function MessageBubble({ message, isArabic }: { message: Message; isArabic: bool
   };
 
   return (
-    <div className={`flex items-end gap-2 ${isUser ? 'flex-row-reverse' : ''}`}>
+    <div className={`flex items-end gap-2 ${isUser ? 'justify-end' : 'justify-start'}`}>
       {/* Avatar */}
       {!isUser && (
         <div className="w-8 h-8 rounded-full bg-primary-100 flex items-center justify-center flex-shrink-0">
@@ -827,8 +853,8 @@ function MessageBubble({ message, isArabic }: { message: Message; isArabic: bool
             dir="auto"
             className={`px-4 py-2.5 text-sm leading-relaxed shadow-sm ${
               isUser
-                ? 'bg-primary-600 text-white rounded-2xl rounded-br-md'
-                : 'bg-white text-neutral-700 rounded-2xl rounded-bl-md border border-neutral-100'
+                ? 'chat-bubble-user bg-primary-700 text-white rounded-2xl'
+                : 'chat-bubble-agent bg-white text-neutral-700 rounded-2xl border border-neutral-200'
             }`}
           >
             {message.text}
@@ -836,7 +862,7 @@ function MessageBubble({ message, isArabic }: { message: Message; isArabic: bool
         )}
 
         {message.type === 'booking' && (
-          <div className="rounded-2xl rounded-bl-md border border-primary-100 bg-white p-4 shadow-sm" aria-label={isArabic ? 'بطاقة رقم الحجز' : 'Booking reference card'}>
+          <div className="chat-bubble-agent rounded-2xl border border-neutral-200 bg-white p-4" aria-label={isArabic ? 'بطاقة رقم الحجز' : 'Booking reference card'}>
             <p className="mb-2 text-xs font-medium text-neutral-500">{isArabic ? 'رقم الحجز' : 'Booking ID'}</p>
             <p dir="ltr" className="select-all font-mono text-lg font-bold tracking-wider text-neutral-900">{message.text}</p>
             <button
@@ -860,7 +886,7 @@ function MessageBubble({ message, isArabic }: { message: Message; isArabic: bool
         )}
 
         {message.type === 'image' && (
-          <div className={`rounded-2xl overflow-hidden shadow-sm border border-neutral-100 ${isUser ? 'rounded-br-md' : 'rounded-bl-md'}`}>
+          <div className={`overflow-hidden rounded-2xl border border-neutral-200 ${isUser ? 'chat-bubble-user' : 'chat-bubble-agent'}`}>
             <img src={message.text} alt="Uploaded" className="max-w-full max-h-48 object-cover" />
           </div>
         )}
@@ -869,15 +895,15 @@ function MessageBubble({ message, isArabic }: { message: Message; isArabic: bool
           <div
             className={`flex items-center gap-2 px-4 py-3 shadow-sm ${
               isUser
-                ? 'bg-primary-600 text-white rounded-2xl rounded-br-md'
-                : 'bg-white text-neutral-700 rounded-2xl rounded-bl-md border border-neutral-100'
+                ? 'chat-bubble-user bg-primary-700 text-white rounded-2xl'
+                : 'chat-bubble-agent bg-white text-neutral-700 rounded-2xl border border-neutral-200'
             }`}
           >
             <button onClick={togglePlay} className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center flex-shrink-0">
               {playing ? (
                 <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" /></svg>
               ) : (
-                <svg className="w-4 h-4 ml-0.5" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z" /></svg>
+                <svg className="w-4 h-4 ms-0.5" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z" /></svg>
               )}
             </button>
             <div className="flex items-center gap-0.5 flex-1">
@@ -919,7 +945,7 @@ function MessageBubble({ message, isArabic }: { message: Message; isArabic: bool
           </div>
         )}
 
-        <span className={`text-[10px] text-neutral-400 mt-1 block ${isUser ? 'text-right' : ''}`}>
+        <span className={`text-xs text-neutral-500 mt-1 block ${isUser ? 'text-end' : 'text-start'}`}>
           {new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
         </span>
       </div>

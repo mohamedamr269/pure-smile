@@ -14,7 +14,7 @@ type Props = {
 
 export default function PageHero({ title, subtitle, crumbs }: Props) {
   return (
-    <section className="pt-28 lg:pt-36 pb-12 lg:pb-16 bg-gradient-to-br from-primary-50 via-white to-accent-50">
+    <section className="pt-28 lg:pt-36 pb-12 lg:pb-16 bg-neutral-50">
       <div className="container-page">
         <nav className="flex items-center gap-2 text-sm mb-5">
           {crumbs.map((crumb, i) => (
