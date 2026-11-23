@@ -229,7 +229,7 @@ describe('appointment-webhook handler (Node 22, mocked HTTP)', () => {
     assert.equal(fetchImpl.calls.length, 1, 'only the lookup happened');
   });
 
-  test('deposit-pending appointment delivers payment snapshot and an anytime-before-approval cancellation link', async () => {
+  test('deposit-pending appointment directs payment instructions to the retry-safe notification queue', async () => {
     const pending = {
       ...APPOINTMENT,
       status: 'pending',
@@ -248,15 +248,8 @@ describe('appointment-webhook handler (Node 22, mocked HTTP)', () => {
     const [call] = webhookCalls(fetchImpl);
     const event = JSON.parse(call.init.body);
     assert.equal(event.status, 'pending');
-    assert.deepEqual(event.deposit, {
-      payment_state: 'awaiting_payment',
-      amount_egp: 175,
-      due_at: pending.deposit_due_at,
-      payment_method: 'InstaPay',
-      payment_account: 'pure-smile@example',
-      instructions_ar: 'حوّل العربون ثم احتفظ بالإيصال.',
-      instructions_en: 'Send the deposit and keep the receipt.',
-    });
+    assert.equal(event.payment_instructions_delivery, 'notification_queue');
+    assert.equal(event.deposit, undefined, 'payment instructions must not be sent twice via appointment.created');
     assert.equal(event.self_service.cancel_until, 'anytime before deposit approval (Africa/Cairo)');
   });
 

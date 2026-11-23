@@ -236,6 +236,103 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
     assert.equal(rpcCalls(fetchImpl, 'report_appointment_notification').length, 0);
   });
 
+  test('deposit events use stable queue identity and expose only their approved message fields', async () => {
+    const depositEvents = [
+      ['deposit_payment_instructions', 'awaiting_payment'],
+      ['deposit_payment_reminder', 'awaiting_payment'],
+      ['deposit_review_request', 'awaiting_payment'],
+      ['deposit_approved', 'approved'],
+      ['deposit_rejected', 'rejected'],
+      ['deposit_expired', 'expired'],
+    ].map(([type, paymentState], index) => ({
+      ...CLAIM_ITEM,
+      id: `a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c${String(index).padStart(2, '0')}`,
+      appointment_id: `b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5${String(index).padStart(3, '0')}`,
+      type,
+      deposit_payment_state: paymentState,
+      booking_reference: 'QVFTDJWJ',
+      deposit_amount_egp: 175,
+      deposit_due_at: '2026-11-22T12:00:00Z',
+      payment_method_name: 'InstaPay',
+      payment_method_account: 'clinic@example.test',
+      payment_instructions_ar: 'تعليمات الدفع',
+      payment_instructions_en: 'Payment instructions',
+      doctor: { slug: 'dr-example', name_en: 'Dr Example', name_ar: 'د. مثال' },
+      internal_review_reason: 'must never be returned',
+    }));
+    const statuses = depositEvents.map((item) => ({
+      id: item.appointment_id,
+      status: item.type === 'deposit_approved' ? 'confirmed'
+        : ['deposit_rejected', 'deposit_expired'].includes(item.type) ? 'cancelled' : 'pending',
+      deposit_payment_state: item.deposit_payment_state,
+    }));
+    const fetchImpl = mockFetch(claimRoutes({ claimItems: depositEvents, statuses }));
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const response = await boundaryRequest(handler, { op: 'claim' });
+    const { items } = await response.json();
+
+    assert.equal(items.length, depositEvents.length);
+    assert.deepEqual(items.map((item) => item.delivery_id), depositEvents.map((item) => item.id));
+    assert.deepEqual(items.map((item) => item.event), [
+      'appointment.deposit_payment_instructions', 'appointment.deposit_payment_reminder',
+      'appointment.deposit_review_requested', 'appointment.deposit_approved',
+      'appointment.deposit_rejected', 'appointment.deposit_expired',
+    ]);
+    assert.deepEqual(items[0], {
+      notification_id: depositEvents[0].id,
+      delivery_id: depositEvents[0].id,
+      event: 'appointment.deposit_payment_instructions',
+      booking_reference: 'QVFTDJWJ',
+      patient: { name: CLAIM_ITEM.patient_name, phone: CLAIM_ITEM.appointment_phone },
+      deposit: {
+        amount_egp: 175,
+        due_at: '2026-11-22T12:00:00Z',
+        payment_method: 'InstaPay',
+        payment_account: 'clinic@example.test',
+        instructions_ar: 'تعليمات الدفع',
+        instructions_en: 'Payment instructions',
+      },
+    });
+    assert.deepEqual(items[2], {
+      notification_id: depositEvents[2].id,
+      delivery_id: depositEvents[2].id,
+      event: 'appointment.deposit_review_requested',
+      booking_reference: 'QVFTDJWJ',
+      patient_name: CLAIM_ITEM.patient_name,
+      doctor: { slug: 'dr-example', name_en: 'Dr Example', name_ar: 'د. مثال' },
+      deposit_amount_egp: 175,
+      deadline: '2026-11-22T12:00:00Z',
+    });
+    assert.ok(items.every((item) => !JSON.stringify(item).includes('internal_review_reason')));
+    assert.equal(items[2].patient, undefined, 'payment group payload does not contain patient phone');
+  });
+
+  test('deposit instructions, reminder, and review request are withheld after payment leaves awaiting state', async () => {
+    for (const type of ['deposit_payment_instructions', 'deposit_payment_reminder', 'deposit_review_request']) {
+      const event = { ...CLAIM_ITEM, type, deposit_payment_state: 'awaiting_payment' };
+      const fetchImpl = mockFetch(claimRoutes({
+        claimItems: [event],
+        statuses: [{ id: APPOINTMENT_ID, status: 'confirmed', deposit_payment_state: 'approved' }],
+      }));
+      const handler = makeHandler({ env: ENV, fetchImpl });
+      const response = await boundaryRequest(handler, { op: 'claim' });
+      assert.deepEqual((await response.json()).items, [], `${type} should be suppressed after approval`);
+      assert.equal(rpcCalls(fetchImpl, 'report_appointment_notification')[0].body.p_ok, false);
+    }
+  });
+
+  test('the ordinary pre-visit reminder is suppressed while a deposit or disruption is unresolved', async () => {
+    for (const paymentState of ['awaiting_payment', 'paused_for_disruption']) {
+      const fetchImpl = mockFetch(claimRoutes({
+        statuses: [{ id: APPOINTMENT_ID, status: 'pending', deposit_payment_state: paymentState }],
+      }));
+      const handler = makeHandler({ env: ENV, fetchImpl });
+      const response = await boundaryRequest(handler, { op: 'claim' });
+      assert.deepEqual((await response.json()).items, [], `ordinary reminder suppressed for ${paymentState}`);
+      assert.equal(rpcCalls(fetchImpl, 'report_appointment_notification')[0].body.p_ok, false);
+    }
+  });
+
   test('claim re-check: multiple claims across appointments each get their own status', async () => {
     const second = 'c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f';
     const fetchImpl = mockFetch(claimRoutes({

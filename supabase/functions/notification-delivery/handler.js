@@ -218,9 +218,18 @@ export function makeHandler(deps = {}) {
    * owes no messages at all, a completed visit only its feedback request.
    * Dropped rows are reported back as failures so a held lease is released.
    */
-  const isEligible = (item, status, disruptionCycleId) => {
-    if (item.type === 'reminder') return status === 'pending' || status === 'confirmed';
+  const isEligible = (item, status, disruptionCycleId, depositPaymentState) => {
+    if (item.type === 'reminder') {
+      return (status === 'pending' || status === 'confirmed')
+        && !['awaiting_payment', 'paused_for_disruption'].includes(depositPaymentState);
+    }
     if (item.type === 'feedback_request') return status === 'completed';
+    if (['deposit_payment_instructions', 'deposit_payment_reminder', 'deposit_review_request'].includes(item.type)) {
+      return status === 'pending' && depositPaymentState === 'awaiting_payment';
+    }
+    if (item.type === 'deposit_approved') return depositPaymentState === 'approved';
+    if (item.type === 'deposit_rejected') return depositPaymentState === 'rejected';
+    if (item.type === 'deposit_expired') return depositPaymentState === 'expired';
     if (item.type === 'schedule_disruption') {
       return status === 'reschedule_required'
         && typeof item.disruption_cycle_id === 'string'
@@ -238,7 +247,7 @@ export function makeHandler(deps = {}) {
     const ids = [...new Set(items.map((i) => i.appointment_id))];
     const query = new URLSearchParams({
       id: `in.(${ids.map((id) => `"${id}"`).join(',')})`,
-      select: 'id,status,disruption_cycle_id',
+      select: 'id,status,disruption_cycle_id,deposit_payment_state',
     });
     const response = await fetchImpl(
       `${env.SUPABASE_URL}/rest/v1/appointments?${query}`,
@@ -282,7 +291,9 @@ export function makeHandler(deps = {}) {
     const deliverable = [];
     for (const item of items) {
       const appointment = statuses.get(item.appointment_id);
-      if (isEligible(item, appointment?.status, appointment?.disruption_cycle_id)) {
+      if (isEligible(
+        item, appointment?.status, appointment?.disruption_cycle_id, appointment?.deposit_payment_state,
+      )) {
         if (item.type === 'schedule_disruption' || item.type === 'schedule_disruption_correction') {
           const common = {
             notification_id: item.id,
@@ -335,6 +346,45 @@ export function makeHandler(deps = {}) {
               ...common,
               event: 'appointment.disruption_cleared',
               patient_message: item.patient_message,
+            });
+          }
+        } else if (item.type.startsWith('deposit_')) {
+          const common = {
+            notification_id: item.id,
+            delivery_id: item.id,
+            booking_reference: item.booking_reference,
+          };
+          if (item.type === 'deposit_review_request') {
+            deliverable.push({
+              ...common,
+              event: 'appointment.deposit_review_requested',
+              patient_name: item.patient_name,
+              doctor: item.doctor,
+              deposit_amount_egp: item.deposit_amount_egp,
+              deadline: item.deposit_due_at,
+            });
+          } else if (item.type === 'deposit_payment_instructions'
+              || item.type === 'deposit_payment_reminder') {
+            deliverable.push({
+              ...common,
+              event: item.type === 'deposit_payment_instructions'
+                ? 'appointment.deposit_payment_instructions' : 'appointment.deposit_payment_reminder',
+              patient: { name: item.patient_name, phone: item.appointment_phone },
+              deposit: {
+                amount_egp: item.deposit_amount_egp,
+                due_at: item.deposit_due_at,
+                payment_method: item.payment_method_name,
+                payment_account: item.payment_method_account,
+                instructions_ar: item.payment_instructions_ar,
+                instructions_en: item.payment_instructions_en,
+              },
+            });
+          } else {
+            deliverable.push({
+              ...common,
+              event: `appointment.${item.type}`,
+              patient: { name: item.patient_name, phone: item.appointment_phone },
+              deposit_amount_egp: item.deposit_amount_egp,
             });
           }
         } else {

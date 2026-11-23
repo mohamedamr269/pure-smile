@@ -609,9 +609,12 @@ and settled decisions below; the glossary holds the complete term list.
   dependency-injected core run under Deno in production and under Node 22
   in unit tests).
 - `supabase/functions/notification-delivery/` â€” the worker-facing
-  notification delivery boundary (issue #35): claim/report only, worker
-  token auth, eligibility re-check; `handler.js` shared core, `index.ts` the
-  Deno entry.
+  notification delivery boundary (issues #35, #211 and #221): claim/report
+  only, worker-token auth, eligibility re-check, deposit payment/reminder/
+  review/outcome events, and stable at-least-once delivery IDs. Supabase Cron
+  expires unpaid deposit bookings using database time; n8n remains the
+  clinic-owned sender. `handler.js` is the shared core and `index.ts` the Deno
+  entry.
 - `supabase/functions/public-clinic-api/` â€” the public clinic API
   (issues #64 and #122–#126, ADR-0006 and ADR-0009): versioned `/v1`
   routes over doctors, services,
