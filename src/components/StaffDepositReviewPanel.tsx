@@ -20,9 +20,24 @@ type DepositReviewItem = {
   deposit_payment_state: 'awaiting_payment';
   deposit_amount_egp: number;
   deposit_due_at: string;
+  deposit_payment_cycle_id: string;
 };
 
 type Props = { onReviewed: () => void };
+type DepositReconciliationItem = {
+  appointment_id: string;
+  booking_reference: string;
+  patient_name: string;
+  patient_phone: string;
+  old_doctor: string;
+  new_doctor: string;
+  collected_before_egp: number;
+  applied_credit_egp: number;
+  unapplied_credit_egp: number;
+  additional_due_egp: number;
+  state: 'manual_settlement';
+  created_at: string;
+};
 
 const money = (amount: number, language: 'ar' | 'en') => new Intl.NumberFormat(
   language === 'ar' ? 'ar-EG' : 'en-EG',
@@ -33,6 +48,7 @@ export default function StaffDepositReviewPanel({ onReviewed }: Props) {
   const { language } = useLanguage();
   const english = language === 'en';
   const [items, setItems] = useState<DepositReviewItem[]>([]);
+  const [reconciliations, setReconciliations] = useState<DepositReconciliationItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyReference, setBusyReference] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -46,13 +62,19 @@ export default function StaffDepositReviewPanel({ onReviewed }: Props) {
     }
     setLoading(true);
     setError(null);
-    const { data, error: rpcError } = await supabase.rpc('staff_deposit_review_queue', { p_limit: 50 });
+    const [reviews, credits] = await Promise.all([
+      supabase.rpc('staff_deposit_review_queue', { p_limit: 50 }),
+      supabase.rpc('staff_deposit_reconciliation_queue', { p_limit: 50 }),
+    ]);
+    const { data, error: rpcError } = reviews;
     if (rpcError || data?.ok !== true) {
       setItems([]);
       setError(bilingual(language, 'تعذر تحميل طلبات مراجعة العربون.', 'Could not load deposit reviews.'));
     } else {
       setItems(Array.isArray(data.items) ? data.items as DepositReviewItem[] : []);
     }
+    if (credits.error || credits.data?.ok !== true) setReconciliations([]);
+    else setReconciliations(Array.isArray(credits.data.items) ? credits.data.items as DepositReconciliationItem[] : []);
     setLoading(false);
   }, [language]);
 
@@ -73,6 +95,7 @@ export default function StaffDepositReviewPanel({ onReviewed }: Props) {
       p_decision: decision,
       p_channel: 'staff',
       p_actor_identity: null,
+      p_deposit_payment_cycle_id: item.deposit_payment_cycle_id,
     });
     if (rpcError || !data || data.ok !== true) {
       const code = data?.code;
@@ -82,8 +105,10 @@ export default function StaffDepositReviewPanel({ onReviewed }: Props) {
           ? bilingual(language, 'سبق تسجيل قرار مختلف لهذا العربون.', 'A different decision was already recorded for this deposit.')
           : code === 'paused_for_disruption'
             ? bilingual(language, 'مراجعة الدفع متوقفة حتى يختار المريض موعدًا بديلًا.', 'Payment review is paused until the patient chooses a replacement appointment.')
+            : code === 'stale_payment_cycle'
+              ? bilingual(language, 'تغيّر عرض العربون لهذا الحجز. حدّث القائمة واستخدم طلب المراجعة الأحدث.', 'The deposit quote changed for this booking. Refresh and use the latest review request.')
             : bilingual(language, 'تعذر تسجيل القرار. حدّث القائمة وحاول مرة أخرى.', 'Could not record the decision. Refresh the queue and try again.'));
-      if (code === 'expired' || code === 'conflicting_decision') {
+      if (code === 'expired' || code === 'conflicting_decision' || code === 'stale_payment_cycle') {
         await load();
         onReviewed();
       }
@@ -151,6 +176,22 @@ export default function StaffDepositReviewPanel({ onReviewed }: Props) {
             );
           })}
         </ul>
+      )}
+
+      {reconciliations.length > 0 && (
+        <div className="space-y-2" data-testid="deposit-manual-reconciliation-queue">
+          <h6 className="text-sm font-semibold text-neutral-800">{bilingual(language, 'أرصدة تحتاج تسوية يدوية', 'Credits requiring manual settlement')}</h6>
+          <ul className="grid gap-2">
+            {reconciliations.map((item) => (
+              <li key={`${item.appointment_id}-${item.created_at}`} className="rounded-lg border border-neutral-200 bg-white p-3 text-xs grid gap-1 sm:grid-cols-2">
+                <p><span className="text-neutral-500">{bilingual(language, 'رقم الحجز', 'Booking ID')}: </span><code dir="ltr">{item.booking_reference}</code> · {item.patient_name}</p>
+                <p><span className="text-neutral-500">{bilingual(language, 'الرصيد الزائد', 'Unapplied credit')}: </span><strong>{money(item.unapplied_credit_egp, language)}</strong></p>
+                <p><span className="text-neutral-500">{bilingual(language, 'الطبيب البديل', 'Replacement doctor')}: </span>{item.new_doctor}</p>
+                <a className="text-primary-700 hover:underline" dir="ltr" href={`tel:${item.patient_phone.replace(/[^+\d]/g, '')}`}>{item.patient_phone}</a>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
     </section>
   );

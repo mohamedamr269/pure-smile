@@ -418,6 +418,11 @@ export type SelfServiceInfo = {
     local_time: string;
     total_price_egp?: number | null;
     deposit_payment_state?: string;
+    deposit_payment_cycle_id?: string | null;
+    deposit_paused_due_at?: string | null;
+    deposit_total_required_egp?: number | null;
+    deposit_credit_applied_egp?: number | null;
+    deposit_unapplied_credit_egp?: number | null;
     deposit_amount_egp?: number | null;
     deposit_due_at?: string | null;
     payment_method_name?: string | null;
@@ -458,6 +463,38 @@ export async function selfServiceReschedule(
   if (error || !data) return { ok: false, code: 'unavailable' };
   if (data.ok) await dispatchAppointmentChangeWebhook({ token });
   return { ok: Boolean(data.ok), code: data.code ?? null };
+}
+
+export async function selfServiceAcceptDisruptedReplacement(
+  token: string,
+  doctor: string,
+  start: string,
+  acceptedTotalPriceEgp: number,
+  acceptedDepositEgp: number,
+): Promise<{
+  ok: boolean;
+  code: string | null;
+  total_price_egp?: number;
+  total_deposit_egp?: number;
+  deposit_amount_egp?: number;
+}> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('self_service_accept_disrupted_replacement', {
+    p_token: token,
+    p_doctor: doctor,
+    p_start: start,
+    p_accepted_total_price_egp: acceptedTotalPriceEgp,
+    p_accepted_deposit_egp: acceptedDepositEgp,
+  });
+  if (error || !data) return { ok: false, code: 'unavailable' };
+  if (data.ok) await dispatchAppointmentChangeWebhook({ token });
+  return {
+    ok: Boolean(data.ok),
+    code: data.code ?? null,
+    total_price_egp: data.total_price_egp,
+    total_deposit_egp: data.deposit_total_required_egp,
+    deposit_amount_egp: data.deposit_amount_egp,
+  };
 }
 
 // --- Staff panel helpers ---------------------------------------------------

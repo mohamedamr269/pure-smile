@@ -38,3 +38,21 @@ linked to the appointment. The appointment-row lock, terminal payment state,
 and unique partial index make retries idempotent. Rejected or expired deposits
 create no revenue entry. Any refund remains a staff-managed correction or
 separate finance operation; deposit review never triggers an automatic refund.
+
+## Addendum: deposits carried through schedule disruptions (issue #222)
+
+When a disruption interrupts an unpaid deposit appointment, the payment
+deadline pauses and the original payment-cycle id becomes stale. The patient
+must choose an available doctor for the same services, review the server's
+current price/deposit quote, and explicitly accept it. Acceptance creates a
+new payment cycle and a one-hour deadline when an amount remains due. A review
+callback must include the exact cycle id it reviewed, so late replies cannot
+approve the new quote.
+
+Collected deposits remain held funds across replacement quotes. The current
+quote records how much existing credit applies and any excess that requires
+manual settlement; a replacement never creates a second income entry for the
+same collected money. New approved payments are recorded once per payment
+cycle. The ledger remains the record of funds actually received, while the
+quote/reconciliation snapshots explain their allocation; no automatic refund
+or transfer is performed.

@@ -1717,11 +1717,12 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [booking_reference, decision, reviewer_identity]
+              required: [booking_reference, decision, reviewer_identity, deposit_payment_cycle_id]
               properties:
                 booking_reference: { type: string, pattern: '^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$' }
                 decision: { type: string, enum: [approved, rejected] }
                 reviewer_identity: { type: string, minLength: 1, maxLength: 160, description: Verified identity supplied by the trusted n8n sender allowlist boundary. }
+                deposit_payment_cycle_id: { type: string, format: uuid, description: Current payment quote cycle ID from the deposit_review_requested notification; old-cycle callbacks are rejected. }
       responses:
         '200':
           description: Decision committed, including an idempotent replay of the same terminal decision.
@@ -1729,7 +1730,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [ok, outcome, replayed, booking_reference, appointment_status, deposit_payment_state, deposit_amount_egp]
+                required: [ok, outcome, replayed, booking_reference, appointment_status, deposit_payment_state, deposit_payment_cycle_id, deposit_amount_egp]
                 properties:
                   ok: { const: true }
                   code: { type: 'null' }
@@ -1738,6 +1739,7 @@ paths:
                   booking_reference: { type: string }
                   appointment_status: { type: string, enum: [confirmed, cancelled] }
                   deposit_payment_state: { type: string, enum: [approved, rejected] }
+                  deposit_payment_cycle_id: { type: string, format: uuid }
                   deposit_amount_egp: { type: number, minimum: 0 }
                   finance_entry_id: { type: string, format: uuid }
         '400': { description: Invalid request fields., content: { application/json: { schema: { $ref: '#/components/schemas/StaffApiError' } } } }

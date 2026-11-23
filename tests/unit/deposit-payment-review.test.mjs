@@ -9,6 +9,7 @@ const ENV = {
   SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key',
   DEPOSIT_PAYMENT_REVIEW_SECRET: 'test-deposit-review-secret-0123456789abcdef',
 };
+const PAYMENT_CYCLE_ID = '11111111-1111-4111-8111-111111111111';
 
 const request = (body, headers = {}) => new Request('https://edge.test/deposit-payment-review', {
   method: 'POST',
@@ -34,16 +35,16 @@ test('deposit payment review forwards only the allowlisted decision through the 
     env: ENV,
     fetchImpl: async (url, init) => {
       calls.push({ url, init });
-      return Response.json({ ok: true, code: null, outcome: 'approved', replayed: false, booking_reference: 'ABCD2345' });
+    return Response.json({ ok: true, code: null, outcome: 'approved', replayed: false, booking_reference: 'ABCD2345', deposit_payment_cycle_id: PAYMENT_CYCLE_ID });
     },
   });
   const response = await handler(request(
-    { booking_reference: 'ABCD2345', decision: 'approved', reviewer_identity: '+201000000000' },
+    { booking_reference: 'ABCD2345', decision: 'approved', reviewer_identity: '+201000000000', deposit_payment_cycle_id: PAYMENT_CYCLE_ID },
     { 'x-deposit-review-secret': ENV.DEPOSIT_PAYMENT_REVIEW_SECRET },
   ));
 
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { ok: true, code: null, outcome: 'approved', replayed: false, booking_reference: 'ABCD2345' });
+  assert.deepEqual(await response.json(), { ok: true, code: null, outcome: 'approved', replayed: false, booking_reference: 'ABCD2345', deposit_payment_cycle_id: PAYMENT_CYCLE_ID });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, `${ENV.SUPABASE_URL}/rest/v1/rpc/review_appointment_deposit`);
   assert.equal(calls[0].init.headers.apikey, ENV.SUPABASE_SERVICE_ROLE_KEY);
@@ -52,6 +53,7 @@ test('deposit payment review forwards only the allowlisted decision through the 
     p_decision: 'approved',
     p_channel: 'n8n',
     p_actor_identity: '+201000000000',
+    p_deposit_payment_cycle_id: PAYMENT_CYCLE_ID,
   });
 });
 
@@ -63,7 +65,9 @@ test('deposit payment review rejects unknown fields, malformed references, and i
     [{ booking_reference: 'ABCD2345', decision: 'approved', reviewer_identity: 'staff', admin: true }, 'unknown_field'],
     [{ booking_reference: 'bad', decision: 'approved', reviewer_identity: 'staff' }, 'invalid_booking_reference'],
     [{ booking_reference: 'ABCD2345', decision: 'pending', reviewer_identity: 'staff' }, 'invalid_decision'],
-    [{ booking_reference: 'ABCD2345', decision: 'rejected', reviewer_identity: '  ' }, 'invalid_reviewer_identity'],
+    [{ booking_reference: 'ABCD2345', decision: 'rejected', reviewer_identity: '  ', deposit_payment_cycle_id: PAYMENT_CYCLE_ID }, 'invalid_reviewer_identity'],
+    [{ booking_reference: 'ABCD2345', decision: 'approved', reviewer_identity: 'staff' }, 'payment_cycle_required'],
+    [{ booking_reference: 'ABCD2345', decision: 'approved', reviewer_identity: 'staff', deposit_payment_cycle_id: 'bad' }, 'payment_cycle_required'],
   ];
   for (const [body, code] of invalid) {
     const response = await handler(request(body, headers));
@@ -77,7 +81,7 @@ test('deposit payment review returns safe conflict and unavailable outcomes from
   let verdict = { ok: false, code: 'conflicting_decision', outcome: 'conflict' };
   const handler = makeHandler({ env: ENV, fetchImpl: async () => Response.json(verdict) });
   const req = request(
-    { booking_reference: 'ABCD2345', decision: 'rejected', reviewer_identity: 'pay-staff-1' },
+    { booking_reference: 'ABCD2345', decision: 'rejected', reviewer_identity: 'pay-staff-1', deposit_payment_cycle_id: PAYMENT_CYCLE_ID },
     { 'x-deposit-review-secret': ENV.DEPOSIT_PAYMENT_REVIEW_SECRET },
   );
 
@@ -87,7 +91,7 @@ test('deposit payment review returns safe conflict and unavailable outcomes from
 
   verdict = { ok: false, code: 'not_found' };
   response = await handler(request(
-    { booking_reference: 'ABCD2345', decision: 'approved', reviewer_identity: 'pay-staff-1' },
+    { booking_reference: 'ABCD2345', decision: 'approved', reviewer_identity: 'pay-staff-1', deposit_payment_cycle_id: PAYMENT_CYCLE_ID },
     { 'x-deposit-review-secret': ENV.DEPOSIT_PAYMENT_REVIEW_SECRET },
   ));
   assert.equal(response.status, 404);
@@ -101,7 +105,7 @@ test('deposit payment review refuses a missing backend secret and reports upstre
 
   const unavailable = makeHandler({ env: ENV, fetchImpl: async () => { throw new Error('private upstream details'); } });
   response = await unavailable(request(
-    { booking_reference: 'ABCD2345', decision: 'approved', reviewer_identity: 'pay-staff-1' },
+    { booking_reference: 'ABCD2345', decision: 'approved', reviewer_identity: 'pay-staff-1', deposit_payment_cycle_id: PAYMENT_CYCLE_ID },
     { 'x-deposit-review-secret': ENV.DEPOSIT_PAYMENT_REVIEW_SECRET },
   ));
   assert.equal(response.status, 503);

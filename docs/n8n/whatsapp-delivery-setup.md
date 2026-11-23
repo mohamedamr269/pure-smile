@@ -191,6 +191,25 @@ Never point the workflow at real patients during setup:
    unreported claims are auto-recovered by the RPC's 10-minute lease and
    nothing retries to a real patient beyond the attempt budget.
 
+### Deposit review callbacks and schedule replacements (#222)
+
+For `deposit_review_request`, pass the event's `deposit_payment_cycle_id`
+unchanged to the `deposit-payment-review` callback along with the booking
+reference, decision, and authenticated payment-staff identity. The callback
+requires this UUID and rejects callbacks from an earlier payment cycle with
+`409 stale_payment_cycle`; do not look up or substitute a newer cycle when
+processing an old WhatsApp reply. This prevents a delayed approval from
+confirming a replacement quote the staff member did not review.
+
+When a schedule disruption pauses an unpaid deposit, the patient chooses a
+replacement doctor for the same services through the secure self-service URL.
+The server rechecks availability and current prices, then requires acceptance
+of the replacement total and deposit before changing the appointment. The
+accepted quote gets a new payment-cycle id and a fresh one-hour deadline.
+Previously approved deposits remain clinic-held credit: the database applies
+them to the new deposit and requests only any shortfall. Any excess remains a
+manual settlement; no automatic refund or appointment move occurs.
+
 ## Troubleshooting
 
 | Symptom | Meaning |

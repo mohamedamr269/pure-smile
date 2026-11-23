@@ -4,7 +4,8 @@
 
 export const MAX_BODY_BYTES = 8192;
 export const BOOKING_REFERENCE_PATTERN = /^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$/;
-const ALLOWED_FIELDS = new Set(['booking_reference', 'decision', 'reviewer_identity']);
+export const PAYMENT_CYCLE_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ALLOWED_FIELDS = new Set(['booking_reference', 'decision', 'reviewer_identity', 'deposit_payment_cycle_id']);
 const DECISIONS = new Set(['approved', 'rejected']);
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
@@ -49,10 +50,12 @@ const outcomeStatus = (code) => ({
   not_found: 404,
   forbidden: 403,
   conflicting_decision: 409,
+  stale_payment_cycle: 409,
   expired: 409,
   paused_for_disruption: 409,
   not_reviewable: 409,
   invalid_booking_reference: 400,
+  payment_cycle_required: 400,
   invalid_decision: 400,
   invalid_reviewer_identity: 400,
 }[code] ?? null);
@@ -99,6 +102,10 @@ export function makeHandler(deps = {}) {
     if (typeof body.decision !== 'string' || !DECISIONS.has(body.decision)) {
       return errorJson('invalid_decision', 400);
     }
+    if (typeof body.deposit_payment_cycle_id !== 'string'
+        || !PAYMENT_CYCLE_PATTERN.test(body.deposit_payment_cycle_id)) {
+      return errorJson('payment_cycle_required', 400);
+    }
     if (typeof body.reviewer_identity !== 'string'
         || body.reviewer_identity.length > 160
         || body.reviewer_identity.trim().length === 0
@@ -122,6 +129,7 @@ export function makeHandler(deps = {}) {
             p_decision: body.decision,
             p_channel: 'n8n',
             p_actor_identity: body.reviewer_identity,
+            p_deposit_payment_cycle_id: body.deposit_payment_cycle_id,
           }),
         },
       );
@@ -149,6 +157,7 @@ export function makeHandler(deps = {}) {
       booking_reference: verdict.booking_reference,
       appointment_status: verdict.appointment_status,
       deposit_payment_state: verdict.deposit_payment_state,
+      deposit_payment_cycle_id: verdict.deposit_payment_cycle_id,
       deposit_amount_egp: verdict.deposit_amount_egp,
       ...(verdict.finance_entry_id ? { finance_entry_id: verdict.finance_entry_id } : {}),
     });

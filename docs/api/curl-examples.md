@@ -1381,7 +1381,7 @@ free-form patient value.
 curl -sS "$BASE/v1/deposit-payment-review" -X POST \
   -H "Content-Type: application/json" \
   -H "x-deposit-review-secret: $DEPOSIT_PAYMENT_REVIEW_SECRET" \
-  -d '{"booking_reference":"ABCD2345","decision":"approved","reviewer_identity":"payment-staff-1"}'
+  -d '{"booking_reference":"ABCD2345","decision":"approved","reviewer_identity":"payment-staff-1","deposit_payment_cycle_id":"11111111-1111-4111-8111-111111111111"}'
 ```
 
 Use `decision: "rejected"` to reject the deposit and cancel/release the
