@@ -689,7 +689,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
         import('react-dom/client'),
         appServer.ssrLoadModule('/src/lib/language.tsx'),
       ]);
-      const checkPanel = async ({ path, session, testId }) => {
+      const checkPanel = async ({ path, session, testId, chartTestId }) => {
         assert.ifError((await appSupabase.supabase.auth.setSession({
           access_token: session.access_token,
           refresh_token: session.refresh_token,
@@ -705,6 +705,13 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
           }
         };
         await waitFor(() => browser.window.document.querySelector(`[data-testid="${testId}"]`), `${testId} panel`);
+        if (chartTestId) {
+          await waitFor(() => browser.window.document.querySelector(`[data-testid="${chartTestId}"]`), `${chartTestId} chart`);
+          const chart = browser.window.document.querySelector(`[data-testid="${chartTestId}"]`);
+          const categories = [...chart.querySelectorAll('svg g[role="group"]')]
+            .map((group) => group.getAttribute('aria-label')?.split(' — ')[0]);
+          assert.deepEqual(categories, ['1', '2', '3', '4', '5']);
+        }
         const last7 = [...browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] button')]
           .find((button) => button.textContent.includes('Last 7 days'));
         assert.ok(last7, `${testId} exposes the Last 7 days preset`);
@@ -730,6 +737,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
         path: '/src/components/StaffFeedbackDashboard.tsx',
         session: receptionSession,
         testId: 'feedback-dashboard-panel',
+        chartTestId: 'feedback-chart-rating-distribution',
       });
     } finally {
       if (root) root.unmount();

@@ -296,7 +296,7 @@ export default function StaffReceptionDashboard() {
                               {d.total} · {statusLabel('confirmed', language)} {d.confirmed} · {statusLabel('completed', language)} {d.completed}
                             </span>
                           </div>
-                          <div className="h-3 rounded bg-neutral-100 overflow-hidden flex" role="img" aria-label={bilingual(language, `إجمالي ${d.total} موعد`, `${d.total} appointments total`)}>
+                          <div className="h-3 rounded bg-neutral-100 overflow-hidden flex" role="img" aria-label={bilingual(language, `الإجمالي ${d.total}، مؤكدة ${d.confirmed}، مكتملة ${d.completed}، حالات أخرى ${Math.max(0, d.total - d.confirmed - d.completed)}`, `${d.total} appointments total: ${d.confirmed} confirmed, ${d.completed} completed, ${Math.max(0, d.total - d.confirmed - d.completed)} other statuses`)}>
                             <div className="h-full bg-emerald-500" style={{ width: `${Math.round((d.confirmed / maxDoctor) * 100)}%` }} />
                             <div className="h-full bg-violet-500" style={{ width: `${Math.round((d.completed / maxDoctor) * 100)}%` }} />
                             <div className="h-full bg-neutral-400" style={{ width: `${Math.round((Math.max(0, d.total - d.confirmed - d.completed) / maxDoctor) * 100)}%` }} />

@@ -115,6 +115,19 @@ const dashboard = async (filters = {}) => {
   return data;
 };
 
+const ratingDistribution = async (filters = {}) => {
+  const { data, error } = await staff.rpc('feedback_rating_distribution', {
+    p_date_from: filters.from ?? null,
+    p_date_to: filters.to ?? null,
+    p_service: filters.service ?? null,
+    p_doctor: filters.doctor ?? null,
+    p_rating: filters.rating ?? null,
+    p_label: filters.label ?? null,
+  });
+  assert.ifError(error);
+  return data;
+};
+
 describeHelper('staff feedback dashboard surface (issue #164, isolated Supabase)', () => {
   before(async () => {
     service = createClient(STACK_URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
@@ -242,6 +255,34 @@ describeHelper('staff feedback dashboard surface (issue #164, isolated Supabase)
     assert.equal(data.code, 'forbidden');
   });
 
+  test('rating distribution is aggregate-only, complete, filtered, and staff-gated', async () => {
+    const { data: anonymousData, error: anonymousError } = await anon.rpc('feedback_rating_distribution', {});
+    assert.ok(anonymousError || anonymousData?.ok === false, 'anonymous users cannot read rating aggregates');
+
+    const { data: plainData, error: plainError } = await plainUser.rpc('feedback_rating_distribution', {});
+    assert.ifError(plainError, 'authenticated callers receive a staff-gate verdict');
+    assert.equal(plainData.ok, false);
+    assert.equal(plainData.code, 'forbidden');
+
+    const allRatings = await ratingDistribution();
+    assert.deepEqual(allRatings.rating_distribution, [
+      { rating: 1, count: 1 },
+      { rating: 2, count: 1 },
+      { rating: 3, count: 1 },
+      { rating: 4, count: 1 },
+      { rating: 5, count: 1 },
+    ]);
+
+    const serviceA = await ratingDistribution({ service: SEED.serviceA });
+    assert.deepEqual(serviceA.rating_distribution, [
+      { rating: 1, count: 0 },
+      { rating: 2, count: 0 },
+      { rating: 3, count: 1 },
+      { rating: 4, count: 1 },
+      { rating: 5, count: 1 },
+    ]);
+  });
+
   test('overview metrics compute from the seeded submissions and analysis', async () => {
     const view = await dashboard();
     assert.equal(view.ok, true);
@@ -250,6 +291,13 @@ describeHelper('staff feedback dashboard surface (issue #164, isolated Supabase)
     assert.equal(view.overview.analyzed, 4);
     assert.equal(view.overview.satisfaction_rate, 0.25);
     assert.equal(view.overview.contact_request_rate, 0.4);
+    assert.deepEqual((await ratingDistribution()).rating_distribution, [
+      { rating: 1, count: 1 },
+      { rating: 2, count: 1 },
+      { rating: 3, count: 1 },
+      { rating: 4, count: 1 },
+      { rating: 5, count: 1 },
+    ]);
   });
 
   test('per-doctor and per-service breakdowns carry distributions and top categories', async () => {

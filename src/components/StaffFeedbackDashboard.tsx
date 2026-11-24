@@ -282,6 +282,23 @@ export default function StaffFeedbackDashboard() {
                   </article>
                 ))}
               </div>
+              <figure className="border border-neutral-200 rounded-xl p-4" data-testid="feedback-chart-rating-distribution">
+                <figcaption className="font-semibold text-sm mb-3">
+                  {bilingual(language, 'توزيع التقييمات من 1 إلى 5', 'Rating distribution from 1 to 5')}
+                </figcaption>
+                <BarChart
+                  categories={report.overview.rating_distribution.map((item) => String(item.rating))}
+                  series={[{
+                    key: 'rating-count',
+                    label: bilingual(language, 'عدد التقييمات', 'Submissions'),
+                    color: COLOR_RATING,
+                    values: report.overview.rating_distribution.map((item) => item.count),
+                  }]}
+                  formatValue={(value) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { maximumFractionDigits: 0 }).format(value)}
+                  tableCaption={bilingual(language, 'القيم الدقيقة - توزيع التقييمات', 'Exact values - rating distribution')}
+                  ariaLabel={bilingual(language, 'توزيع عدد التقييمات لكل درجة من 1 إلى 5', 'Feedback counts for each rating from 1 to 5')}
+                />
+              </figure>
               {trendRows.length > 0 && (
                 <figure className="border border-neutral-200 rounded-xl p-4" data-testid="feedback-chart-trend">
                   <figcaption className="font-semibold text-sm mb-3">
@@ -334,7 +351,7 @@ export default function StaffFeedbackDashboard() {
                           </span>
                           <span className="text-neutral-600">
                             {bilingual(language, 'التقييمات', 'Submissions')} {d.submissions} ·
-                            {bilingual(language, 'المتوسط', 'Average')} {d.average_rating ?? bilingual(language, 'لا يوجد', 'None')}
+                            {bilingual(language, 'المتوسط من 5', 'Average out of 5')} {d.average_rating == null ? bilingual(language, 'لا يوجد', 'None') : `${d.average_rating}/5`}
                           </span>
                         </div>
                         <p className="mt-2 text-neutral-600">
@@ -384,7 +401,7 @@ export default function StaffFeedbackDashboard() {
                           </span>
                           <span className="text-neutral-600">
                             {bilingual(language, 'التقييمات', 'Submissions')} {s.submissions} ·
-                            {bilingual(language, 'المتوسط', 'Average')} {s.average_rating ?? bilingual(language, 'لا يوجد', 'None')}
+                            {bilingual(language, 'المتوسط من 5', 'Average out of 5')} {s.average_rating == null ? bilingual(language, 'لا يوجد', 'None') : `${s.average_rating}/5`}
                           </span>
                         </div>
                         <p className="mt-2 text-neutral-600">

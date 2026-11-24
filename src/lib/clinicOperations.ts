@@ -15,12 +15,40 @@ export async function fetchFeedbackDashboard(
 ): Promise<{ ok: true; value: import('./feedbackDashboard').FeedbackDashboard } | { ok: false; code: string }> {
   const empty: { ok: false; code: string } = { ok: false, code: 'unavailable' };
   if (!supabase) return empty;
-  const { data, error } = await supabase.rpc('feedback_dashboard', feedbackDashboardArgs(filters));
+  const args = feedbackDashboardArgs(filters);
+  const [dashboard, ratingDistribution] = await Promise.all([
+    supabase.rpc('feedback_dashboard', args),
+    supabase.rpc('feedback_rating_distribution', args),
+  ]);
+  const { data, error } = dashboard;
+  const { data: distributionData, error: distributionError } = ratingDistribution;
   if (error || !data) return { ...empty, code: error?.code ?? 'unavailable' };
+  if (distributionError || !distributionData) return { ...empty, code: distributionError?.code ?? 'unavailable' };
   const result = data as import('./feedbackDashboard').FeedbackDashboard;
-  return result.ok
-    ? { ok: true, value: result }
-    : { ok: false, code: result.code ?? 'unavailable' };
+  const distribution = distributionData as {
+    ok: boolean;
+    code: string | null;
+    date_range?: { from: string; to: string };
+    rating_distribution: { rating: 1 | 2 | 3 | 4 | 5; count: number }[];
+  };
+  if (!distribution.ok || !distribution.rating_distribution) {
+    return { ok: false, code: distribution.code ?? 'unavailable' };
+  }
+  if (!result.ok) return { ok: false, code: result.code ?? 'unavailable' };
+  if (
+    !distribution.date_range ||
+    distribution.date_range.from !== result.date_range.from ||
+    distribution.date_range.to !== result.date_range.to
+  ) {
+    return { ok: false, code: 'inconsistent_analytics_range' };
+  }
+  return {
+    ok: true,
+    value: {
+      ...result,
+      overview: { ...result.overview, rating_distribution: distribution.rating_distribution },
+    },
+  };
 }
 
 /**
