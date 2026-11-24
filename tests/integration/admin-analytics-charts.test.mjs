@@ -28,6 +28,8 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
+import React from 'react';
+import { JSDOM } from 'jsdom';
 import { createServer as createViteServer } from 'vite';
 
 const URL = process.env.SUPABASE_TEST_URL;
@@ -61,6 +63,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
   let appClinicOperations;
   let appExport;
   let appSupabase;
+  let appAnalyticsDashboard;
   const originalViteSupabaseEnv = {
     url: process.env.VITE_SUPABASE_URL,
     anonKey: process.env.VITE_SUPABASE_ANON_KEY,
@@ -196,6 +199,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     });
     appClinicOperations = await appServer.ssrLoadModule('/src/lib/clinicOperations.ts');
     appExport = await appServer.ssrLoadModule('/src/lib/clinicAnalyticsExport.ts');
+    appAnalyticsDashboard = await appServer.ssrLoadModule('/src/lib/analyticsDashboard.ts');
 
     service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
     anon = createClient(URL, ANON_KEY, { auth: { persistSession: false } });
@@ -633,6 +637,108 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     const arRows = appExport.clinicAnalyticsExportRows(report, 'ar');
     assert.ok(arRows.some((row) => String(row[0]).includes('قيمة الحجوزات المحفوظة') && String(row[0]).includes('ليست إيراداً')));
     assert.ok(arRows.some((row) => row[0] === 'الإيرادات المسجلة' && Number(row[1]) === 700));
+  });
+
+  test('analytics date presets feed the isolated administrator, reception, and feedback aggregate seams', async () => {
+    const range = appAnalyticsDashboard.analyticsDateRange('today', new Date());
+    const adminSession = (await admin.auth.getSession()).data.session;
+    assert.ok(adminSession);
+    assert.ifError((await appSupabase.supabase.auth.setSession({
+      access_token: adminSession.access_token,
+      refresh_token: adminSession.refresh_token,
+    })).error);
+
+    const adminReport = await appClinicOperations.fetchClinicAnalytics({ ...range, doctor: '', service: '', status: '' });
+    const adminKpis = await appClinicOperations.fetchClinicKpis({ ...range, doctor: '', service: '', status: '' });
+    assert.equal(adminReport.ok, true);
+    assert.equal(adminKpis.ok, true);
+    assert.deepEqual(adminReport.value.date_range, { from: range.fromDate, to: range.toDate });
+
+    const receptionSession = (await reception.auth.getSession()).data.session;
+    assert.ok(receptionSession);
+    assert.ifError((await appSupabase.supabase.auth.setSession({
+      access_token: receptionSession.access_token,
+      refresh_token: receptionSession.refresh_token,
+    })).error);
+    const receptionReport = await appClinicOperations.fetchReceptionDashboard({
+      ...range, doctor: '', service: '', status: '',
+    });
+    const feedbackReport = await appClinicOperations.fetchFeedbackDashboard({
+      ...range, doctor: '', service: '', rating: '', label: '',
+    });
+    assert.equal(receptionReport.ok, true);
+    assert.equal(feedbackReport.ok, true);
+    assert.deepEqual(receptionReport.value.date_range, { from: range.fromDate, to: range.toDate });
+    assert.deepEqual(feedbackReport.value.date_range, { from: range.fromDate, to: range.toDate });
+    assert.equal(feedbackReport.value.overview.average_rating === null || feedbackReport.value.overview.average_rating <= 5, true);
+
+    const browser = new JSDOM('<!doctype html><html lang="en"><body><div id="root"></div></body></html>', {
+      url: 'http://localhost/staff',
+      pretendToBeVisual: true,
+    });
+    browser.window.localStorage.setItem('clinic-language', 'en');
+    const savedGlobals = new Map();
+    const globalNames = ['window', 'document', 'navigator', 'localStorage', 'sessionStorage', 'HTMLElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLButtonElement', 'HTMLAnchorElement', 'Node', 'Element', 'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'MutationObserver', 'screen', 'Image'];
+    for (const key of globalNames) {
+      savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+      Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: browser.window[key] });
+    }
+    let root;
+    try {
+      const [{ createRoot }, languageModule] = await Promise.all([
+        import('react-dom/client'),
+        appServer.ssrLoadModule('/src/lib/language.tsx'),
+      ]);
+      const checkPanel = async ({ path, session, testId }) => {
+        assert.ifError((await appSupabase.supabase.auth.setSession({
+          access_token: session.access_token,
+          refresh_token: session.refresh_token,
+        })).error);
+        const component = await appServer.ssrLoadModule(path);
+        root = createRoot(browser.window.document.getElementById('root'));
+        root.render(React.createElement(languageModule.LanguageProvider, null, React.createElement(component.default)));
+        const waitFor = async (predicate, label) => {
+          const deadline = Date.now() + 10000;
+          while (!predicate()) {
+            if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+        };
+        await waitFor(() => browser.window.document.querySelector(`[data-testid="${testId}"]`), `${testId} panel`);
+        const last7 = [...browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] button')]
+          .find((button) => button.textContent.includes('Last 7 days'));
+        assert.ok(last7, `${testId} exposes the Last 7 days preset`);
+        last7.click();
+        await waitFor(() => browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[0]?.value === appAnalyticsDashboard.analyticsDateRange('last7').fromDate, `${testId} date preset`);
+        assert.equal(browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[1].value, appAnalyticsDashboard.analyticsDateRange('last7').toDate);
+        root.unmount();
+        root = null;
+        browser.window.document.getElementById('root').replaceChildren();
+      };
+
+      await checkPanel({
+        path: '/src/components/AdminAnalyticsPanel.tsx',
+        session: adminSession,
+        testId: 'admin-analytics-panel',
+      });
+      await checkPanel({
+        path: '/src/components/StaffReceptionDashboard.tsx',
+        session: receptionSession,
+        testId: 'reception-dashboard-panel',
+      });
+      await checkPanel({
+        path: '/src/components/StaffFeedbackDashboard.tsx',
+        session: receptionSession,
+        testId: 'feedback-dashboard-panel',
+      });
+    } finally {
+      if (root) root.unmount();
+      browser.window.close();
+      for (const [key, descriptor] of savedGlobals) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else delete globalThis[key];
+      }
+    }
   });
 });
 

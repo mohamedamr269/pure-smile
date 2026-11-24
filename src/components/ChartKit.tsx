@@ -13,6 +13,7 @@
 
 import { useState } from 'react';
 import { bilingual, useLanguage } from '../lib/language-context';
+import { analyticsAxisTicks } from '../lib/analyticsDashboard';
 
 export type ChartSeries = {
   key: string;
@@ -153,6 +154,11 @@ function scaleMax(series: ChartSeries[]): number {
   return top > max ? top : top + magnitude;
 }
 
+function axisTicks(yMax: number, series: ChartSeries[]): number[] {
+  const integerCounts = series.length > 0 && series.every((item) => item.values.every(Number.isInteger));
+  return analyticsAxisTicks(yMax, integerCounts);
+}
+
 // One shared default formatter (bilingual number style) for every chart.
 function defaultFormat(language: 'ar' | 'en'): ValueFormat {
   return (value: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { maximumFractionDigits: 2 }).format(value);
@@ -208,7 +214,7 @@ export function BarChart({
           />
         )}
         <svg viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} className="block h-auto w-full" role="img" aria-label={ariaLabel}>
-          {[0, yMax / 2, yMax].map((tick) => {
+          {axisTicks(yMax, series).map((tick) => {
             const y = PLOT.top + plotH * (1 - tick / yMax);
             return (
               <g key={tick}>
@@ -310,7 +316,7 @@ export function LineChart({
           />
         )}
         <svg viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} className="block h-auto w-full" role="img" aria-label={ariaLabel}>
-          {[0, yMax / 2, yMax].map((tick) => {
+          {axisTicks(yMax, series).map((tick) => {
             const y = PLOT.top + plotH * (1 - tick / yMax);
             return (
               <g key={tick}>

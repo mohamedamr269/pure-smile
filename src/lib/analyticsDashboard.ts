@@ -1,0 +1,71 @@
+export type AnalyticsDatePreset = 'today' | 'last7' | 'last30' | 'thisMonth' | 'custom';
+
+const cairoDay = (date: Date): string => new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+}).format(date);
+
+const shiftDay = (day: string, amount: number): string => {
+  const date = new Date(`${day}T12:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() + amount);
+  return date.toISOString().slice(0, 10);
+};
+
+export function analyticsDateRange(
+  preset: AnalyticsDatePreset,
+  now = new Date(),
+  customFrom = '',
+  customTo = '',
+): { fromDate: string; toDate: string } {
+  if (preset === 'custom') return { fromDate: customFrom, toDate: customTo };
+  const today = cairoDay(now);
+  if (preset === 'today') return { fromDate: today, toDate: today };
+  if (preset === 'last7') return { fromDate: shiftDay(today, -6), toDate: today };
+  if (preset === 'last30') return { fromDate: shiftDay(today, -29), toDate: today };
+  return { fromDate: `${today.slice(0, 7)}-01`, toDate: today };
+}
+
+export function analyticsAxisTicks(max: number, integerValues: boolean): number[] {
+  const safeMax = Math.max(1, max);
+  const middle = integerValues ? Math.ceil(safeMax / 2) : safeMax / 2;
+  return [...new Set([0, middle, safeMax])];
+}
+
+function validDay(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+/** Fill missing dates with zeros so equally spaced chart points represent actual consecutive Cairo days. */
+export function completeDailySeries<T extends Record<string, string | number>>(
+  rows: T[],
+  fromDate: string,
+  toDate: string,
+  dateKey: keyof T,
+): T[] {
+  if (!validDay(fromDate) || !validDay(toDate) || fromDate > toDate) return [];
+  const byDay = new Map(rows.map((row) => [String(row[dateKey]), row]));
+  const template = rows[0];
+  const result: T[] = [];
+  for (let day = fromDate, count = 0; day <= toDate && count < 3700; day = shiftDay(day, 1), count += 1) {
+    const existing = byDay.get(day);
+    if (existing) {
+      result.push(existing);
+      continue;
+    }
+    if (!template) continue;
+    const empty = Object.fromEntries(Object.entries(template).map(([key, value]) => [
+      key,
+      key === dateKey ? day : typeof value === 'number' ? 0 : '',
+    ])) as T;
+    result.push(empty);
+  }
+  return result;
+}
+
+export function localizedCairoDate(value: string, language: 'ar' | 'en'): string {
+  if (!validDay(value)) return value;
+  return new Intl.DateTimeFormat(language === 'ar' ? 'ar-EG' : 'en-GB', {
+    timeZone: 'Africa/Cairo', day: 'numeric', month: 'short', year: 'numeric',
+  }).format(new Date(`${value}T12:00:00.000Z`));
+}
