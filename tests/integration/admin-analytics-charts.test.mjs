@@ -1,4 +1,4 @@
-// Integration tests for issue #87: interactive administrator analytics charts.
+// Integration tests for issue #234: staff and administrator analytics dashboards.
 //
 // Coverage exercised against the isolated Supabase stack through the exact
 // application bindings the pages use (Vite SSR-loaded src/lib modules):
@@ -28,6 +28,8 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
+import React from 'react';
+import { JSDOM } from 'jsdom';
 import { createServer as createViteServer } from 'vite';
 
 const URL = process.env.SUPABASE_TEST_URL;
@@ -51,7 +53,7 @@ const tested = Boolean(URL && SERVICE_KEY && ANON_KEY) && loopback;
 // command never exits zero on an unconfigured stack.
 const describeHelper = tested ? describe : describe.skip;
 
-describeHelper('interactive administrator analytics charts (issue #87) on isolated Supabase', () => {
+describeHelper('staff and administrator analytics dashboards (issue #234) on isolated Supabase', () => {
   let service;
   let anon;
   let admin;
@@ -61,6 +63,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
   let appClinicOperations;
   let appExport;
   let appSupabase;
+  let appAnalyticsDashboard;
   const originalViteSupabaseEnv = {
     url: process.env.VITE_SUPABASE_URL,
     anonKey: process.env.VITE_SUPABASE_ANON_KEY,
@@ -110,7 +113,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
   const snapshotState = async () => {
     const [svc] = await Promise.all([
       service.from('services')
-        .select('slug, duration_minutes, buffer_minutes, price_egp')
+        .select('slug, duration_minutes, buffer_minutes, price_egp, deposit_percentage')
         .eq('slug', SERVICE)
         .maybeSingle(),
     ]);
@@ -178,6 +181,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
           duration_minutes: original.duration_minutes ?? null,
           buffer_minutes: original.buffer_minutes ?? null,
           price_egp: original.price_egp ?? null,
+          deposit_percentage: original.deposit_percentage ?? null,
         })
         .eq('slug', original.slug);
       assert.ifError(upd.error);
@@ -196,6 +200,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     });
     appClinicOperations = await appServer.ssrLoadModule('/src/lib/clinicOperations.ts');
     appExport = await appServer.ssrLoadModule('/src/lib/clinicAnalyticsExport.ts');
+    appAnalyticsDashboard = await appServer.ssrLoadModule('/src/lib/analyticsDashboard.ts');
 
     service = createClient(URL, SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
     anon = createClient(URL, ANON_KEY, { auth: { persistSession: false } });
@@ -207,7 +212,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     assert.ok(firstServiceRow, `${SERVICE} must exist on the fixture stack`);
 
     const secondPick = await service.from('services')
-      .select('slug, duration_minutes, buffer_minutes, price_egp')
+      .select('slug, duration_minutes, buffer_minutes, price_egp, deposit_percentage')
       .eq('is_active', true)
       .not('duration_minutes', 'is', null)
       .not('buffer_minutes', 'is', null)
@@ -259,12 +264,12 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     // Fixture service values (explicit duration AND buffer) and explicit saved
     // prices; catalog edits later in the run prove the snapshot immutability.
     const serviceRows = [
-      { slug: SERVICE, duration_minutes: 30, buffer_minutes: 10, price_egp: EXPECTED.servicePrice },
+      { slug: SERVICE, duration_minutes: 30, buffer_minutes: 10, price_egp: EXPECTED.servicePrice, deposit_percentage: 0 },
     ];
-    if (SECOND) serviceRows.push({ slug: SECOND, duration_minutes: 20, buffer_minutes: 10, price_egp: EXPECTED.secondPrice });
+    if (SECOND) serviceRows.push({ slug: SECOND, duration_minutes: 20, buffer_minutes: 10, price_egp: EXPECTED.secondPrice, deposit_percentage: 0 });
     for (const row of serviceRows) {
       const upd = await service.from('services')
-        .update({ duration_minutes: row.duration_minutes, buffer_minutes: row.buffer_minutes, price_egp: row.price_egp })
+        .update({ duration_minutes: row.duration_minutes, buffer_minutes: row.buffer_minutes, price_egp: row.price_egp, deposit_percentage: row.deposit_percentage })
         .eq('slug', row.slug);
       assert.ifError(upd.error);
       const clear = await service.from('doctor_services')
@@ -351,7 +356,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
         p_total_price_egp: total,
       });
       assert.ifError(booked.error);
-      assert.equal(booked.data.ok, true);
+      assert.equal(booked.data.ok, true, `fixture booking failed for ${day}: ${JSON.stringify(booked.data)}`);
       assert.equal(Number(booked.data.total_price_egp), total);
       bookedAppointments.push({ id: booked.data.id, reference: booked.data.booking_reference, day, services, total, phone });
     }
@@ -476,6 +481,37 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     assert.equal(otherDoctor.value.summary.total_appointments, 0);
     assert.deepEqual(otherDoctor.value.charts.daily_volume, []);
     assert.deepEqual(otherDoctor.value.charts.booked_value_daily, []);
+  });
+
+  test('period comparison uses equal adjacent ranges and the same server filters', async () => {
+    const fromDate = bookedAppointments[0].day;
+    const toDate = bookedAppointments[1].day;
+    const previous = appAnalyticsDashboard.previousEquivalentDateRange(fromDate, toDate);
+    assert.ok(previous);
+    const filters = { doctor: DOCTOR, service: SERVICE, status: '' };
+    const currentReport = await load({ fromDate, toDate, ...filters });
+    const previousReport = await load({ fromDate: previous.fromDate, toDate: previous.toDate, ...filters });
+    assert.equal(currentReport.ok, true);
+    assert.equal(previousReport.ok, true);
+
+    const comparison = await appClinicOperations.fetchClinicAnalyticsPeriodComparison({
+      fromDate, toDate, previousFromDate: previous.fromDate, previousToDate: previous.toDate, ...filters,
+    });
+    assert.equal(comparison.ok, true, `comparison must succeed, got ${comparison.code ?? ''}`);
+    assert.deepEqual(comparison.value.current_range, { from: fromDate, to: toDate });
+    assert.deepEqual(comparison.value.previous_range, { from: previous.fromDate, to: previous.toDate });
+    assert.equal(comparison.value.current.appointments, currentReport.value.summary.total_appointments);
+    assert.equal(comparison.value.previous.appointments, previousReport.value.summary.total_appointments);
+    assert.equal(Number(comparison.value.current.booked_value), Number(currentReport.value.booked_value.total_booked));
+    assert.equal(Number(comparison.value.current.recorded_revenue), Number(currentReport.value.finance.total_revenue));
+
+    const refused = await reception.rpc('admin_analytics_period_comparison', {
+      p_from_date: fromDate, p_to_date: toDate,
+      p_previous_from_date: previous.fromDate, p_previous_to_date: previous.toDate,
+      p_doctor: DOCTOR, p_service: SERVICE, p_status: null,
+    });
+    assert.ifError(refused.error);
+    assert.deepEqual(refused.data, { ok: false, code: 'forbidden' });
   });
 
   test('booked value comes from saved snapshots and resists catalog edits', async () => {
@@ -634,11 +670,204 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     assert.ok(arRows.some((row) => String(row[0]).includes('قيمة الحجوزات المحفوظة') && String(row[0]).includes('ليست إيراداً')));
     assert.ok(arRows.some((row) => row[0] === 'الإيرادات المسجلة' && Number(row[1]) === 700));
   });
+
+  test('analytics date presets feed the isolated administrator, reception, and feedback aggregate seams', async () => {
+    const range = appAnalyticsDashboard.analyticsDateRange('today', new Date());
+    const adminSession = (await admin.auth.getSession()).data.session;
+    assert.ok(adminSession);
+    assert.ifError((await appSupabase.supabase.auth.setSession({
+      access_token: adminSession.access_token,
+      refresh_token: adminSession.refresh_token,
+    })).error);
+
+    const adminReport = await appClinicOperations.fetchClinicAnalytics({ ...range, doctor: '', service: '', status: '' });
+    const adminKpis = await appClinicOperations.fetchClinicKpis({ ...range, doctor: '', service: '', status: '' });
+    assert.equal(adminReport.ok, true);
+    assert.equal(adminKpis.ok, true);
+    assert.deepEqual(adminReport.value.date_range, { from: range.fromDate, to: range.toDate });
+
+    const receptionSession = (await reception.auth.getSession()).data.session;
+    assert.ok(receptionSession);
+    assert.ifError((await appSupabase.supabase.auth.setSession({
+      access_token: receptionSession.access_token,
+      refresh_token: receptionSession.refresh_token,
+    })).error);
+    const receptionReport = await appClinicOperations.fetchReceptionDashboard({
+      ...range, doctor: '', service: '', status: '',
+    });
+    const feedbackReport = await appClinicOperations.fetchFeedbackDashboard({
+      ...range, doctor: '', service: '', rating: '', label: '',
+    });
+    assert.equal(receptionReport.ok, true);
+    assert.equal(feedbackReport.ok, true);
+    assert.deepEqual(receptionReport.value.date_range, { from: range.fromDate, to: range.toDate });
+    assert.deepEqual(feedbackReport.value.date_range, { from: range.fromDate, to: range.toDate });
+    assert.equal(feedbackReport.value.overview.average_rating === null || feedbackReport.value.overview.average_rating <= 5, true);
+
+    const browser = new JSDOM('<!doctype html><html lang="en"><body><div id="root"></div></body></html>', {
+      url: 'http://localhost/staff',
+      pretendToBeVisual: true,
+    });
+    browser.window.localStorage.setItem('clinic-language', 'en');
+    const savedGlobals = new Map();
+    const globalNames = ['window', 'document', 'navigator', 'localStorage', 'sessionStorage', 'HTMLElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLButtonElement', 'HTMLAnchorElement', 'Node', 'Element', 'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'MutationObserver', 'screen', 'Image'];
+    for (const key of globalNames) {
+      savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+      Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: browser.window[key] });
+    }
+    let root;
+    try {
+      const [{ createRoot }, languageModule] = await Promise.all([
+        import('react-dom/client'),
+        appServer.ssrLoadModule('/src/lib/language.tsx'),
+      ]);
+      const checkPanel = async ({ path, session, testId, chartTestId, panelProps = {} }) => {
+        assert.ifError((await appSupabase.supabase.auth.setSession({
+          access_token: session.access_token,
+          refresh_token: session.refresh_token,
+        })).error);
+        const component = await appServer.ssrLoadModule(path);
+        root = createRoot(browser.window.document.getElementById('root'));
+        root.render(React.createElement(languageModule.LanguageProvider, null, React.createElement(component.default, panelProps)));
+        const waitFor = async (predicate, label) => {
+          const deadline = Date.now() + 10000;
+          while (!predicate()) {
+            if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+        };
+        await waitFor(() => browser.window.document.querySelector(`[data-testid="${testId}"]`), `${testId} panel`);
+        if (testId === 'admin-analytics-panel') {
+          await waitFor(() => browser.window.document.querySelector('[data-testid="admin-period-comparison"]'), 'server-backed prior-period comparison');
+          const dateInputs = [...browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')];
+          const today = appAnalyticsDashboard.analyticsDateRange('today').fromDate;
+          const shiftCairoDay = (day, amount) => {
+            const date = new Date(`${day}T12:00:00.000Z`);
+            date.setUTCDate(date.getUTCDate() + amount);
+            return date.toISOString().slice(0, 10);
+          };
+          const setDateInput = (input, value) => {
+            const setter = Object.getOwnPropertyDescriptor(browser.window.HTMLInputElement.prototype, 'value').set;
+            setter.call(input, value);
+            input.dispatchEvent(new browser.window.Event('input', { bubbles: true }));
+            input.dispatchEvent(new browser.window.Event('change', { bubbles: true }));
+          };
+          // Include the future fixture bookings and at least two weeks so the
+          // time-series range brush is exercised against real aggregate rows.
+          setDateInput(dateInputs[0], shiftCairoDay(today, -10));
+          setDateInput(dateInputs[1], shiftCairoDay(today, 4));
+          await waitFor(() => dateInputs[0].value === shiftCairoDay(today, -10) && dateInputs[1].value === shiftCairoDay(today, 4), 'custom long date range');
+          const comparisonText = () => browser.window.document.querySelector('[data-testid="admin-period-comparison"]')?.textContent ?? '';
+          const rangeLabel = `${appAnalyticsDashboard.localizedCairoDate(shiftCairoDay(today, -10), 'en')} – ${appAnalyticsDashboard.localizedCairoDate(shiftCairoDay(today, 4), 'en')}`;
+          await waitFor(() => comparisonText().includes(rangeLabel), `server reflects custom range ${rangeLabel}`);
+          const statusChartWithBrush = () => browser.window.document.querySelector('[data-testid="admin-chart-status-trend"] [data-testid="chart-range-brush"]');
+          await waitFor(() => statusChartWithBrush(), 'long daily chart range brush');
+          const statusChart = browser.window.document.querySelector('[data-testid="admin-chart-status-trend"]');
+          assert.ok(statusChart.querySelector('[data-testid="chart-range-brush"]'), 'long daily charts expose a range brush');
+          const seriesToggles = () => [...browser.window.document.querySelectorAll('[data-testid="admin-chart-status-trend"] button[aria-pressed]')];
+          let buttons = seriesToggles();
+          assert.ok(buttons.length >= 2, 'status chart exposes keyboard-operable series controls');
+          buttons[0].click();
+          await waitFor(() => seriesToggles()[0]?.getAttribute('aria-pressed') === 'false', 'first status series hidden');
+          for (let index = 1; index < buttons.length; index += 1) {
+            seriesToggles()[index].click();
+            await waitFor(() => seriesToggles()[index]?.getAttribute('aria-pressed') === 'false', `status series ${index} hidden`);
+          }
+          buttons = seriesToggles();
+          assert.ok(buttons.every((toggle) => toggle.getAttribute('aria-pressed') === 'false'));
+          buttons[0].click();
+          await waitFor(() => seriesToggles()[0]?.getAttribute('aria-pressed') === 'true', 'status series restored');
+        }
+        if (chartTestId) {
+          await waitFor(() => browser.window.document.querySelector(`[data-testid="${chartTestId}"]`), `${chartTestId} chart`);
+          const chart = browser.window.document.querySelector(`[data-testid="${chartTestId}"]`);
+          const disclosure = chart.querySelector('details summary');
+          assert.ok(disclosure, `${chartTestId} exposes an exact-values table`);
+          disclosure.click();
+          const categories = [...chart.querySelectorAll('table thead th')]
+            .slice(1)
+            .map((heading) => heading.textContent);
+          assert.deepEqual(categories, ['1', '2', '3', '4', '5']);
+        }
+        const last7 = [...browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] button')]
+          .find((button) => button.textContent.includes('Last 7 days'));
+        assert.ok(last7, `${testId} exposes the Last 7 days preset`);
+        last7.click();
+        await waitFor(() => browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[0]?.value === appAnalyticsDashboard.analyticsDateRange('last7').fromDate, `${testId} date preset`);
+        assert.equal(browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[1].value, appAnalyticsDashboard.analyticsDateRange('last7').toDate);
+        if (testId === 'reception-dashboard-panel') {
+          await waitFor(() => browser.window.document.querySelector('[data-testid="reception-priority-work"]'), 'reception priority work');
+          const priority = browser.window.document.querySelector('[data-testid="reception-priority-work"]');
+          assert.ok(priority, 'reception dashboard places urgent appointment work before general metrics');
+          const shortcuts = [...priority.querySelectorAll('button')];
+          assert.equal(shortcuts.length, 2);
+          shortcuts[1].click();
+          assert.equal(openedAppointmentsStatus, 'reschedule_required');
+        }
+        if (testId === 'feedback-dashboard-panel') {
+          await waitFor(() => browser.window.document.querySelector('[data-testid="feedback-priority-work"]'), 'feedback priority work');
+          const priority = browser.window.document.querySelector('[data-testid="feedback-priority-work"]');
+          assert.ok(priority, 'feedback dashboard places recent negative work before its overview metrics');
+          priority.querySelector('button').click();
+          await waitFor(() => browser.window.document.querySelector('[data-testid="feedback-tab-recent"]'), 'recent negative feedback tab');
+        }
+        if (testId === 'admin-analytics-panel') {
+          await waitFor(() => browser.window.document.querySelector('[data-testid="admin-period-comparison"]'), 'updated prior-period comparison');
+          const panel = browser.window.document.querySelector('[data-testid="admin-analytics-panel"]');
+          const doctorSelect = () => [...browser.window.document.querySelector('[data-testid="admin-analytics-panel"]')?.querySelectorAll('select') ?? []]
+            .find((select) => [...select.options].some((option) => option.value === DOCTOR));
+          await waitFor(() => doctorSelect()?.options.length > 1, 'doctor filter options');
+          const doctorName = [...doctorSelect().options].find((option) => option.value === DOCTOR)?.textContent?.trim();
+          const doctorChart = panel.querySelector('[data-testid="admin-chart-doctor-performance"]');
+          const category = [...doctorChart.querySelectorAll('[role="button"]')]
+            .find((button) => button.getAttribute('aria-label')?.startsWith(`${doctorName} —`));
+          assert.ok(category, 'doctor categories have an accessible drilldown control');
+          category.dispatchEvent(new browser.window.MouseEvent('click', { bubbles: true }));
+          await waitFor(() => doctorSelect()?.value === DOCTOR, 'doctor drilldown filter');
+          const clearSelection = [...panel.querySelectorAll('button')]
+            .find((button) => button.textContent.includes('Clear chart selection'));
+          assert.ok(clearSelection, 'chart drilldown can be cleared');
+          clearSelection.click();
+          await waitFor(() => doctorSelect()?.value === '', 'cleared doctor drilldown');
+          assert.equal(browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[1].value, appAnalyticsDashboard.analyticsDateRange('last7').toDate, 'clearing the chart drilldown keeps the selected date period');
+        }
+        root.unmount();
+        root = null;
+        browser.window.document.getElementById('root').replaceChildren();
+      };
+
+      await checkPanel({
+        path: '/src/components/AdminAnalyticsPanel.tsx',
+        session: adminSession,
+        testId: 'admin-analytics-panel',
+      });
+      let openedAppointmentsStatus = null;
+      await checkPanel({
+        path: '/src/components/StaffReceptionDashboard.tsx',
+        session: receptionSession,
+        testId: 'reception-dashboard-panel',
+        panelProps: { onOpenAppointments: (status) => { openedAppointmentsStatus = status; } },
+      });
+      await checkPanel({
+        path: '/src/components/StaffFeedbackDashboard.tsx',
+        session: receptionSession,
+        testId: 'feedback-dashboard-panel',
+        chartTestId: 'feedback-chart-rating-distribution',
+      });
+    } finally {
+      if (root) root.unmount();
+      browser.window.close();
+      for (const [key, descriptor] of savedGlobals) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else delete globalThis[key];
+      }
+    }
+  });
 });
 
 // The guard test always runs: an unconfigured environment is a failure, never
 // a silent skip.
-test('interactive analytics charts integration environment (issue #87)', () => {
+test('staff and administrator analytics integration environment (issue #234)', () => {
   if (!tested) {
     assert.equal(
       true, false,

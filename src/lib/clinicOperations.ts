@@ -15,12 +15,40 @@ export async function fetchFeedbackDashboard(
 ): Promise<{ ok: true; value: import('./feedbackDashboard').FeedbackDashboard } | { ok: false; code: string }> {
   const empty: { ok: false; code: string } = { ok: false, code: 'unavailable' };
   if (!supabase) return empty;
-  const { data, error } = await supabase.rpc('feedback_dashboard', feedbackDashboardArgs(filters));
+  const args = feedbackDashboardArgs(filters);
+  const [dashboard, ratingDistribution] = await Promise.all([
+    supabase.rpc('feedback_dashboard', args),
+    supabase.rpc('feedback_rating_distribution', args),
+  ]);
+  const { data, error } = dashboard;
+  const { data: distributionData, error: distributionError } = ratingDistribution;
   if (error || !data) return { ...empty, code: error?.code ?? 'unavailable' };
+  if (distributionError || !distributionData) return { ...empty, code: distributionError?.code ?? 'unavailable' };
   const result = data as import('./feedbackDashboard').FeedbackDashboard;
-  return result.ok
-    ? { ok: true, value: result }
-    : { ok: false, code: result.code ?? 'unavailable' };
+  const distribution = distributionData as {
+    ok: boolean;
+    code: string | null;
+    date_range?: { from: string; to: string };
+    rating_distribution: { rating: 1 | 2 | 3 | 4 | 5; count: number }[];
+  };
+  if (!distribution.ok || !distribution.rating_distribution) {
+    return { ok: false, code: distribution.code ?? 'unavailable' };
+  }
+  if (!result.ok) return { ok: false, code: result.code ?? 'unavailable' };
+  if (
+    !distribution.date_range ||
+    distribution.date_range.from !== result.date_range.from ||
+    distribution.date_range.to !== result.date_range.to
+  ) {
+    return { ok: false, code: 'inconsistent_analytics_range' };
+  }
+  return {
+    ok: true,
+    value: {
+      ...result,
+      overview: { ...result.overview, rating_distribution: distribution.rating_distribution },
+    },
+  };
 }
 
 /**
@@ -169,7 +197,7 @@ export type ClinicAnalytics = {
     note?: string;
   };
   charts: {
-    daily_volume: Array<{ date: string; total: number; confirmed: number; completed: number; cancelled: number; pending: number }>;
+    daily_volume: Array<{ date: string; total: number; confirmed: number; completed: number; cancelled: number; pending: number; reschedule_required: number }>;
     booked_value_daily: Array<{ date: string; booked_total: number; unpriced_visits: number }>;
     doctor_performance: Array<{
       doctor_slug: string;
@@ -190,6 +218,27 @@ export type ClinicAnalytics = {
     }>;
     filter_note?: string;
   };
+};
+
+export type ClinicAnalyticsPeriodMetrics = {
+  appointments: number;
+  unique_patients: number;
+  status_breakdown: Record<string, number>;
+  booked_value: number;
+  unpriced_appointments: number;
+  recorded_revenue: number;
+  recorded_expenses: number;
+  recorded_net: number;
+};
+
+export type ClinicAnalyticsPeriodComparison = {
+  ok: boolean;
+  code: string | null;
+  current_range: { from: string; to: string };
+  previous_range: { from: string; to: string };
+  filters: { doctor: string | null; service: string | null; status: string | null };
+  current: ClinicAnalyticsPeriodMetrics;
+  previous: ClinicAnalyticsPeriodMetrics;
 };
 
 // Issue #94: server-computed KPI families for the administrator analytics
@@ -492,15 +541,74 @@ export async function fetchClinicAnalytics(filters: {
   status: string;
 }): Promise<OperationResult<ClinicAnalytics>> {
   if (!supabase) return { ok: false, code: 'unavailable' };
-  const { data, error } = await supabase.rpc('admin_clinic_analytics', {
+  const args = {
     p_from_date: filters.fromDate,
     p_to_date: filters.toDate,
     p_doctor: filters.doctor || null,
     p_service: filters.service || null,
     p_status: filters.status || null,
+  };
+  const [analytics, disruption] = await Promise.all([
+    supabase.rpc('admin_clinic_analytics', args),
+    supabase.rpc('admin_reschedule_required_analytics', args),
+  ]);
+  if (analytics.error || !analytics.data) return { ok: false, code: analytics.error?.code ?? 'unavailable' };
+  if (disruption.error || !disruption.data) return { ok: false, code: disruption.error?.code ?? 'unavailable' };
+  const result = analytics.data as ClinicAnalytics;
+  const disruptionResult = disruption.data as {
+    ok: boolean;
+    code: string | null;
+    date_range?: { from: string; to: string };
+    reschedule_required?: number;
+    daily?: Array<{ date: string; count: number }>;
+  };
+  if (!result.ok) return { ok: false, code: result.code ?? 'unavailable' };
+  if (!disruptionResult.ok) return { ok: false, code: disruptionResult.code ?? 'unavailable' };
+  if (
+    disruptionResult.date_range?.from !== result.date_range.from ||
+    disruptionResult.date_range?.to !== result.date_range.to
+  ) return { ok: false, code: 'inconsistent_analytics_range' };
+  const disruptedByDate = new Map((disruptionResult.daily ?? []).map((item) => [item.date, item.count]));
+  return {
+    ok: true,
+    value: {
+      ...result,
+      summary: {
+        ...result.summary,
+        status_breakdown: { ...result.summary.status_breakdown, reschedule_required: disruptionResult.reschedule_required ?? 0 },
+      },
+      charts: {
+        ...result.charts,
+        daily_volume: result.charts.daily_volume.map((day) => ({
+          ...day,
+          reschedule_required: disruptedByDate.get(day.date) ?? 0,
+        })),
+      },
+    },
+  };
+}
+
+export async function fetchClinicAnalyticsPeriodComparison(filters: {
+  fromDate: string;
+  toDate: string;
+  previousFromDate: string;
+  previousToDate: string;
+  doctor: string;
+  service: string;
+  status: string;
+}): Promise<OperationResult<ClinicAnalyticsPeriodComparison>> {
+  if (!supabase) return { ok: false, code: 'unavailable' };
+  const { data, error } = await supabase.rpc('admin_analytics_period_comparison', {
+    p_from_date: filters.fromDate,
+    p_to_date: filters.toDate,
+    p_previous_from_date: filters.previousFromDate,
+    p_previous_to_date: filters.previousToDate,
+    p_doctor: filters.doctor || null,
+    p_service: filters.service || null,
+    p_status: filters.status || null,
   });
-  if (error || !data) return { ok: false, code: 'unavailable' };
-  const result = data as ClinicAnalytics;
+  if (error || !data) return { ok: false, code: error?.code ?? 'unavailable' };
+  const result = data as ClinicAnalyticsPeriodComparison;
   return result.ok ? { ok: true, value: result } : { ok: false, code: result.code ?? 'unavailable' };
 }
 

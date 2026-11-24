@@ -123,7 +123,7 @@ describe('feedback dashboard pure domain logic (issue #164)', () => {
   test('English summary names every KPI and highlights contact requests', () => {
     const text = feedbackDashboardSummaryText(report(), 'en');
     assert.match(text, /Feedback in the period: 8/);
-    assert.match(text, /Average rating: 3\.4/);
+    assert.match(text, /Average rating out of 5: 3\.4\/5/);
     assert.match(text, /Analyzed: 6/);
     assert.match(text, /Satisfaction rate: 50%/);
     assert.match(text, /Contact requests: 25%/);
@@ -134,7 +134,7 @@ describe('feedback dashboard pure domain logic (issue #164)', () => {
   test('Arabic summary carries the same counts for screen readers', () => {
     const text = feedbackDashboardSummaryText(report(), 'ar');
     assert.match(text, /التقييمات في الفترة: 8/);
-    assert.match(text, /متوسط التقييم: 3\.4/);
+    assert.match(text, /متوسط التقييم من 5: 3\.4\/5/);
     assert.match(text, /نسبة الرضا: 50%/);
     assert.match(text, /طلبات التواصل: 25%/);
     assert.match(text, /التقييمات السلبية الحديثة: 2/);

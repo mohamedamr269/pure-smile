@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2, RefreshCw } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language-context';
-import { addCairoDays, fetchBookingCatalog, type Catalog } from '../lib/onlineBooking';
-import { cairoDateInputValue, fetchReceptionDashboard } from '../lib/clinicOperations';
+import { fetchBookingCatalog, type Catalog } from '../lib/onlineBooking';
+import { fetchReceptionDashboard } from '../lib/clinicOperations';
+import { analyticsDateRange, dailySeriesWithGaps, localizedCairoDate, type AnalyticsDatePreset } from '../lib/analyticsDashboard';
+import AnalyticsDateFilter from './AnalyticsDateFilter';
 import {
   receptionDashboardSummaryText,
   type ReceptionDashboard,
@@ -39,11 +40,16 @@ const statusLabel = (status: ReceptionDashboardStatus, language: 'ar' | 'en') =>
     { pending: 'Pending', confirmed: 'Confirmed', reschedule_required: 'Reschedule required', cancelled: 'Cancelled', completed: 'Completed' }[status],
   );
 
-export default function StaffReceptionDashboard() {
+export default function StaffReceptionDashboard({
+  onOpenAppointments,
+}: {
+  onOpenAppointments?: (status: 'pending' | 'reschedule_required', fromDate: string, toDate: string) => void;
+} = {}) {
   const { language } = useLanguage();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
-  const [fromDate, setFromDate] = useState(cairoDateInputValue());
-  const [toDate, setToDate] = useState(addCairoDays(7));
+  const [datePreset, setDatePreset] = useState<AnalyticsDatePreset>('today');
+  const [fromDate, setFromDate] = useState(() => analyticsDateRange('today').fromDate);
+  const [toDate, setToDate] = useState(() => analyticsDateRange('today').toDate);
   const [doctor, setDoctor] = useState('');
   const [service, setService] = useState('');
   const [status, setStatus] = useState<ReceptionDashboardStatus | ''>('');
@@ -93,9 +99,20 @@ export default function StaffReceptionDashboard() {
     return () => { requests.invalidate(); };
   }, [load]);
 
-  const maxStatus = report ? Math.max(1, ...Object.values(report.summary.status_breakdown ?? {})) : 1;
+  const statusTotal = report ? Object.values(report.summary.status_breakdown ?? {}).reduce((sum, count) => sum + Number(count ?? 0), 0) : 0;
   const maxDoctor = report ? Math.max(1, ...report.doctor_workload.map((d) => d.total)) : 1;
-  const maxActivityDay = report ? Math.max(1, ...report.patient_activity.per_day.map((d) => Math.max(d.new_patients, d.returning_patients))) : 1;
+  const patientActivity = report ? dailySeriesWithGaps(report.patient_activity.per_day, report.date_range.from, report.date_range.to, 'date') : [];
+  const maxActivityDay = Math.max(1, ...patientActivity.map((d) => (d.new_patients ?? 0) + (d.returning_patients ?? 0)));
+  const sortedDoctorWorkload = [...(report?.doctor_workload ?? [])].sort((a, b) => b.total - a.total);
+
+  const applyDatePreset = (preset: AnalyticsDatePreset) => {
+    setDatePreset(preset);
+    if (preset !== 'custom') {
+      const range = analyticsDateRange(preset);
+      setFromDate(range.fromDate);
+      setToDate(range.toDate);
+    }
+  };
 
   const kpis: Array<{ key: string; labelAr: string; labelEn: string; value: number }> = report
     ? [
@@ -124,15 +141,15 @@ export default function StaffReceptionDashboard() {
 
       {/* Filters: date window, doctor, service, and status all combine
           server-side; the panel never filters client-side history. */}
-      <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 rounded-xl border border-neutral-200 p-4">
-        <label className="text-xs">
-          {bilingual(language, 'من تاريخ (القاهرة)', 'From date (Cairo)')}
-          <input type="date" className="input-field mt-1" value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
-        </label>
-        <label className="text-xs">
-          {bilingual(language, 'إلى تاريخ (القاهرة)', 'To date (Cairo)')}
-          <input type="date" className="input-field mt-1" min={fromDate} value={toDate} onChange={(e) => setToDate(e.target.value)} />
-        </label>
+      <div className="grid sm:grid-cols-2 lg:grid-cols-6 gap-3 rounded-xl border border-neutral-200 p-4">
+        <AnalyticsDateFilter
+          language={language} preset={datePreset} fromDate={fromDate} toDate={toDate}
+          onPresetChange={applyDatePreset}
+          onFromDateChange={(value) => { setDatePreset('custom'); setFromDate(value); }}
+          onToDateChange={(value) => { setDatePreset('custom'); setToDate(value); }}
+          onRefresh={() => void load()} loading={loading}
+          refreshLabel={bilingual(language, 'تحديث اللوحة', 'Refresh dashboard')}
+        />
         <label className="text-xs">
           {bilingual(language, 'الطبيب', 'Doctor')}
           <select className="input-field mt-1" value={doctor} onChange={(e) => setDoctor(e.target.value)}>
@@ -162,17 +179,6 @@ export default function StaffReceptionDashboard() {
         </label>
       </div>
 
-      <div className="flex flex-wrap gap-2">
-        <button
-          className="btn-outline text-xs"
-          disabled={loading}
-          onClick={() => void load()}
-        >
-          {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-          {bilingual(language, 'تحديث اللوحة', 'Refresh dashboard')}
-        </button>
-      </div>
-
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
       {loading && (
         <p className="text-sm text-neutral-500" data-testid="reception-dashboard-loading">
@@ -190,10 +196,27 @@ export default function StaffReceptionDashboard() {
           <p className="text-xs text-neutral-500">
             {bilingual(
               language,
-              `الفترة: ${report.date_range.from} – ${report.date_range.to} · اليوم بتوقيت القاهرة: ${report.cairo_today}`,
-              `Period: ${report.date_range.from} – ${report.date_range.to} · Cairo today: ${report.cairo_today}`,
+              `الفترة: ${localizedCairoDate(report.date_range.from, language)} – ${localizedCairoDate(report.date_range.to, language)} · اليوم بتوقيت القاهرة: ${localizedCairoDate(report.cairo_today, language)}`,
+              `Period: ${localizedCairoDate(report.date_range.from, language)} – ${localizedCairoDate(report.date_range.to, language)} · Cairo today: ${localizedCairoDate(report.cairo_today, language)}`,
             )}
           </p>
+
+          <section className="grid gap-3 sm:grid-cols-2" aria-label={bilingual(language, 'أعمال تتطلب إجراء', 'Work requiring action')} data-testid="reception-priority-work">
+            {(['pending', 'reschedule_required'] as const).map((priorityStatus) => {
+              const value = Number(report.summary.status_breakdown?.[priorityStatus] ?? 0);
+              return (
+                <article key={priorityStatus} className={`flex items-center justify-between gap-3 rounded-xl border p-4 ${value > 0 ? STATUS_STYLE[priorityStatus] : 'border-neutral-200 bg-neutral-50 text-neutral-500'}`}>
+                  <div>
+                    <p className="text-xs">{priorityStatus === 'pending' ? bilingual(language, 'تأكيدات تنتظر المتابعة', 'Pending confirmations') : bilingual(language, 'مواعيد تحتاج إعادة جدولة', 'Appointments requiring rescheduling')}</p>
+                    <strong className="text-2xl tabular-nums">{value}</strong>
+                  </div>
+                  <button type="button" className="btn-outline shrink-0 text-xs" onClick={() => onOpenAppointments?.(priorityStatus, report.date_range.from, report.date_range.to)}>
+                    {bilingual(language, 'فتح قائمة المواعيد', 'Open appointments')}
+                  </button>
+                </article>
+              );
+            })}
+          </section>
 
           {report.summary.total_appointments === 0 ? (
             <p className="rounded-xl border border-neutral-200 bg-neutral-50 p-6 text-center text-sm text-neutral-500" data-testid="reception-dashboard-empty">
@@ -254,16 +277,17 @@ export default function StaffReceptionDashboard() {
                 </figcaption>
                 <div className="space-y-2">
                   {STATUS_OPTIONS.map((s) => {
-                    const count = report.summary.status_breakdown?.[s] ?? 0;
+                    const count = Number(report.summary.status_breakdown?.[s] ?? 0);
+                    const share = statusTotal > 0 ? Math.round((count / statusTotal) * 100) : 0;
                     return (
                       <div key={s} className="flex items-center gap-3 text-xs">
                         <span className={`px-2 py-0.5 rounded font-medium shrink-0 w-24 text-center ${STATUS_STYLE[s]}`}>
                           {statusLabel(s, language)}
                         </span>
                         <div className="flex-1 h-3 rounded bg-neutral-100 overflow-hidden" role="presentation">
-                          <div className={`h-full ${STATUS_BAR[s]}`} style={{ width: `${Math.round((count / maxStatus) * 100)}%` }} />
+                          <div className={`h-full ${STATUS_BAR[s]}`} style={{ width: `${share}%` }} />
                         </div>
-                        <span className="w-10 text-right font-semibold">{count}</span>
+                        <span className="w-16 text-end font-semibold">{count} <span className="text-neutral-500 font-normal">({share}%)</span></span>
                       </div>
                     );
                   })}
@@ -276,11 +300,16 @@ export default function StaffReceptionDashboard() {
                   <figcaption className="font-semibold text-sm mb-3">
                     {bilingual(language, 'حجم عمل الأطباء في الفترة', 'Doctor workload')}
                   </figcaption>
+                  <ul className="mb-3 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-neutral-600">
+                    <li><span className="me-1 inline-block h-2.5 w-2.5 rounded-sm bg-emerald-500" aria-hidden />{statusLabel('confirmed', language)}</li>
+                    <li><span className="me-1 inline-block h-2.5 w-2.5 rounded-sm bg-violet-500" aria-hidden />{statusLabel('completed', language)}</li>
+                    <li><span className="me-1 inline-block h-2.5 w-2.5 rounded-sm bg-neutral-400" aria-hidden />{bilingual(language, 'حالات أخرى', 'Other statuses')}</li>
+                  </ul>
                   {report.doctor_workload.length === 0 ? (
                     <p className="text-xs text-neutral-500">{bilingual(language, 'لا توجد مواعيد.', 'No appointments.')}</p>
                   ) : (
                     <ul className="space-y-3">
-                      {report.doctor_workload.map((d) => (
+                      {sortedDoctorWorkload.map((d) => (
                         <li key={d.doctor_slug} className="text-xs">
                           <div className="flex justify-between mb-1">
                             <span>{language === 'ar' ? d.doctor_name_ar : d.doctor_name_en}</span>
@@ -288,8 +317,10 @@ export default function StaffReceptionDashboard() {
                               {d.total} · {statusLabel('confirmed', language)} {d.confirmed} · {statusLabel('completed', language)} {d.completed}
                             </span>
                           </div>
-                          <div className="h-3 rounded bg-neutral-100 overflow-hidden" role="presentation">
-                            <div className="h-full bg-primary-500" style={{ width: `${Math.round((d.total / maxDoctor) * 100)}%` }} />
+                          <div className="h-3 rounded bg-neutral-100 overflow-hidden flex" role="img" aria-label={bilingual(language, `الإجمالي ${d.total}، مؤكدة ${d.confirmed}، مكتملة ${d.completed}، حالات أخرى ${Math.max(0, d.total - d.confirmed - d.completed)}`, `${d.total} appointments total: ${d.confirmed} confirmed, ${d.completed} completed, ${Math.max(0, d.total - d.confirmed - d.completed)} other statuses`)}>
+                            <div className="h-full bg-emerald-500" style={{ width: `${Math.round((d.confirmed / maxDoctor) * 100)}%` }} />
+                            <div className="h-full bg-violet-500" style={{ width: `${Math.round((d.completed / maxDoctor) * 100)}%` }} />
+                            <div className="h-full bg-neutral-400" style={{ width: `${Math.round((Math.max(0, d.total - d.confirmed - d.completed) / maxDoctor) * 100)}%` }} />
                           </div>
                         </li>
                       ))}
@@ -302,26 +333,28 @@ export default function StaffReceptionDashboard() {
                   <figcaption className="font-semibold text-sm mb-3">
                     {bilingual(language, 'نشاط المرضى الجدد والمتكررين حسب اليوم', 'New / returning patient activity by day')}
                   </figcaption>
-                  {report.patient_activity.per_day.length === 0 ? (
+                  <ul className="mb-3 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-neutral-600">
+                    <li><span className="me-1 inline-block h-2.5 w-2.5 rounded-sm bg-sky-500" aria-hidden />{bilingual(language, 'جدد', 'New')}</li>
+                    <li><span className="me-1 inline-block h-2.5 w-2.5 rounded-sm bg-violet-500" aria-hidden />{bilingual(language, 'متكررون', 'Returning')}</li>
+                  </ul>
+                  {patientActivity.length === 0 ? (
                     <p className="text-xs text-neutral-500">{bilingual(language, 'لا يوجد نشاط مرضى.', 'No patient activity.')}</p>
                   ) : (
                     <ul className="space-y-3 max-h-64 overflow-y-auto">
-                      {report.patient_activity.per_day.map((day) => (
+                      {patientActivity.map((day) => (
                         <li key={day.date} className="text-xs">
                           <div className="flex justify-between mb-1">
-                            <span className="font-medium">{day.date}</span>
-                            <span>
-                              {bilingual(language, 'جديد', 'New')} {day.new_patients} · {bilingual(language, 'متكرر', 'Returning')} {day.returning_patients}
-                            </span>
+                            <span className="font-medium">{localizedCairoDate(day.date, language)}</span>
+                            {day.new_patients == null || day.returning_patients == null
+                              ? <span className="text-neutral-500">{bilingual(language, 'لا توجد ملاحظة', 'No observation')}</span>
+                              : <span>{bilingual(language, 'جديد', 'New')} {day.new_patients} · {bilingual(language, 'متكرر', 'Returning')} {day.returning_patients} · {bilingual(language, 'الإجمالي', 'Total')} {day.new_patients + day.returning_patients}</span>}
                           </div>
-                          <div className="flex gap-1" role="presentation">
-                            <div className="flex-1 h-3 rounded bg-neutral-100 overflow-hidden">
+                          {day.new_patients == null || day.returning_patients == null
+                            ? <p className="h-3 rounded border border-dashed border-neutral-300" aria-hidden />
+                            : <div className="h-3 rounded bg-neutral-100 overflow-hidden flex" role="img" aria-label={`${day.new_patients} ${bilingual(language, 'جديد', 'new')}, ${day.returning_patients} ${bilingual(language, 'متكرر', 'returning')}`}>
                               <div className="h-full bg-sky-500" style={{ width: `${Math.round((day.new_patients / maxActivityDay) * 100)}%` }} />
-                            </div>
-                            <div className="flex-1 h-3 rounded bg-neutral-100 overflow-hidden">
                               <div className="h-full bg-violet-500" style={{ width: `${Math.round((day.returning_patients / maxActivityDay) * 100)}%` }} />
-                            </div>
-                          </div>
+                            </div>}
                         </li>
                       ))}
                     </ul>

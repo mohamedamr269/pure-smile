@@ -61,6 +61,7 @@ export type FeedbackDashboard = {
   overview: {
     total_submissions: number;
     average_rating: number | null;
+    rating_distribution: { rating: 1 | 2 | 3 | 4 | 5; count: number }[];
     analyzed: number;
     satisfaction_rate: number | null;
     contact_request_rate: number | null;
@@ -182,8 +183,8 @@ export function feedbackDashboardSummaryText(
       `Feedback in the period: ${o.total_submissions}`,
     ),
     m(
-      `متوسط التقييم: ${o.average_rating ?? '—'}`,
-      `Average rating: ${o.average_rating ?? '—'}`,
+      `متوسط التقييم من 5: ${o.average_rating ?? '—'}/5`,
+      `Average rating out of 5: ${o.average_rating ?? '—'}/5`,
     ),
     m(`تم تحليلها: ${o.analyzed}`, `Analyzed: ${o.analyzed}`),
     m(
