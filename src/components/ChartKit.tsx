@@ -192,11 +192,35 @@ function defaultFormat(language: 'ar' | 'en'): ValueFormat {
 }
 
 const TICK_CHAR_LIMIT = 12;
+const MIN_CATEGORY_TICK_GAP = 64;
 
 function shortLabel(value: string): string {
   if (value.length <= TICK_CHAR_LIMIT) return value;
   // Dates collapse to their variable part; long names truncate.
   return value.length > 5 && /^\d{4}-/.test(value) ? value.slice(5) : `${value.slice(0, TICK_CHAR_LIMIT - 1)}…`;
+}
+
+function categoryTickIndices(count: number, band: number): Set<number> {
+  const interval = Math.max(1, Math.ceil(MIN_CATEGORY_TICK_GAP / band));
+  const indices = new Set<number>();
+  for (let index = 0; index < count; index += interval) indices.add(index);
+  if (count > 0) {
+    const last = count - 1;
+    const selected = [...indices];
+    const previous = selected[selected.length - 1];
+    if (previous !== undefined && previous !== last && (last - previous) * band < MIN_CATEGORY_TICK_GAP) {
+      indices.delete(previous);
+    }
+    indices.add(last);
+  }
+  return indices;
+}
+
+function categoryTickLabel(value: string, band: number): string {
+  const maxCharacters = Math.max(4, Math.min(TICK_CHAR_LIMIT, Math.floor((band * 2 - 8) / 5.5)));
+  const characters = Array.from(value);
+  if (characters.length <= maxCharacters) return value;
+  return `${characters.slice(0, maxCharacters - 1).join('')}…`;
 }
 
 export function BarChart({
@@ -227,6 +251,7 @@ export function BarChart({
 
   const yMax = scaleMax(visibleSeries);
   const band = (VIEW_W - PLOT.left - PLOT.right) / categories.length;
+  const visibleTicks = categoryTickIndices(categories.length, band);
   const plotH = VIEW_H - PLOT.top - PLOT.bottom;
   const innerBar = Math.min(band / Math.max(1, visibleSeries.length), 26);
   const barW = Math.max(3, Math.min(innerBar - 3, 22));
@@ -298,18 +323,30 @@ export function BarChart({
                     />
                   );
                 })}
-                <g tabIndex={-1}>
-                  <text x={x0 + band / 2} y={VIEW_H - 10} textAnchor="middle" fontSize={10} fill="#6b7280">{shortLabel(category)}</text>
-                </g>
               </g>
             );
           })}
+          {categories.map((category, index) => visibleTicks.has(index) ? (
+            <text
+              key={`label-${index}`}
+              x={PLOT.left + band * index + band / 2}
+              y={VIEW_H - 10}
+              textAnchor="middle"
+              fontSize={10}
+              fill="#6b7280"
+              direction={language === 'ar' ? 'rtl' : 'ltr'}
+              unicodeBidi="plaintext"
+            >
+              <title>{category}</title>
+              {categoryTickLabel(category, band)}
+            </text>
+          ) : null)}
         </svg>
       </div>
       <ExactValuesTable
         caption={tableCaption}
-        columns={categories.map(shortLabel)}
         rows={visibleSeries.map((item) => ({ label: item.label, values: item.values }))}
+        columns={categories}
         formatValue={valueFormat}
       />
       </>}
