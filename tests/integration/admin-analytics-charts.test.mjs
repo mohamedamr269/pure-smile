@@ -113,7 +113,7 @@ describeHelper('staff and administrator analytics dashboards (issue #234) on iso
   const snapshotState = async () => {
     const [svc] = await Promise.all([
       service.from('services')
-        .select('slug, duration_minutes, buffer_minutes, price_egp')
+        .select('slug, duration_minutes, buffer_minutes, price_egp, deposit_percentage')
         .eq('slug', SERVICE)
         .maybeSingle(),
     ]);
@@ -181,6 +181,7 @@ describeHelper('staff and administrator analytics dashboards (issue #234) on iso
           duration_minutes: original.duration_minutes ?? null,
           buffer_minutes: original.buffer_minutes ?? null,
           price_egp: original.price_egp ?? null,
+          deposit_percentage: original.deposit_percentage ?? null,
         })
         .eq('slug', original.slug);
       assert.ifError(upd.error);
@@ -211,7 +212,7 @@ describeHelper('staff and administrator analytics dashboards (issue #234) on iso
     assert.ok(firstServiceRow, `${SERVICE} must exist on the fixture stack`);
 
     const secondPick = await service.from('services')
-      .select('slug, duration_minutes, buffer_minutes, price_egp')
+      .select('slug, duration_minutes, buffer_minutes, price_egp, deposit_percentage')
       .eq('is_active', true)
       .not('duration_minutes', 'is', null)
       .not('buffer_minutes', 'is', null)
@@ -263,12 +264,12 @@ describeHelper('staff and administrator analytics dashboards (issue #234) on iso
     // Fixture service values (explicit duration AND buffer) and explicit saved
     // prices; catalog edits later in the run prove the snapshot immutability.
     const serviceRows = [
-      { slug: SERVICE, duration_minutes: 30, buffer_minutes: 10, price_egp: EXPECTED.servicePrice },
+      { slug: SERVICE, duration_minutes: 30, buffer_minutes: 10, price_egp: EXPECTED.servicePrice, deposit_percentage: 0 },
     ];
-    if (SECOND) serviceRows.push({ slug: SECOND, duration_minutes: 20, buffer_minutes: 10, price_egp: EXPECTED.secondPrice });
+    if (SECOND) serviceRows.push({ slug: SECOND, duration_minutes: 20, buffer_minutes: 10, price_egp: EXPECTED.secondPrice, deposit_percentage: 0 });
     for (const row of serviceRows) {
       const upd = await service.from('services')
-        .update({ duration_minutes: row.duration_minutes, buffer_minutes: row.buffer_minutes, price_egp: row.price_egp })
+        .update({ duration_minutes: row.duration_minutes, buffer_minutes: row.buffer_minutes, price_egp: row.price_egp, deposit_percentage: row.deposit_percentage })
         .eq('slug', row.slug);
       assert.ifError(upd.error);
       const clear = await service.from('doctor_services')
@@ -355,7 +356,7 @@ describeHelper('staff and administrator analytics dashboards (issue #234) on iso
         p_total_price_egp: total,
       });
       assert.ifError(booked.error);
-      assert.equal(booked.data.ok, true);
+      assert.equal(booked.data.ok, true, `fixture booking failed for ${day}: ${JSON.stringify(booked.data)}`);
       assert.equal(Number(booked.data.total_price_egp), total);
       bookedAppointments.push({ id: booked.data.id, reference: booked.data.booking_reference, day, services, total, phone });
     }
@@ -738,17 +739,44 @@ describeHelper('staff and administrator analytics dashboards (issue #234) on iso
         await waitFor(() => browser.window.document.querySelector(`[data-testid="${testId}"]`), `${testId} panel`);
         if (testId === 'admin-analytics-panel') {
           await waitFor(() => browser.window.document.querySelector('[data-testid="admin-period-comparison"]'), 'server-backed prior-period comparison');
+          const dateInputs = [...browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')];
+          const today = appAnalyticsDashboard.analyticsDateRange('today').fromDate;
+          const shiftCairoDay = (day, amount) => {
+            const date = new Date(`${day}T12:00:00.000Z`);
+            date.setUTCDate(date.getUTCDate() + amount);
+            return date.toISOString().slice(0, 10);
+          };
+          const setDateInput = (input, value) => {
+            const setter = Object.getOwnPropertyDescriptor(browser.window.HTMLInputElement.prototype, 'value').set;
+            setter.call(input, value);
+            input.dispatchEvent(new browser.window.Event('input', { bubbles: true }));
+            input.dispatchEvent(new browser.window.Event('change', { bubbles: true }));
+          };
+          // Include the future fixture bookings and at least two weeks so the
+          // time-series range brush is exercised against real aggregate rows.
+          setDateInput(dateInputs[0], shiftCairoDay(today, -10));
+          setDateInput(dateInputs[1], shiftCairoDay(today, 4));
+          await waitFor(() => dateInputs[0].value === shiftCairoDay(today, -10) && dateInputs[1].value === shiftCairoDay(today, 4), 'custom long date range');
+          const comparisonText = () => browser.window.document.querySelector('[data-testid="admin-period-comparison"]')?.textContent ?? '';
+          const rangeLabel = `${appAnalyticsDashboard.localizedCairoDate(shiftCairoDay(today, -10), 'en')} – ${appAnalyticsDashboard.localizedCairoDate(shiftCairoDay(today, 4), 'en')}`;
+          await waitFor(() => comparisonText().includes(rangeLabel), `server reflects custom range ${rangeLabel}`);
+          const statusChartWithBrush = () => browser.window.document.querySelector('[data-testid="admin-chart-status-trend"] [data-testid="chart-range-brush"]');
+          await waitFor(() => statusChartWithBrush(), 'long daily chart range brush');
           const statusChart = browser.window.document.querySelector('[data-testid="admin-chart-status-trend"]');
-          assert.ok(statusChart?.querySelector('[data-testid="chart-range-brush"]'), 'long daily charts expose a range brush');
-          let seriesToggles = [...statusChart.querySelectorAll('button[aria-pressed]')];
-          assert.ok(seriesToggles.length >= 2, 'status chart exposes keyboard-operable series controls');
-          seriesToggles[0].click();
-          assert.equal(seriesToggles[0].getAttribute('aria-pressed'), 'false');
-          for (const toggle of seriesToggles.slice(1)) toggle.click();
-          seriesToggles = [...statusChart.querySelectorAll('button[aria-pressed]')];
-          assert.ok(seriesToggles.every((toggle) => toggle.getAttribute('aria-pressed') === 'false'));
-          seriesToggles[0].click();
-          assert.equal(seriesToggles[0].getAttribute('aria-pressed'), 'true', 'legend remains available to restore a hidden series');
+          assert.ok(statusChart.querySelector('[data-testid="chart-range-brush"]'), 'long daily charts expose a range brush');
+          const seriesToggles = () => [...browser.window.document.querySelectorAll('[data-testid="admin-chart-status-trend"] button[aria-pressed]')];
+          let buttons = seriesToggles();
+          assert.ok(buttons.length >= 2, 'status chart exposes keyboard-operable series controls');
+          buttons[0].click();
+          await waitFor(() => seriesToggles()[0]?.getAttribute('aria-pressed') === 'false', 'first status series hidden');
+          for (let index = 1; index < buttons.length; index += 1) {
+            seriesToggles()[index].click();
+            await waitFor(() => seriesToggles()[index]?.getAttribute('aria-pressed') === 'false', `status series ${index} hidden`);
+          }
+          buttons = seriesToggles();
+          assert.ok(buttons.every((toggle) => toggle.getAttribute('aria-pressed') === 'false'));
+          buttons[0].click();
+          await waitFor(() => seriesToggles()[0]?.getAttribute('aria-pressed') === 'true', 'status series restored');
         }
         if (chartTestId) {
           await waitFor(() => browser.window.document.querySelector(`[data-testid="${chartTestId}"]`), `${chartTestId} chart`);
@@ -768,6 +796,7 @@ describeHelper('staff and administrator analytics dashboards (issue #234) on iso
         await waitFor(() => browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[0]?.value === appAnalyticsDashboard.analyticsDateRange('last7').fromDate, `${testId} date preset`);
         assert.equal(browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[1].value, appAnalyticsDashboard.analyticsDateRange('last7').toDate);
         if (testId === 'reception-dashboard-panel') {
+          await waitFor(() => browser.window.document.querySelector('[data-testid="reception-priority-work"]'), 'reception priority work');
           const priority = browser.window.document.querySelector('[data-testid="reception-priority-work"]');
           assert.ok(priority, 'reception dashboard places urgent appointment work before general metrics');
           const shortcuts = [...priority.querySelectorAll('button')];
@@ -776,6 +805,7 @@ describeHelper('staff and administrator analytics dashboards (issue #234) on iso
           assert.equal(openedAppointmentsStatus, 'reschedule_required');
         }
         if (testId === 'feedback-dashboard-panel') {
+          await waitFor(() => browser.window.document.querySelector('[data-testid="feedback-priority-work"]'), 'feedback priority work');
           const priority = browser.window.document.querySelector('[data-testid="feedback-priority-work"]');
           assert.ok(priority, 'feedback dashboard places recent negative work before its overview metrics');
           priority.querySelector('button').click();
@@ -784,20 +814,21 @@ describeHelper('staff and administrator analytics dashboards (issue #234) on iso
         if (testId === 'admin-analytics-panel') {
           await waitFor(() => browser.window.document.querySelector('[data-testid="admin-period-comparison"]'), 'updated prior-period comparison');
           const panel = browser.window.document.querySelector('[data-testid="admin-analytics-panel"]');
-          const doctorSelect = [...panel.querySelectorAll('select')].find((select) => [...select.options].some((option) => option.value === DOCTOR));
-          await waitFor(() => doctorSelect?.options.length > 1, 'doctor filter options');
-          const doctorName = [...doctorSelect.options].find((option) => option.value === DOCTOR)?.textContent?.trim();
+          const doctorSelect = () => [...browser.window.document.querySelector('[data-testid="admin-analytics-panel"]')?.querySelectorAll('select') ?? []]
+            .find((select) => [...select.options].some((option) => option.value === DOCTOR));
+          await waitFor(() => doctorSelect()?.options.length > 1, 'doctor filter options');
+          const doctorName = [...doctorSelect().options].find((option) => option.value === DOCTOR)?.textContent?.trim();
           const doctorChart = panel.querySelector('[data-testid="admin-chart-doctor-performance"]');
           const category = [...doctorChart.querySelectorAll('[role="button"]')]
             .find((button) => button.getAttribute('aria-label')?.startsWith(`${doctorName} —`));
           assert.ok(category, 'doctor categories have an accessible drilldown control');
-          category.click();
-          await waitFor(() => doctorSelect.value === DOCTOR, 'doctor drilldown filter');
+          category.dispatchEvent(new browser.window.MouseEvent('click', { bubbles: true }));
+          await waitFor(() => doctorSelect()?.value === DOCTOR, 'doctor drilldown filter');
           const clearSelection = [...panel.querySelectorAll('button')]
             .find((button) => button.textContent.includes('Clear chart selection'));
           assert.ok(clearSelection, 'chart drilldown can be cleared');
           clearSelection.click();
-          await waitFor(() => doctorSelect.value === '', 'cleared doctor drilldown');
+          await waitFor(() => doctorSelect()?.value === '', 'cleared doctor drilldown');
           assert.equal(browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[1].value, appAnalyticsDashboard.analyticsDateRange('last7').toDate, 'clearing the chart drilldown keeps the selected date period');
         }
         root.unmount();
