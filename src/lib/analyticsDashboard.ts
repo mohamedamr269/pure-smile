@@ -41,35 +41,49 @@ export function analyticsAxisTicks(max: number, integerValues: boolean): number[
   return [...new Set([0, middle, safeMax])];
 }
 
+/** Split an observed daily series at unknown dates so lines never imply missing values. */
+export function observedSeriesSegments(values: Array<number | null>): Array<Array<{ index: number; value: number }>> {
+  const segments: Array<Array<{ index: number; value: number }>> = [];
+  values.forEach((value, index) => {
+    if (value == null) return;
+    const last = segments[segments.length - 1];
+    if (index === 0 || values[index - 1] == null) segments.push([{ index, value }]);
+    else last?.push({ index, value });
+  });
+  return segments;
+}
+
 function validDay(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const date = new Date(`${value}T00:00:00.000Z`);
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-/** Fill missing dates with zeros so equally spaced chart points represent actual consecutive Cairo days. */
-export function completeDailySeries<T extends Record<string, string | number>>(
+/** Keep calendar spacing while marking absent observations as unknown instead of inventing zero values. */
+type SparseDailyRow<T, DateKey extends keyof T> = { [K in keyof T]: K extends DateKey ? T[K] : T[K] | null };
+
+export function dailySeriesWithGaps<T extends Record<string, string | number>>(
   rows: T[],
   fromDate: string,
   toDate: string,
   dateKey: keyof T,
-): T[] {
+): Array<SparseDailyRow<T, typeof dateKey>> {
   if (!validDay(fromDate) || !validDay(toDate) || fromDate > toDate) return [];
   const byDay = new Map(rows.map((row) => [String(row[dateKey]), row]));
   const template = rows[0];
-  const result: T[] = [];
+  const result: Array<SparseDailyRow<T, typeof dateKey>> = [];
   for (let day = fromDate, count = 0; day <= toDate && count < 3700; day = shiftDay(day, 1), count += 1) {
     const existing = byDay.get(day);
     if (existing) {
-      result.push(existing);
+      result.push(existing as SparseDailyRow<T, typeof dateKey>);
       continue;
     }
     if (!template) continue;
     const empty = Object.fromEntries(Object.entries(template).map(([key, value]) => [
       key,
-      key === dateKey ? day : typeof value === 'number' ? 0 : '',
+      key === dateKey ? day : typeof value === 'number' ? null : null,
     ])) as T;
-    result.push(empty);
+    result.push(empty as SparseDailyRow<T, typeof dateKey>);
   }
   return result;
 }

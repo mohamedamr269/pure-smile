@@ -1,4 +1,4 @@
-// Integration tests for issue #87: interactive administrator analytics charts.
+// Integration tests for issue #234: staff and administrator analytics dashboards.
 //
 // Coverage exercised against the isolated Supabase stack through the exact
 // application bindings the pages use (Vite SSR-loaded src/lib modules):
@@ -53,7 +53,7 @@ const tested = Boolean(URL && SERVICE_KEY && ANON_KEY) && loopback;
 // command never exits zero on an unconfigured stack.
 const describeHelper = tested ? describe : describe.skip;
 
-describeHelper('interactive administrator analytics charts (issue #87) on isolated Supabase', () => {
+describeHelper('staff and administrator analytics dashboards (issue #234) on isolated Supabase', () => {
   let service;
   let anon;
   let admin;
@@ -781,6 +781,25 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
           priority.querySelector('button').click();
           await waitFor(() => browser.window.document.querySelector('[data-testid="feedback-tab-recent"]'), 'recent negative feedback tab');
         }
+        if (testId === 'admin-analytics-panel') {
+          await waitFor(() => browser.window.document.querySelector('[data-testid="admin-period-comparison"]'), 'updated prior-period comparison');
+          const panel = browser.window.document.querySelector('[data-testid="admin-analytics-panel"]');
+          const doctorSelect = [...panel.querySelectorAll('select')].find((select) => [...select.options].some((option) => option.value === DOCTOR));
+          await waitFor(() => doctorSelect?.options.length > 1, 'doctor filter options');
+          const doctorName = [...doctorSelect.options].find((option) => option.value === DOCTOR)?.textContent?.trim();
+          const doctorChart = panel.querySelector('[data-testid="admin-chart-doctor-performance"]');
+          const category = [...doctorChart.querySelectorAll('[role="button"]')]
+            .find((button) => button.getAttribute('aria-label')?.startsWith(`${doctorName} —`));
+          assert.ok(category, 'doctor categories have an accessible drilldown control');
+          category.click();
+          await waitFor(() => doctorSelect.value === DOCTOR, 'doctor drilldown filter');
+          const clearSelection = [...panel.querySelectorAll('button')]
+            .find((button) => button.textContent.includes('Clear chart selection'));
+          assert.ok(clearSelection, 'chart drilldown can be cleared');
+          clearSelection.click();
+          await waitFor(() => doctorSelect.value === '', 'cleared doctor drilldown');
+          assert.equal(browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[1].value, appAnalyticsDashboard.analyticsDateRange('last7').toDate, 'clearing the chart drilldown keeps the selected date period');
+        }
         root.unmount();
         root = null;
         browser.window.document.getElementById('root').replaceChildren();
@@ -817,7 +836,7 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
 
 // The guard test always runs: an unconfigured environment is a failure, never
 // a silent skip.
-test('interactive analytics charts integration environment (issue #87)', () => {
+test('staff and administrator analytics integration environment (issue #234)', () => {
   if (!tested) {
     assert.equal(
       true, false,

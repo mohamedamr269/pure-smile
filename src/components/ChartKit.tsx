@@ -13,13 +13,13 @@
 
 import { useState } from 'react';
 import { bilingual, useLanguage } from '../lib/language-context';
-import { analyticsAxisTicks } from '../lib/analyticsDashboard';
+import { analyticsAxisTicks, observedSeriesSegments } from '../lib/analyticsDashboard';
 
 export type ChartSeries = {
   key: string;
   label: string;
   color: string;
-  values: number[];
+  values: Array<number | null>;
 };
 
 export type DonutSlice = {
@@ -77,7 +77,7 @@ function HoverTooltip({
   language,
 }: {
   category: string;
-  rows: Array<{ key: string; label: string; color: string; value: number; share?: number }>;
+  rows: Array<{ key: string; label: string; color: string; value: number | null; share?: number }>;
   positionPct: number;
   formatValue: ValueFormat;
   language: 'ar' | 'en';
@@ -98,7 +98,7 @@ function HoverTooltip({
               <li key={row.key} className="flex items-center gap-1.5">
                 <span className="inline-block h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: row.color }} aria-hidden />
                 <span className="text-neutral-600">{row.label}</span>
-                <span className="font-semibold text-neutral-800">{formatValue(row.value)}</span>
+                <span className="font-semibold text-neutral-800">{row.value == null ? bilingual(language, 'لا توجد ملاحظة', 'No observation') : formatValue(row.value)}</span>
                 {row.share != null && <span className="text-neutral-500">{formatShare.format(row.share)}%</span>}
               </li>
             ))}
@@ -117,7 +117,7 @@ function ExactValuesTable({
 }: {
   caption: string;
   columns: string[];
-  rows: Array<{ label: string; values: number[] }>;
+  rows: Array<{ label: string; values: Array<number | null> }>;
   formatValue: ValueFormat;
 }) {
   return (
@@ -139,7 +139,7 @@ function ExactValuesTable({
               <tr key={row.label}>
                 <th scope="row" className="py-1 pe-2 text-start font-medium">{row.label}</th>
                 {row.values.map((value, index) => (
-                  <td key={columns[index] ?? index} className="py-1 pe-2">{formatValue(value)}</td>
+                  <td key={columns[index] ?? index} className="py-1 pe-2">{value == null ? '—' : formatValue(value)}</td>
                 ))}
               </tr>
             ))}
@@ -157,25 +157,23 @@ function toggleKey(keys: Set<string>, key: string): Set<string> {
   return next;
 }
 
-function tooltipRows(series: ChartSeries[], index: number): Array<{ key: string; label: string; color: string; value: number; share?: number }> {
+function tooltipRows(series: ChartSeries[], index: number): Array<{ key: string; label: string; color: string; value: number | null; share?: number }> {
   const categoryTotal = series.reduce((sum, item) => sum + (item.values[index] ?? 0), 0);
   const rows = series.map((item) => {
-    const value = item.values[index] ?? 0;
+    const value = item.values[index];
     return { key: item.key, label: item.label, color: item.color, value,
-      ...(series.length > 1 && categoryTotal > 0 ? { share: Math.round((value / categoryTotal) * 1000) / 10 } : {}) };
+      ...(value != null && series.length > 1 && categoryTotal > 0 ? { share: Math.round((value / categoryTotal) * 1000) / 10 } : {}) };
   });
-  // Multi-series charts hide zero rows to stay readable; a single-series
-  // chart always shows its value, even when it is zero (an unpriced day).
-  return series.length > 1 ? rows.filter((row) => row.value !== 0) : rows;
+  return rows.filter((row) => row.value == null || series.length === 1 || row.value !== 0);
 }
 
 function categoryAriaLabel(category: string, series: ChartSeries[], index: number, formatValue: ValueFormat): string {
-  const parts = series.map((item) => `${item.label}: ${formatValue(item.values[index] ?? 0)}`);
+  const parts = series.map((item) => `${item.label}: ${item.values[index] == null ? 'no observation' : formatValue(item.values[index] as number)}`);
   return `${category} — ${parts.join(', ')}`;
 }
 
 function scaleMax(series: ChartSeries[]): number {
-  const max = Math.max(0, ...series.flatMap((item) => item.values));
+  const max = Math.max(0, ...series.flatMap((item) => item.values.filter((value): value is number => value != null)));
   if (max <= 0) return 10;
   // Round up to a comfortable axis maximum.
   const magnitude = 10 ** Math.floor(Math.log10(max));
@@ -184,7 +182,7 @@ function scaleMax(series: ChartSeries[]): number {
 }
 
 function axisTicks(yMax: number, series: ChartSeries[]): number[] {
-  const integerCounts = series.length > 0 && series.every((item) => item.values.every(Number.isInteger));
+  const integerCounts = series.length > 0 && series.every((item) => item.values.every((value) => value == null || Number.isInteger(value)));
   return analyticsAxisTicks(yMax, integerCounts);
 }
 
@@ -286,7 +284,7 @@ export function BarChart({
                 <rect x={x0} y={PLOT.top} width={band} height={plotH} fill={hovered === index ? '#f8fafc' : 'transparent'} />
                 {visibleSeries.map((item, seriesIndex) => {
                   const value = item.values[index];
-                  if (value === 0) return null;
+                  if (value == null || value === 0) return null;
                   const barH = plotH * (value / yMax);
                   return (
                     <rect
@@ -355,8 +353,8 @@ export function LineChart({
   const yMax = scaleMax(rangedSeries);
   const band = (VIEW_W - PLOT.left - PLOT.right) / visibleCategories.length;
   const plotH = VIEW_H - PLOT.top - PLOT.bottom;
-  const pointsFor = (values: number[]) =>
-    values.map((value, index) => `${PLOT.left + band * index + band / 2},${PLOT.top + plotH * (1 - value / yMax)}`);
+  const segmentsFor = (values: Array<number | null>) => observedSeriesSegments(values)
+    .map((segment) => segment.map(({ index, value }) => `${PLOT.left + band * index + band / 2},${PLOT.top + plotH * (1 - value / yMax)}`));
 
   return (
     <div>
@@ -429,12 +427,12 @@ export function LineChart({
               <rect x={PLOT.left + band * index} y={PLOT.top} width={band} height={plotH} fill={hovered === index ? '#f8fafc' : 'transparent'} />
             </g>
           ))}
-          {rangedSeries.map((item) => (
-            <polyline key={item.key} points={pointsFor(item.values).join(' ')} fill="none" stroke={item.color} strokeWidth={2.5} strokeLinejoin="round" />
-          ))}
+          {rangedSeries.flatMap((item) => segmentsFor(item.values)
+            .filter((points) => points.length > 1)
+            .map((points, index) => <polyline key={`${item.key}-${index}`} points={points.join(' ')} fill="none" stroke={item.color} strokeWidth={2.5} strokeLinejoin="round" />))}
           {rangedSeries.map((item) => (
             item.values.map((value, index) => (
-              <circle key={`${item.key}-${visibleCategories[index]}`} cx={PLOT.left + band * index + band / 2} cy={PLOT.top + plotH * (1 - value / yMax)} r={hovered === index ? 4.5 : 3} fill={item.color} stroke="#fff" strokeWidth={1.5} />
+              value == null ? null : <circle key={`${item.key}-${visibleCategories[index]}`} cx={PLOT.left + band * index + band / 2} cy={PLOT.top + plotH * (1 - value / yMax)} r={hovered === index ? 4.5 : 3} fill={item.color} stroke="#fff" strokeWidth={1.5} />
             ))
           ))}
           {visibleCategories.map((category, index) => (
@@ -475,19 +473,19 @@ export function DonutChart({
   const [hovered, setHovered] = useState<string | null>(null);
   const [visibleKeys, setVisibleKeys] = useState<Set<string>>(() => new Set(slices.map((slice) => slice.key)));
   const visibleSlices = slices.filter((slice) => visibleKeys.has(slice.key));
-  const total = visibleSlices.reduce((sum, slice) => sum + slice.value, 0);
+  const total = slices.reduce((sum, slice) => sum + slice.value, 0);
   const emptyMessageBilingual = emptyMessage ?? bilingual(language, 'لا توجد بيانات ضمن النطاق المحدد.', 'No data in the selected range.');
   const valueFormat = formatValue ?? defaultFormat(language);
 
   if (slices.length === 0) return <EmptyState message={emptyMessageBilingual} />;
 
   let cumulative = 0;
-  const arcs = visibleSlices.map((slice) => {
+  const arcs = slices.map((slice) => {
     const start = (cumulative / total) * 100;
     cumulative += slice.value;
-    return { ...slice, start, share: (slice.value / total) * 100 };
+    return { ...slice, start, share: total > 0 ? (slice.value / total) * 100 : 0 };
   });
-  const visible = arcs.filter((arc) => arc.share > 0);
+  const visible = arcs.filter((arc) => visibleKeys.has(arc.key) && arc.share > 0);
 
   return (
     <div>
@@ -554,10 +552,10 @@ export function DonutChart({
       <ExactValuesTable
         caption={tableCaption}
         columns={[bilingual(language, 'القيمة', 'Value')]}
-        rows={visibleSlices.map((slice) => ({ label: slice.label, values: [slice.value] }))}
+        rows={slices.map((slice) => ({ label: slice.label, values: [slice.value] }))}
         formatValue={valueFormat}
       />
-      <p className="mt-2 text-[10px] text-neutral-500">{bilingual(language, 'الإجمالي والنسب محسوبان من الحالات الظاهرة فقط.', 'Total and shares use visible statuses only.')}</p>
+      <p className="mt-2 text-[10px] text-neutral-500">{bilingual(language, 'الإجمالي ونسب الحالات محسوبة من كل الحالات؛ إخفاء حالة يغيّر العرض فقط.', 'Total and status shares use all statuses; hiding a status changes the display only.')}</p>
       </>}
     </div>
   );

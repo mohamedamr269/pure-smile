@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { analyticsAxisTicks, analyticsDateRange, completeDailySeries, localizedCairoDate, previousEquivalentDateRange } from '../../src/lib/analyticsDashboard.ts';
+import { analyticsAxisTicks, analyticsDateRange, dailySeriesWithGaps, localizedCairoDate, observedSeriesSegments, previousEquivalentDateRange } from '../../src/lib/analyticsDashboard.ts';
 
 test('date presets use Cairo calendar days and custom dates stay explicit', () => {
   const now = new Date('2026-11-24T22:30:00.000Z'); // Nov 25 in Cairo
@@ -10,16 +10,27 @@ test('date presets use Cairo calendar days and custom dates stay explicit', () =
   assert.deepEqual(analyticsDateRange('custom', now, '2026-11-04', '2026-11-12'), { fromDate: '2026-11-04', toDate: '2026-11-12' });
 });
 
-test('daily series is chronological and fills absent dates with zero without mutating source', () => {
+test('daily series preserves calendar positions and marks absent observations unknown without mutating source', () => {
   const input = [{ day: '2026-11-03', count: 4 }, { day: '2026-11-01', count: 2 }];
-  const result = completeDailySeries(input, '2026-11-01', '2026-11-04', 'day');
+  const result = dailySeriesWithGaps(input, '2026-11-01', '2026-11-04', 'day');
   assert.deepEqual(result, [
     { day: '2026-11-01', count: 2 },
-    { day: '2026-11-02', count: 0 },
+    { day: '2026-11-02', count: null },
     { day: '2026-11-03', count: 4 },
-    { day: '2026-11-04', count: 0 },
+    { day: '2026-11-04', count: null },
   ]);
   assert.deepEqual(input, [{ day: '2026-11-03', count: 4 }, { day: '2026-11-01', count: 2 }]);
+  assert.deepEqual(dailySeriesWithGaps([{ day: '2026-11-02', count: 0 }], '2026-11-02', '2026-11-02', 'day'), [
+    { day: '2026-11-02', count: 0 },
+  ], 'a reported zero remains distinct from a missing observation');
+});
+
+test('line observations break into separate segments across unknown dates', () => {
+  assert.deepEqual(observedSeriesSegments([3, null, 0, 2, null, null, 4]), [
+    [{ index: 0, value: 3 }],
+    [{ index: 2, value: 0 }, { index: 3, value: 2 }],
+    [{ index: 6, value: 4 }],
+  ]);
 });
 
 test('period comparison uses the immediately preceding inclusive range of equal length', () => {

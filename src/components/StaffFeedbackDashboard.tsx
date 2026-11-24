@@ -13,7 +13,7 @@ import {
   type FeedbackSatisfactionLabel,
 } from '../lib/feedbackDashboard';
 import { LatestRequest } from '../lib/latestRequest';
-import { analyticsDateRange, completeDailySeries, localizedCairoDate, type AnalyticsDatePreset } from '../lib/analyticsDashboard';
+import { analyticsDateRange, dailySeriesWithGaps, localizedCairoDate, type AnalyticsDatePreset } from '../lib/analyticsDashboard';
 import AnalyticsDateFilter from './AnalyticsDateFilter';
 import { BarChart, DonutChart, LineChart, type ChartSeries, type DonutSlice } from './ChartKit';
 
@@ -118,7 +118,7 @@ export default function StaffFeedbackDashboard() {
     return () => { requests.invalidate(); };
   }, [load]);
 
-  const trendRows = report ? completeDailySeries(report.issues.trend, report.date_range.from, report.date_range.to, 'day') : [];
+  const trendRows = report ? dailySeriesWithGaps(report.issues.trend, report.date_range.from, report.date_range.to, 'day') : [];
   const trendCategories = trendRows.map((day) => localizedCairoDate(day.day, language));
   const negativeRows = (report?.recent_negative ?? []).filter((r) => isNegative(r.severity, r.overall_rating));
 

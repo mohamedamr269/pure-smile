@@ -4,7 +4,7 @@ import { bilingual, useLanguage } from '../lib/language-context';
 import { fetchBookingCatalog, type Catalog } from '../lib/onlineBooking';
 import { cairoDateInputValue, currentCairoMonthStart, exportClinicAnalytics, fetchClinicAnalytics, fetchClinicAnalyticsPeriodComparison, fetchClinicKpis, type ClinicAnalytics, type ClinicAnalyticsPeriodComparison, type ClinicKpis } from '../lib/clinicOperations';
 import { LatestRequest } from '../lib/latestRequest';
-import { analyticsDateRange, completeDailySeries, localizedCairoDate, previousEquivalentDateRange, type AnalyticsDatePreset } from '../lib/analyticsDashboard';
+import { analyticsDateRange, dailySeriesWithGaps, localizedCairoDate, previousEquivalentDateRange, type AnalyticsDatePreset } from '../lib/analyticsDashboard';
 import AnalyticsDateFilter from './AnalyticsDateFilter';
 import { BarChart, DonutChart, LineChart, type ChartSeries, type DonutSlice } from './ChartKit';
 
@@ -83,9 +83,7 @@ export default function AdminAnalyticsPanel() {
     try {
       [result, kpiResult, comparisonResult] = await Promise.all([
         fetchClinicAnalytics({ fromDate, toDate, doctor: activeDoctor, service: activeService, status: activeStatus }),
-        activeStatus === 'reschedule_required'
-          ? Promise.resolve({ ok: false as const, code: 'status_not_supported' })
-          : fetchClinicKpis({ fromDate, toDate, doctor: activeDoctor, service: activeService, status: activeStatus }),
+        fetchClinicKpis({ fromDate, toDate, doctor: activeDoctor, service: activeService, status: activeStatus }),
         previousRange
           ? fetchClinicAnalyticsPeriodComparison({
               fromDate, toDate, previousFromDate: previousRange.fromDate, previousToDate: previousRange.toDate,
@@ -109,8 +107,6 @@ export default function AdminAnalyticsPanel() {
     // charts above working and reports the tabs as unavailable.
     if (kpiResult.ok) {
       setKpis(kpiResult.value);
-    } else if (activeStatus === 'reschedule_required') {
-      setKpiError(bilingual(language, 'تفصيل مؤشرات الأداء لا يدعم هذه الحالة؛ يظل مخطط المواعيد المتأثرة متاحًا أعلاه.', 'KPI family breakdown does not support this status; the disrupted appointment chart remains available above.'));
     } else {
       setKpiError(bilingual(language, 'تعذر تحميل مؤشرات الأداء لهذا النطاق.', 'Could not load the KPI families for this range.'));
     }
@@ -143,8 +139,8 @@ export default function AdminAnalyticsPanel() {
   const moneyCompact = (amount: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { style: 'currency', currency: 'EGP', notation: 'compact', maximumFractionDigits: 1 }).format(amount);
   const count = (value: number) => kpiCount(language, value);
   const countCompact = (value: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
-  const dailyVolumeRows = report ? completeDailySeries(report.charts.daily_volume, report.date_range.from, report.date_range.to, 'date') : [];
-  const bookedValueRows = report ? completeDailySeries(report.charts.booked_value_daily, report.date_range.from, report.date_range.to, 'date') : [];
+  const dailyVolumeRows = report ? dailySeriesWithGaps(report.charts.daily_volume, report.date_range.from, report.date_range.to, 'date') : [];
+  const bookedValueRows = report ? dailySeriesWithGaps(report.charts.booked_value_daily, report.date_range.from, report.date_range.to, 'date') : [];
 
   const statusLabel = (key: string) => ({
     confirmed: bilingual(language, 'مؤكد', 'Confirmed'),
@@ -192,6 +188,10 @@ export default function AdminAnalyticsPanel() {
         </tr></thead><tbody>{([
           ['appointments', bilingual(language, 'المواعيد', 'Appointments'), count(comparison.current.appointments), count(comparison.previous.appointments)],
           ['patients', bilingual(language, 'المرضى الفريدون', 'Unique patients'), count(comparison.current.unique_patients), count(comparison.previous.unique_patients)],
+          ...STATUS_KEYS.map((key) => [
+            `status-${key}`, `${bilingual(language, 'الحالة', 'Status')}: ${statusLabel(key)}`,
+            count(comparison.current.status_breakdown[key] ?? 0), count(comparison.previous.status_breakdown[key] ?? 0),
+          ] as [string, string, string, string]),
           ['booked', bilingual(language, 'قيمة الحجوزات المحفوظة · ليست إيراداً', 'Saved booked value · not revenue'), money(comparison.current.booked_value), money(comparison.previous.booked_value)],
           ['revenue', bilingual(language, 'الإيراد المسجل في الدفتر', 'Recorded ledger revenue'), money(comparison.current.recorded_revenue), money(comparison.previous.recorded_revenue)],
           ['expenses', bilingual(language, 'المصروف المسجل في الدفتر', 'Recorded ledger expenses'), money(comparison.current.recorded_expenses), money(comparison.previous.recorded_expenses)],
@@ -250,7 +250,7 @@ export default function AdminAnalyticsPanel() {
               key,
               label: statusLabel(key),
               color: STATUS_COLORS[key],
-              values: dailyVolumeRows.map((day) => Number(day[key] ?? 0)),
+              values: dailyVolumeRows.map((day) => day[key] == null ? null : Number(day[key])),
             }))}
             formatValue={count}
             tableCaption={bilingual(language, 'قيم دقيقة — حجم الحجوزات اليومي', 'Exact values — daily appointment volume')}
@@ -300,7 +300,7 @@ export default function AdminAnalyticsPanel() {
       </div>
 
       <div className="grid lg:grid-cols-2 gap-4">
-        <section className="border border-neutral-200 rounded-xl p-4">
+        <section className="border border-neutral-200 rounded-xl p-4" data-testid="admin-chart-doctor-performance">
           <h4 className="font-semibold text-sm mb-1">{bilingual(language, 'أداء الأطباء', 'Doctor performance')}</h4>
           <p className="text-xs text-neutral-500 mb-2">{bilingual(language, 'عدد المواعيد مقابل الزيارات المكتملة.', 'Appointments versus completed visits.')}</p>
           <BarChart

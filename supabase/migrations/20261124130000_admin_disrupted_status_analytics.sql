@@ -36,45 +36,34 @@ begin
   end if;
 
   if p_status is null or p_status = 'reschedule_required' then
-    select count(*)::int
-      into v_count
-      from public.appointments a
-     where a.appointment_date between p_from_date and p_to_date
-       and a.status = 'reschedule_required'
-       and (p_doctor is null or a.doctor = p_doctor)
-       and (
-         p_service is null
-         or exists (
-           select 1 from public.appointment_services aps
-            where aps.appointment_id = a.id and aps.service = p_service
-         )
-         or (
-           not exists (select 1 from public.appointment_services aps2 where aps2.appointment_id = a.id)
-           and a.service = p_service
-         )
-       );
-
-    select coalesce(jsonb_agg(jsonb_build_object('date', daily.date, 'count', daily.count) order by daily.date), '[]'::jsonb)
-      into v_daily
-      from (
-        select a.appointment_date as date, count(*)::int as count
-          from public.appointments a
-         where a.appointment_date between p_from_date and p_to_date
-           and a.status = 'reschedule_required'
-           and (p_doctor is null or a.doctor = p_doctor)
-           and (
-             p_service is null
-             or exists (
-               select 1 from public.appointment_services aps
-                where aps.appointment_id = a.id and aps.service = p_service
-             )
-             or (
-               not exists (select 1 from public.appointment_services aps2 where aps2.appointment_id = a.id)
-               and a.service = p_service
-             )
+    with filtered as materialized (
+      select a.appointment_date
+        from public.appointments a
+       where a.appointment_date between p_from_date and p_to_date
+         and a.status = 'reschedule_required'
+         and (p_doctor is null or a.doctor = p_doctor)
+         and (
+           p_service is null
+           or exists (
+             select 1 from public.appointment_services aps
+              where aps.appointment_id = a.id and aps.service = p_service
            )
-         group by a.appointment_date
-      ) daily;
+           or (
+             not exists (select 1 from public.appointment_services aps2 where aps2.appointment_id = a.id)
+             and a.service = p_service
+           )
+         )
+    ), daily as (
+      select appointment_date as date, count(*)::int as count
+        from filtered
+       group by appointment_date
+    )
+    select (select count(*)::int from filtered),
+           coalesce((
+             select jsonb_agg(jsonb_build_object('date', daily.date, 'count', daily.count) order by daily.date)
+               from daily
+           ), '[]'::jsonb)
+      into v_count, v_daily;
   end if;
 
   return jsonb_build_object(

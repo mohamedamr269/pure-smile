@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { bilingual, useLanguage } from '../lib/language-context';
 import { fetchBookingCatalog, type Catalog } from '../lib/onlineBooking';
 import { fetchReceptionDashboard } from '../lib/clinicOperations';
-import { analyticsDateRange, completeDailySeries, localizedCairoDate, type AnalyticsDatePreset } from '../lib/analyticsDashboard';
+import { analyticsDateRange, dailySeriesWithGaps, localizedCairoDate, type AnalyticsDatePreset } from '../lib/analyticsDashboard';
 import AnalyticsDateFilter from './AnalyticsDateFilter';
 import {
   receptionDashboardSummaryText,
@@ -101,8 +101,8 @@ export default function StaffReceptionDashboard({
 
   const statusTotal = report ? Object.values(report.summary.status_breakdown ?? {}).reduce((sum, count) => sum + Number(count ?? 0), 0) : 0;
   const maxDoctor = report ? Math.max(1, ...report.doctor_workload.map((d) => d.total)) : 1;
-  const patientActivity = report ? completeDailySeries(report.patient_activity.per_day, report.date_range.from, report.date_range.to, 'date') : [];
-  const maxActivityDay = Math.max(1, ...patientActivity.map((d) => d.new_patients + d.returning_patients));
+  const patientActivity = report ? dailySeriesWithGaps(report.patient_activity.per_day, report.date_range.from, report.date_range.to, 'date') : [];
+  const maxActivityDay = Math.max(1, ...patientActivity.map((d) => (d.new_patients ?? 0) + (d.returning_patients ?? 0)));
   const sortedDoctorWorkload = [...(report?.doctor_workload ?? [])].sort((a, b) => b.total - a.total);
 
   const applyDatePreset = (preset: AnalyticsDatePreset) => {
@@ -345,14 +345,16 @@ export default function StaffReceptionDashboard({
                         <li key={day.date} className="text-xs">
                           <div className="flex justify-between mb-1">
                             <span className="font-medium">{localizedCairoDate(day.date, language)}</span>
-                            <span>
-                              {bilingual(language, 'جديد', 'New')} {day.new_patients} · {bilingual(language, 'متكرر', 'Returning')} {day.returning_patients} · {bilingual(language, 'الإجمالي', 'Total')} {day.new_patients + day.returning_patients}
-                            </span>
+                            {day.new_patients == null || day.returning_patients == null
+                              ? <span className="text-neutral-500">{bilingual(language, 'لا توجد ملاحظة', 'No observation')}</span>
+                              : <span>{bilingual(language, 'جديد', 'New')} {day.new_patients} · {bilingual(language, 'متكرر', 'Returning')} {day.returning_patients} · {bilingual(language, 'الإجمالي', 'Total')} {day.new_patients + day.returning_patients}</span>}
                           </div>
-                          <div className="h-3 rounded bg-neutral-100 overflow-hidden flex" role="img" aria-label={`${day.new_patients} ${bilingual(language, 'جديد', 'new')}, ${day.returning_patients} ${bilingual(language, 'متكرر', 'returning')}`}>
-                            <div className="h-full bg-sky-500" style={{ width: `${Math.round((day.new_patients / maxActivityDay) * 100)}%` }} />
-                            <div className="h-full bg-violet-500" style={{ width: `${Math.round((day.returning_patients / maxActivityDay) * 100)}%` }} />
-                          </div>
+                          {day.new_patients == null || day.returning_patients == null
+                            ? <p className="h-3 rounded border border-dashed border-neutral-300" aria-hidden />
+                            : <div className="h-3 rounded bg-neutral-100 overflow-hidden flex" role="img" aria-label={`${day.new_patients} ${bilingual(language, 'جديد', 'new')}, ${day.returning_patients} ${bilingual(language, 'متكرر', 'returning')}`}>
+                              <div className="h-full bg-sky-500" style={{ width: `${Math.round((day.new_patients / maxActivityDay) * 100)}%` }} />
+                              <div className="h-full bg-violet-500" style={{ width: `${Math.round((day.returning_patients / maxActivityDay) * 100)}%` }} />
+                            </div>}
                         </li>
                       ))}
                     </ul>
