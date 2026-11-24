@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, Loader2, RefreshCw } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language-context';
 import { fetchBookingCatalog, type Catalog } from '../lib/onlineBooking';
-import { cairoDateInputValue, currentCairoMonthStart, exportClinicAnalytics, fetchClinicAnalytics, fetchClinicKpis, type ClinicAnalytics, type ClinicKpis } from '../lib/clinicOperations';
+import { cairoDateInputValue, currentCairoMonthStart, exportClinicAnalytics, fetchClinicAnalytics, fetchClinicAnalyticsPeriodComparison, fetchClinicKpis, type ClinicAnalytics, type ClinicAnalyticsPeriodComparison, type ClinicKpis } from '../lib/clinicOperations';
 import { LatestRequest } from '../lib/latestRequest';
+import { analyticsDateRange, dailySeriesWithGaps, localizedCairoDate, previousEquivalentDateRange, type AnalyticsDatePreset } from '../lib/analyticsDashboard';
+import AnalyticsDateFilter from './AnalyticsDateFilter';
 import { BarChart, DonutChart, LineChart, type ChartSeries, type DonutSlice } from './ChartKit';
 
 // Distinct chart palettes: booked value always violet (saved snapshot money),
@@ -15,12 +17,13 @@ const COLOR_LEDGER_NET = '#00a3f1';
 
 // One shared status color map (no positional copies).
 const STATUS_COLORS: Record<string, string> = {
-  confirmed: '#00a3f1',
-  completed: '#10b98a',
+  pending: '#0ea5e9',
+  confirmed: '#10b981',
+  completed: '#8b5cf6',
   cancelled: '#f43f5e',
-  pending: '#f59e0b',
+  reschedule_required: '#f97316',
 };
-const STATUS_KEYS = ['confirmed', 'completed', 'cancelled', 'pending'] as const;
+const STATUS_KEYS = ['confirmed', 'completed', 'cancelled', 'pending', 'reschedule_required'] as const;
 type StatusKey = typeof STATUS_KEYS[number];
 
 // Issue #94: the administrator KPI families, one tab each. Every family is
@@ -42,12 +45,16 @@ const WEEKDAY_LABELS: Record<number, { ar: string; en: string }> = {
 export default function AdminAnalyticsPanel() {
   const { language } = useLanguage();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [datePreset, setDatePreset] = useState<AnalyticsDatePreset>('thisMonth');
   const [fromDate, setFromDate] = useState(currentCairoMonthStart());
   const [toDate, setToDate] = useState(cairoDateInputValue());
   const [doctor, setDoctor] = useState('');
   const [service, setService] = useState('');
   const [status, setStatus] = useState('');
+  const [chartDrilldown, setChartDrilldown] = useState<{ doctor?: string; service?: string; status?: string } | null>(null);
   const [report, setReport] = useState<ClinicAnalytics | null>(null);
+  const [comparison, setComparison] = useState<ClinicAnalyticsPeriodComparison | null>(null);
+  const [comparisonError, setComparisonError] = useState(false);
   // Issue #94: the KPI families live behind their own tabs, loaded from the
   // same filters in parallel with the chart report.
   const [kpis, setKpis] = useState<ClinicKpis | null>(null);
@@ -57,6 +64,9 @@ export default function AdminAnalyticsPanel() {
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
   const requestVersion = useRef(new LatestRequest());
+  const activeDoctor = chartDrilldown?.doctor ?? doctor;
+  const activeService = chartDrilldown?.service ?? service;
+  const activeStatus = chartDrilldown?.status ?? status;
 
   useEffect(() => { void fetchBookingCatalog().then(setCatalog); }, []);
   const load = useCallback(async () => {
@@ -67,12 +77,19 @@ export default function AdminAnalyticsPanel() {
       setError(bilingual(language, 'تحقق من نطاق التاريخ.', 'Check the date range.'));
       return;
     }
-    setLoading(true); setError(''); setReport(null); setKpis(null); setKpiError('');
-    let result, kpiResult;
+    setLoading(true); setError(''); setReport(null); setComparison(null); setComparisonError(false); setKpis(null); setKpiError('');
+    const previousRange = previousEquivalentDateRange(fromDate, toDate);
+    let result, kpiResult, comparisonResult;
     try {
-      [result, kpiResult] = await Promise.all([
-        fetchClinicAnalytics({ fromDate, toDate, doctor, service, status }),
-        fetchClinicKpis({ fromDate, toDate, doctor, service, status }),
+      [result, kpiResult, comparisonResult] = await Promise.all([
+        fetchClinicAnalytics({ fromDate, toDate, doctor: activeDoctor, service: activeService, status: activeStatus }),
+        fetchClinicKpis({ fromDate, toDate, doctor: activeDoctor, service: activeService, status: activeStatus }),
+        previousRange
+          ? fetchClinicAnalyticsPeriodComparison({
+              fromDate, toDate, previousFromDate: previousRange.fromDate, previousToDate: previousRange.toDate,
+              doctor: activeDoctor, service: activeService, status: activeStatus,
+            })
+          : Promise.resolve({ ok: false as const, code: 'invalid_date_range' }),
       ]);
     } catch {
       if (!requestVersion.current.isCurrent(requestId)) return;
@@ -84,6 +101,8 @@ export default function AdminAnalyticsPanel() {
     setLoading(false);
     if (!result.ok) { setReport(null); setKpis(null); setError(bilingual(language, 'تعذر تحميل التقرير. تأكد من صلاحية الأدمن ونطاق التاريخ.', 'Could not load report. Check administrator access and date range.')); return; }
     setReport(result.value);
+    if (comparisonResult.ok) setComparison(comparisonResult.value);
+    else setComparisonError(true);
     // Independent availability: a KPI refusal (or older stack) keeps the
     // charts above working and reports the tabs as unavailable.
     if (kpiResult.ok) {
@@ -91,13 +110,21 @@ export default function AdminAnalyticsPanel() {
     } else {
       setKpiError(bilingual(language, 'تعذر تحميل مؤشرات الأداء لهذا النطاق.', 'Could not load the KPI families for this range.'));
     }
-  }, [doctor, fromDate, language, service, status, toDate]);
+  }, [activeDoctor, activeService, activeStatus, fromDate, language, toDate]);
 
   useEffect(() => {
     const requests = requestVersion.current;
     void load();
     return () => { requests.invalidate(); };
   }, [load]);
+  const applyDatePreset = (preset: AnalyticsDatePreset) => {
+    setDatePreset(preset);
+    if (preset !== 'custom') {
+      const range = analyticsDateRange(preset);
+      setFromDate(range.fromDate);
+      setToDate(range.toDate);
+    }
+  };
   const exportReport = async (format: 'pdf' | 'xlsx') => {
     if (!report) return;
     setExporting(true); setError('');
@@ -112,12 +139,15 @@ export default function AdminAnalyticsPanel() {
   const moneyCompact = (amount: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { style: 'currency', currency: 'EGP', notation: 'compact', maximumFractionDigits: 1 }).format(amount);
   const count = (value: number) => kpiCount(language, value);
   const countCompact = (value: number) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
+  const dailyVolumeRows = report ? dailySeriesWithGaps(report.charts.daily_volume, report.date_range.from, report.date_range.to, 'date') : [];
+  const bookedValueRows = report ? dailySeriesWithGaps(report.charts.booked_value_daily, report.date_range.from, report.date_range.to, 'date') : [];
 
   const statusLabel = (key: string) => ({
     confirmed: bilingual(language, 'مؤكد', 'Confirmed'),
     completed: bilingual(language, 'مكتمل', 'Completed'),
     cancelled: bilingual(language, 'ملغي', 'Cancelled'),
     pending: bilingual(language, 'قيد الانتظار', 'Pending'),
+    reschedule_required: bilingual(language, 'يحتاج إعادة جدولة', 'Reschedule required'),
   }[key] ?? key);
 
   // Top-clamp helper for wide categorical charts: both the bars and the
@@ -126,18 +156,51 @@ export default function AdminAnalyticsPanel() {
 
   return <div className="space-y-5" data-testid="admin-analytics-panel">
     <header><h3 className="font-bold text-lg">{bilingual(language, 'تحليلات العيادة والتقارير', 'Clinic analytics and reports')}</h3><p className="text-xs text-neutral-500">{bilingual(language, 'الرسوم البيانية تفعل الفلاتر: نطاق تاريخ القاهرة، الطبيب، الخدمة، وحالة الحجز. القيمة المحفوظة للحجوزات تُقرأ من أسعار وقت الحجز المحفوظة فقط، بينما الإيرادات والمصروفات والصافي تُقرأ من قيود الدفتر المسجلة فقط.', 'Charts respond to the filters: Cairo date range, doctor, service, and appointment status. Booked value reads only the saved appointment-time price snapshots, while revenue, expenses, and net read only from the recorded finance ledger.')}</p></header>
-    <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 rounded-xl border border-neutral-200 p-4">
-      <label className="text-xs">{bilingual(language, 'من تاريخ القاهرة', 'From date (Cairo)')}<input type="date" className="input-field mt-1" value={fromDate} onChange={(event) => setFromDate(event.target.value)} /></label>
-      <label className="text-xs">{bilingual(language, 'إلى تاريخ القاهرة', 'Through date (Cairo)')}<input type="date" className="input-field mt-1" min={fromDate} value={toDate} onChange={(event) => setToDate(event.target.value)} /></label>
-      <label className="text-xs">{bilingual(language, 'الطبيب', 'Doctor')}<select className="input-field mt-1" value={doctor} onChange={(event) => setDoctor(event.target.value)}><option value="">{bilingual(language, 'كل الأطباء', 'All doctors')}</option>{catalog?.doctors.map((item) => <option key={item.slug} value={item.slug}>{language === 'ar' ? item.name_ar : item.name_en}</option>)}</select></label>
-      <label className="text-xs">{bilingual(language, 'الخدمة', 'Service')}<select className="input-field mt-1" value={service} onChange={(event) => setService(event.target.value)}><option value="">{bilingual(language, 'كل الخدمات', 'All services')}</option>{catalog?.services.map((item) => <option key={item.slug} value={item.slug}>{language === 'ar' ? item.name_ar : item.name_en}</option>)}</select></label>
-      <label className="text-xs">{bilingual(language, 'حالة الحجز', 'Appointment status')}<select className="input-field mt-1" value={status} onChange={(event) => setStatus(event.target.value)}><option value="">{bilingual(language, 'كل الحالات', 'All statuses')}</option><option value="confirmed">{bilingual(language, 'مؤكد', 'Confirmed')}</option><option value="completed">{bilingual(language, 'مكتمل', 'Completed')}</option><option value="cancelled">{bilingual(language, 'ملغي', 'Cancelled')}</option><option value="pending">{bilingual(language, 'قيد الانتظار', 'Pending')}</option></select></label>
+    <div className="grid sm:grid-cols-2 lg:grid-cols-6 gap-3 rounded-xl border border-neutral-200 p-4">
+      <AnalyticsDateFilter
+        language={language} preset={datePreset} fromDate={fromDate} toDate={toDate}
+        onPresetChange={applyDatePreset}
+        onFromDateChange={(value) => { setDatePreset('custom'); setFromDate(value); }}
+        onToDateChange={(value) => { setDatePreset('custom'); setToDate(value); }}
+        onRefresh={() => void load()} loading={loading}
+        refreshLabel={bilingual(language, 'تحديث التقرير', 'Refresh report')}
+      />
+      <label className="text-xs">{bilingual(language, 'الطبيب', 'Doctor')}<select className="input-field mt-1" value={activeDoctor} onChange={(event) => { setDoctor(event.target.value); setChartDrilldown((current) => current ? { ...current, doctor: undefined } : current); }}><option value="">{bilingual(language, 'كل الأطباء', 'All doctors')}</option>{catalog?.doctors.map((item) => <option key={item.slug} value={item.slug}>{language === 'ar' ? item.name_ar : item.name_en}</option>)}</select></label>
+      <label className="text-xs">{bilingual(language, 'الخدمة', 'Service')}<select className="input-field mt-1" value={activeService} onChange={(event) => { setService(event.target.value); setChartDrilldown((current) => current ? { ...current, service: undefined } : current); }}><option value="">{bilingual(language, 'كل الخدمات', 'All services')}</option>{catalog?.services.map((item) => <option key={item.slug} value={item.slug}>{language === 'ar' ? item.name_ar : item.name_en}</option>)}</select></label>
+      <label className="text-xs">{bilingual(language, 'حالة الحجز', 'Appointment status')}<select className="input-field mt-1" value={activeStatus} onChange={(event) => { setStatus(event.target.value); setChartDrilldown((current) => current ? { ...current, status: undefined } : current); }}><option value="">{bilingual(language, 'كل الحالات', 'All statuses')}</option><option value="confirmed">{bilingual(language, 'مؤكد', 'Confirmed')}</option><option value="completed">{bilingual(language, 'مكتمل', 'Completed')}</option><option value="cancelled">{bilingual(language, 'ملغي', 'Cancelled')}</option><option value="pending">{bilingual(language, 'قيد الانتظار', 'Pending')}</option><option value="reschedule_required">{bilingual(language, 'يحتاج إعادة جدولة', 'Reschedule required')}</option></select></label>
     </div>
-    <div className="flex flex-wrap gap-2"><button className="btn-outline text-xs" disabled={loading} onClick={() => void load()}>{loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}{bilingual(language, 'تحديث التقرير', 'Refresh report')}</button><button className="btn-primary text-xs" disabled={!report || loading || exporting} onClick={() => void exportReport('pdf')}><Download className="w-4 h-4" />{bilingual(language, 'تصدير PDF', 'Export PDF')}</button><button className="btn-primary text-xs" disabled={!report || loading || exporting} onClick={() => void exportReport('xlsx')}><Download className="w-4 h-4" />{bilingual(language, 'تصدير Excel', 'Export Excel')}</button></div>
+    {chartDrilldown && Object.values(chartDrilldown).some(Boolean) && <button type="button" className="btn-outline text-xs" onClick={() => setChartDrilldown(null)}>
+      {bilingual(language, 'مسح تحديد الرسم مع الاحتفاظ بالفترة', 'Clear chart selection (keep date range)')}
+    </button>}
+    <div className="flex flex-wrap gap-2"><button className="btn-primary text-xs" disabled={!report || loading || exporting} onClick={() => void exportReport('pdf')}><Download className="w-4 h-4" />{bilingual(language, 'تصدير PDF', 'Export PDF')}</button><button className="btn-primary text-xs" disabled={!report || loading || exporting} onClick={() => void exportReport('xlsx')}><Download className="w-4 h-4" />{bilingual(language, 'تصدير Excel', 'Export Excel')}</button></div>
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
     {loading && <p className="text-sm text-neutral-500" aria-live="polite">{bilingual(language, 'جارٍ حساب التقرير...', 'Calculating report...')}</p>}
     {report && <>
-      <p className="text-xs text-neutral-500">{bilingual(language, `الفترة: ${report.date_range.from} – ${report.date_range.to} · القاهرة · ج.م`, `Period: ${report.date_range.from} – ${report.date_range.to} · Cairo · EGP`)}</p>
+      <p className="text-xs text-neutral-500">{bilingual(language, `الفترة: ${localizedCairoDate(report.date_range.from, language)} – ${localizedCairoDate(report.date_range.to, language)} · القاهرة · ج.م`, `Period: ${localizedCairoDate(report.date_range.from, language)} – ${localizedCairoDate(report.date_range.to, language)} · Cairo · EGP`)}</p>
+
+      {comparison && <section className="rounded-xl border border-neutral-200 p-4" data-testid="admin-period-comparison">
+        <h4 className="mb-1 text-sm font-semibold">{bilingual(language, 'مقارنة بالفترة السابقة المماثلة', 'Compared with the previous equivalent period')}</h4>
+        <p className="mb-3 text-xs text-neutral-500">{bilingual(language, `${localizedCairoDate(comparison.current_range.from, language)} – ${localizedCairoDate(comparison.current_range.to, language)} مقابل ${localizedCairoDate(comparison.previous_range.from, language)} – ${localizedCairoDate(comparison.previous_range.to, language)} · القاهرة`, `${localizedCairoDate(comparison.current_range.from, language)} – ${localizedCairoDate(comparison.current_range.to, language)} vs ${localizedCairoDate(comparison.previous_range.from, language)} – ${localizedCairoDate(comparison.previous_range.to, language)} · Cairo`)}</p>
+        <div className="overflow-x-auto"><table className="w-full min-w-96 text-xs"><thead><tr>
+          <th className="text-start">{bilingual(language, 'المؤشر', 'Metric')}</th>
+          <th className="text-start">{bilingual(language, 'الفترة المختارة', 'Selected period')}</th>
+          <th className="text-start">{bilingual(language, 'الفترة السابقة', 'Previous period')}</th>
+        </tr></thead><tbody>{([
+          ['appointments', bilingual(language, 'المواعيد', 'Appointments'), count(comparison.current.appointments), count(comparison.previous.appointments)],
+          ['patients', bilingual(language, 'المرضى الفريدون', 'Unique patients'), count(comparison.current.unique_patients), count(comparison.previous.unique_patients)],
+          ...STATUS_KEYS.map((key) => [
+            `status-${key}`, `${bilingual(language, 'الحالة', 'Status')}: ${statusLabel(key)}`,
+            count(comparison.current.status_breakdown[key] ?? 0), count(comparison.previous.status_breakdown[key] ?? 0),
+          ] as [string, string, string, string]),
+          ['booked', bilingual(language, 'قيمة الحجوزات المحفوظة · ليست إيراداً', 'Saved booked value · not revenue'), money(comparison.current.booked_value), money(comparison.previous.booked_value)],
+          ['revenue', bilingual(language, 'الإيراد المسجل في الدفتر', 'Recorded ledger revenue'), money(comparison.current.recorded_revenue), money(comparison.previous.recorded_revenue)],
+          ['expenses', bilingual(language, 'المصروف المسجل في الدفتر', 'Recorded ledger expenses'), money(comparison.current.recorded_expenses), money(comparison.previous.recorded_expenses)],
+          ['net', bilingual(language, 'الصافي المسجل في الدفتر', 'Recorded ledger net'), money(comparison.current.recorded_net), money(comparison.previous.recorded_net)],
+        ] as Array<[string, string, string, string]>).map(([key, label, current, previous]) => <tr key={key}>
+          <th scope="row" className="py-1 text-start font-medium">{label}</th><td className="py-1">{current}</td><td className="py-1">{previous}</td>
+        </tr>)}</tbody></table></div>
+      </section>}
+      {!comparison && comparisonError && <p className="text-xs text-amber-700" role="note">{bilingual(language, 'تعذرت مقارنة الفترة السابقة؛ بقية التحليلات متاحة.', 'The previous-period comparison is unavailable; the rest of analytics remains available.')}</p>}
 
       {/* Issue #94: the KPI tabs — five server-computed families sharing the
           report's filters. Every number below comes from the
@@ -178,20 +241,21 @@ export default function AdminAnalyticsPanel() {
       {report.booked_value.unpriced_appointments > 0 && <p className="text-xs text-amber-700">{bilingual(language, `${count(report.booked_value.unpriced_appointments)} موعد بلا سعر محفوظ (محجوز قبل #85 أو خدمة غير مسعّرة) يظهر كقيمة صفر ولا يُستعاد سعره من كتالوج اليوم.`, `${count(report.booked_value.unpriced_appointments)} appointment(s) without a saved price (booked before #85 or unpriced services) count as zero and are never re-quoted from today's catalog.`)}</p>}
 
       <div className="grid lg:grid-cols-2 gap-4">
-        <section className="border border-neutral-200 rounded-xl p-4 lg:col-span-2">
+        <section className="border border-neutral-200 rounded-xl p-4 lg:col-span-2" data-testid="admin-chart-status-trend">
           <h4 className="font-semibold text-sm mb-1">{bilingual(language, 'حجم الحجوزات اليومي حسب الحالة', 'Daily appointment volume by status')}</h4>
           <p className="text-xs text-neutral-500 mb-2">{bilingual(language, 'يتفاعل مع كل الفلاتر.', 'Responds to every filter.')}</p>
           <LineChart
-            categories={report.charts.daily_volume.map((day) => day.date)}
+            categories={dailyVolumeRows.map((day) => localizedCairoDate(day.date, language))}
             series={STATUS_KEYS.map((key: StatusKey): ChartSeries => ({
               key,
               label: statusLabel(key),
               color: STATUS_COLORS[key],
-              values: report.charts.daily_volume.map((day) => Number(day[key] ?? 0)),
+              values: dailyVolumeRows.map((day) => day[key] == null ? null : Number(day[key])),
             }))}
             formatValue={count}
             tableCaption={bilingual(language, 'قيم دقيقة — حجم الحجوزات اليومي', 'Exact values — daily appointment volume')}
             ariaLabel={bilingual(language, 'رسم الخط: حجم الحجوزات اليومي حسب الحالة', 'Line chart: daily appointment volume by status')}
+            rangeBrush
           />
         </section>
         <section className="border border-neutral-200 rounded-xl p-4">
@@ -207,17 +271,19 @@ export default function AdminAnalyticsPanel() {
             formatValue={count}
             tableCaption={bilingual(language, 'قيم دقيقة — توزيع الحالات', 'Exact values — status breakdown')}
             ariaLabel={bilingual(language, 'رسم دائري: توزيع حالات الحجوزات', 'Donut chart: appointment status breakdown')}
+            onSliceSelect={(key) => setChartDrilldown((current) => ({ ...current, status: key }))}
           />
         </section>
         <section className="border border-neutral-200 rounded-xl p-4">
           <h4 className="font-semibold text-sm mb-1">{bilingual(language, 'القيمة المحفوظة للحجوزات يومياً', 'Saved booked value per day')}</h4>
           <p className="text-xs text-amber-700 mb-2">{bilingual(language, 'مجموع أسعار وقت الحجز المحفوظة — مختلف عن القيود المسجلة في الدفتر؛ الزيارة المطابقة تُحتسب بقيمتها الكاملة المحفوظة.', 'Sum of saved booking-time prices — distinct from recorded ledger amounts; a matching visit contributes its full saved visit total.')}</p>
           <LineChart
-            categories={report.charts.booked_value_daily.map((day) => day.date)}
-            series={[{ key: 'booked_total', label: bilingual(language, 'القيمة المحفوظة', 'Saved booked value'), color: COLOR_BOOKED, values: report.charts.booked_value_daily.map((day) => day.booked_total) }]}
+            categories={bookedValueRows.map((day) => localizedCairoDate(day.date, language))}
+            series={[{ key: 'booked_total', label: bilingual(language, 'القيمة المحفوظة', 'Saved booked value'), color: COLOR_BOOKED, values: bookedValueRows.map((day) => day.booked_total) }]}
             formatValue={moneyCompact}
             tableCaption={bilingual(language, 'قيم دقيقة — القيمة المحفوظة يومياً', 'Exact values — daily saved booked value')}
             ariaLabel={bilingual(language, 'رسم الخط: القيمة المحفوظة للحجوزات يومياً', 'Line chart: daily saved booked value')}
+            rangeBrush
           />
         </section>
         <section className="border border-neutral-200 rounded-xl p-4">
@@ -234,7 +300,7 @@ export default function AdminAnalyticsPanel() {
       </div>
 
       <div className="grid lg:grid-cols-2 gap-4">
-        <section className="border border-neutral-200 rounded-xl p-4">
+        <section className="border border-neutral-200 rounded-xl p-4" data-testid="admin-chart-doctor-performance">
           <h4 className="font-semibold text-sm mb-1">{bilingual(language, 'أداء الأطباء', 'Doctor performance')}</h4>
           <p className="text-xs text-neutral-500 mb-2">{bilingual(language, 'عدد المواعيد مقابل الزيارات المكتملة.', 'Appointments versus completed visits.')}</p>
           <BarChart
@@ -246,6 +312,7 @@ export default function AdminAnalyticsPanel() {
             formatValue={count}
             tableCaption={bilingual(language, 'قيم دقيقة — أداء الأطباء', 'Exact values — doctor performance')}
             ariaLabel={bilingual(language, 'رسم أعمدة: أداء الأطباء', 'Bar chart: doctor performance')}
+            onCategorySelect={(index) => setChartDrilldown((current) => ({ ...current, doctor: report.charts.doctor_performance[index]?.doctor_slug }))}
           />
         </section>
         <section className="border border-neutral-200 rounded-xl p-4">
@@ -257,6 +324,7 @@ export default function AdminAnalyticsPanel() {
             formatValue={countCompact}
             tableCaption={bilingual(language, 'قيم دقيقة — أعلى 12 خدمة مطلوبة', 'Exact values — top 12 requested services')}
             ariaLabel={bilingual(language, 'رسم أعمدة: الخدمات المطلوبة', 'Bar chart: requested service volume')}
+            onCategorySelect={(index) => setChartDrilldown((current) => ({ ...current, service: topRows(report.service_volumes)[index]?.service_slug }))}
           />
         </section>
         <section className="border border-neutral-200 rounded-xl p-4">
@@ -290,7 +358,7 @@ export default function AdminAnalyticsPanel() {
       <section className="border border-neutral-200 rounded-xl p-4">
         <h4 className="font-semibold text-sm mb-2">{bilingual(language, 'الدفتر اليومي (قيود مسجلة)', 'Daily ledger (recorded entries)')}</h4>
         <p className="mb-2 text-xs text-emerald-700">{bilingual(language, 'يعكس القيود المسجلة فقط؛ لا يُستنتج من أسعار الحجز المحفوظة.', 'Reflected recorded entries only; never inferred from the saved booking prices.')}</p>
-        <div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr><th>{bilingual(language, 'التاريخ', 'Date')}</th><th>{bilingual(language, 'الإيراد', 'Revenue')}</th><th>{bilingual(language, 'المصروف', 'Expenses')}</th><th>{bilingual(language, 'الصافي', 'Net')}</th></tr></thead><tbody>{report.finance.daily_ledger.map((item) => <tr key={item.date}><td>{item.date}</td><td>{money(item.revenue)}</td><td>{money(item.expenses)}</td><td>{money(item.net)}</td></tr>)}</tbody></table></div>
+        <div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr><th className="text-start">{bilingual(language, 'التاريخ', 'Date')}</th><th className="text-start">{bilingual(language, 'الإيراد', 'Revenue')}</th><th className="text-start">{bilingual(language, 'المصروف', 'Expenses')}</th><th className="text-start">{bilingual(language, 'الصافي', 'Net')}</th></tr></thead><tbody>{report.finance.daily_ledger.map((item) => <tr key={item.date}><td>{localizedCairoDate(item.date, language)}</td><td>{money(item.revenue)}</td><td>{money(item.expenses)}</td><td>{money(item.net)}</td></tr>)}</tbody><tfoot><tr className="border-t font-semibold"><th scope="row" className="py-2 text-start">{bilingual(language, 'الإجمالي للفترة', 'Period total')}</th><td>{money(report.finance.total_revenue)}</td><td>{money(report.finance.total_expenses)}</td><td>{money(report.finance.net_income)}</td></tr></tfoot></table></div>
       </section>
       <p className="text-xs text-neutral-500">{bilingual(language, 'القيمة المحفوظة للحجوزات تتبع كل الفلاتر؛ قيود الدفتر تتبع نطاق التاريخ فقط.', 'Booked value follows every filter; ledger entries follow the date range only.')}</p>
     </>}

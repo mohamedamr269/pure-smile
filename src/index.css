@@ -34,6 +34,15 @@ body {
 
 html[lang='ar'] body { font-family: 'IBM Plex Sans Arabic', 'Inter', system-ui, sans-serif; }
 html[lang='ar'] .font-display { font-family: 'IBM Plex Sans Arabic', 'Inter', sans-serif; }
+html[lang='en'] :is(h1, h2, .section-title) {
+  font-optical-sizing: auto;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+html[lang='ar'] :is(h1, h2, .section-title) {
+  letter-spacing: normal;
+  text-wrap: balance;
+}
 
 ::selection { background: #bfe5df; color: #102c2a; }
 
@@ -118,6 +127,9 @@ html[lang='ar'] .font-display { font-family: 'IBM Plex Sans Arabic', 'Inter', sa
 
 .chat-panel {
   transform-origin: bottom right;
+  background-color: rgb(255 255 255 / 96%);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+  backdrop-filter: blur(22px) saturate(150%);
   transition: opacity var(--motion-panel) var(--motion-ease),
     transform var(--motion-panel) var(--motion-ease),
     visibility var(--motion-panel) linear;
@@ -133,19 +145,48 @@ html[dir='ltr'] .chat-panel { transform-origin: bottom left; }
 }
 
 .mobile-nav-panel {
-  transform-origin: top center;
+  transform-origin: top right;
+  background-color: rgb(255 255 255 / 88%);
+  -webkit-backdrop-filter: blur(20px) saturate(155%);
+  backdrop-filter: blur(20px) saturate(155%);
+  box-shadow: 0 12px 28px rgb(23 33 31 / 10%);
   transition: opacity var(--motion-panel) var(--motion-ease),
     transform var(--motion-panel) var(--motion-ease),
     visibility var(--motion-panel) linear;
 }
 .mobile-nav-panel[data-open='false'] {
   opacity: 0;
-  transform: translateY(-6px);
+  transform: translateY(-6px) scale(0.985);
   visibility: hidden;
   transition-delay: 0ms, 0ms, var(--motion-panel);
   pointer-events: none;
 }
-.mobile-nav-panel[data-open='true'] { opacity: 1; transform: translateY(0); visibility: visible; }
+.mobile-nav-panel[data-open='true'] { opacity: 1; transform: translateY(0) scale(1); visibility: visible; }
+
+html[dir='ltr'] .mobile-nav-panel { transform-origin: top left; }
+
+.site-header-material {
+  background-color: rgb(255 255 255 / 72%);
+  -webkit-backdrop-filter: blur(18px) saturate(155%);
+  backdrop-filter: blur(18px) saturate(155%);
+  border-bottom: 1px solid transparent;
+  transition: background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+}
+.site-header-material[data-scrolled='true'] {
+  background-color: rgb(255 255 255 / 88%);
+  border-bottom-color: rgb(220 228 224 / 75%);
+  box-shadow: 0 1px 8px rgb(23 33 31 / 5%);
+}
+
+.btn-primary, .btn-accent, .btn-outline, .btn-ghost {
+  transition-property: color, background-color, border-color, transform;
+  transition-duration: 150ms;
+  transition-timing-function: ease-out;
+}
+.btn-primary:active, .btn-accent:active, .btn-outline:active, .btn-ghost:active {
+  transform: scale(0.985);
+  transition-duration: 90ms;
+}
 
 .chat-bubble-user { border-end-end-radius: 4px; }
 .chat-bubble-agent { border-end-start-radius: 4px; }
@@ -156,7 +197,11 @@ html[dir='ltr'] .chat-panel { transform-origin: bottom left; }
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  header { background-color: #fff !important; backdrop-filter: none !important; }
+  .site-header-material, .chat-panel, .mobile-nav-panel {
+    background-color: #fff !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

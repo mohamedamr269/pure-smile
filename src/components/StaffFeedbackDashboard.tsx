@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2, Phone, RefreshCw } from 'lucide-react';
+import { Phone } from 'lucide-react';
 import { bilingual, useLanguage } from '../lib/language-context';
 import { fetchBookingCatalog, type Catalog } from '../lib/onlineBooking';
 import { fetchFeedbackDashboard } from '../lib/clinicOperations';
@@ -13,6 +13,8 @@ import {
   type FeedbackSatisfactionLabel,
 } from '../lib/feedbackDashboard';
 import { LatestRequest } from '../lib/latestRequest';
+import { analyticsDateRange, dailySeriesWithGaps, localizedCairoDate, type AnalyticsDatePreset } from '../lib/analyticsDashboard';
+import AnalyticsDateFilter from './AnalyticsDateFilter';
 import { BarChart, DonutChart, LineChart, type ChartSeries, type DonutSlice } from './ChartKit';
 
 // Staff feedback dashboard (issue #164, parent spec #156): the feedback tab
@@ -68,6 +70,7 @@ export default function StaffFeedbackDashboard() {
   const { language } = useLanguage();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [tab, setTab] = useState<TabKey>('overview');
+  const [datePreset, setDatePreset] = useState<AnalyticsDatePreset>('last30');
   const [filters, setFilters] = useState(defaultFeedbackFilters);
   const [report, setReport] = useState<FeedbackDashboard | null>(null);
   const [loading, setLoading] = useState(true);
@@ -115,7 +118,8 @@ export default function StaffFeedbackDashboard() {
     return () => { requests.invalidate(); };
   }, [load]);
 
-  const trendCategories = report?.issues.trend.map((d) => d.day) ?? [];
+  const trendRows = report ? dailySeriesWithGaps(report.issues.trend, report.date_range.from, report.date_range.to, 'day') : [];
+  const trendCategories = trendRows.map((day) => localizedCairoDate(day.day, language));
   const negativeRows = (report?.recent_negative ?? []).filter((r) => isNegative(r.severity, r.overall_rating));
 
   const tabLabels: Record<TabKey, { ar: string; en: string }> = {
@@ -130,14 +134,19 @@ export default function StaffFeedbackDashboard() {
     { key: 'feedback-kpi-total', labelAr: 'إجمالي التقييمات', labelEn: 'Total submissions',
       value: String(report.overview.total_submissions) },
     { key: 'feedback-kpi-rating', labelAr: 'متوسط التقييم', labelEn: 'Average rating',
-      value: report.overview.average_rating == null ? bilingual(language, 'لا يوجد', 'None') : String(report.overview.average_rating) },
+      value: report.overview.average_rating == null ? bilingual(language, 'لا يوجد', 'None') : `${report.overview.average_rating}/5` },
     { key: 'feedback-kpi-satisfaction', labelAr: 'نسبة الرضا', labelEn: 'Satisfaction rate',
-      value: formatFeedbackRate(report.overview.satisfaction_rate, language) },
+      value: formatFeedbackRate(report.overview.satisfaction_rate, language), hintAr: `من ${report.overview.analyzed} تقييمات تم تحليلها`, hintEn: `of ${report.overview.analyzed} analyzed submissions` },
     { key: 'feedback-kpi-contact', labelAr: 'طلبات التواصل', labelEn: 'Contact-request rate',
-      value: formatFeedbackRate(report.overview.contact_request_rate, language) },
+      value: formatFeedbackRate(report.overview.contact_request_rate, language), hintAr: `من ${report.overview.total_submissions} تقييمات`, hintEn: `of ${report.overview.total_submissions} submissions` },
     { key: 'feedback-kpi-analyzed', labelAr: 'تم تحليلها', labelEn: 'Analyzed',
       value: String(report.overview.analyzed) },
   ] : [];
+
+  const applyDatePreset = (preset: AnalyticsDatePreset) => {
+    setDatePreset(preset);
+    if (preset !== 'custom') setFilters((current) => ({ ...current, ...analyticsDateRange(preset) }));
+  };
 
   return (
     <div className="space-y-5" data-testid="feedback-dashboard-panel">
@@ -156,26 +165,15 @@ export default function StaffFeedbackDashboard() {
 
       {/* Filters: date window, service, doctor, rating, and satisfaction
           label all combine server-side and apply to EVERY tab. */}
-      <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 rounded-xl border border-neutral-200 p-4">
-        <label className="text-xs">
-          {bilingual(language, 'من تاريخ (القاهرة)', 'From date (Cairo)')}
-          <input
-            type="date"
-            className="input-field mt-1"
-            value={filters.fromDate}
-            onChange={(e) => setFilters((f) => ({ ...f, fromDate: e.target.value }))}
-          />
-        </label>
-        <label className="text-xs">
-          {bilingual(language, 'إلى تاريخ (القاهرة)', 'To date (Cairo)')}
-          <input
-            type="date"
-            className="input-field mt-1"
-            min={filters.fromDate}
-            value={filters.toDate}
-            onChange={(e) => setFilters((f) => ({ ...f, toDate: e.target.value }))}
-          />
-        </label>
+      <div className="grid sm:grid-cols-2 lg:grid-cols-6 gap-3 rounded-xl border border-neutral-200 p-4">
+        <AnalyticsDateFilter
+          language={language} preset={datePreset} fromDate={filters.fromDate} toDate={filters.toDate}
+          onPresetChange={applyDatePreset}
+          onFromDateChange={(value) => { setDatePreset('custom'); setFilters((f) => ({ ...f, fromDate: value })); }}
+          onToDateChange={(value) => { setDatePreset('custom'); setFilters((f) => ({ ...f, toDate: value })); }}
+          onRefresh={() => void load()} loading={loading}
+          refreshLabel={bilingual(language, 'تحديث اللوحة', 'Refresh dashboard')}
+        />
         <label className="text-xs">
           {bilingual(language, 'الخدمة', 'Service')}
           <select
@@ -232,13 +230,6 @@ export default function StaffFeedbackDashboard() {
         </div>
       </div>
 
-      <div className="flex flex-wrap gap-2">
-        <button className="btn-outline text-xs" disabled={loading} onClick={() => void load()}>
-          {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-          {bilingual(language, 'تحديث اللوحة', 'Refresh dashboard')}
-        </button>
-      </div>
-
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
       {loading && (
         <p className="text-sm text-neutral-500" data-testid="feedback-dashboard-loading">
@@ -254,13 +245,24 @@ export default function StaffFeedbackDashboard() {
           <p className="text-xs text-neutral-500">
             {bilingual(
               language,
-              `الفترة: ${report.date_range.from} – ${report.date_range.to} · اليوم بتوقيت القاهرة: ${report.cairo_today}`,
-              `Period: ${report.date_range.from} – ${report.date_range.to} · Cairo today: ${report.cairo_today}`,
+            `الفترة: ${localizedCairoDate(report.date_range.from, language)} – ${localizedCairoDate(report.date_range.to, language)} · اليوم بتوقيت القاهرة: ${localizedCairoDate(report.cairo_today, language)}`,
+              `Period: ${localizedCairoDate(report.date_range.from, language)} – ${localizedCairoDate(report.date_range.to, language)} · Cairo today: ${localizedCairoDate(report.cairo_today, language)}`,
             )}
           </p>
 
+          <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4" aria-label={bilingual(language, 'تقييمات سلبية للمراجعة', 'Negative feedback for review')} data-testid="feedback-priority-work">
+            <div>
+              <p className="text-xs font-medium text-rose-800">{bilingual(language, 'أحدث التقييمات السلبية المتاحة', 'Latest available negative feedback')}</p>
+              <p className="text-[11px] text-rose-700">{bilingual(language, 'يعرض التقرير حتى 10 عناصر حديثة ضمن الفلاتر الحالية.', 'The report supplies up to 10 recent items under the current filters.')}</p>
+              <strong className="text-2xl tabular-nums text-rose-900">{negativeRows.length}</strong>
+            </div>
+            <button type="button" className="btn-outline text-xs" onClick={() => setTab('recent')}>
+              {bilingual(language, 'مراجعة التقييمات', 'Review feedback')}
+            </button>
+          </section>
+
           {/* The five inner tabs; the filters above apply to every one. */}
-          <div className="flex gap-1 border-b border-neutral-200 overflow-x-auto" role="tablist" aria-label={bilingual(language, 'أقسام لوحة التقييمات', 'Feedback dashboard sections')}>
+          <div className="flex flex-wrap gap-1 border-b border-neutral-200" role="tablist" aria-label={bilingual(language, 'أقسام لوحة التقييمات', 'Feedback dashboard sections')}>
             {TAB_KEYS.map((key) => (
               <button
                 key={key}
@@ -287,10 +289,28 @@ export default function StaffFeedbackDashboard() {
                   >
                     <p className="text-xs text-neutral-500">{bilingual(language, kpi.labelAr, kpi.labelEn)}</p>
                     <strong className="text-lg" data-testid={kpi.key}>{kpi.value}</strong>
+                    {'hintAr' in kpi && kpi.hintAr && <p className="mt-1 text-[11px] text-neutral-500">{bilingual(language, kpi.hintAr, kpi.hintEn ?? '')}</p>}
                   </article>
                 ))}
               </div>
-              {report.issues.trend.length > 0 && (
+              <figure className="border border-neutral-200 rounded-xl p-4" data-testid="feedback-chart-rating-distribution">
+                <figcaption className="font-semibold text-sm mb-3">
+                  {bilingual(language, 'توزيع التقييمات من 1 إلى 5', 'Rating distribution from 1 to 5')}
+                </figcaption>
+                <BarChart
+                  categories={report.overview.rating_distribution.map((item) => String(item.rating))}
+                  series={[{
+                    key: 'rating-count',
+                    label: bilingual(language, 'عدد التقييمات', 'Submissions'),
+                    color: COLOR_RATING,
+                    values: report.overview.rating_distribution.map((item) => item.count),
+                  }]}
+                  formatValue={(value) => new Intl.NumberFormat(language === 'ar' ? 'ar-EG' : 'en-GB', { maximumFractionDigits: 0 }).format(value)}
+                  tableCaption={bilingual(language, 'القيم الدقيقة - توزيع التقييمات', 'Exact values - rating distribution')}
+                  ariaLabel={bilingual(language, 'توزيع عدد التقييمات لكل درجة من 1 إلى 5', 'Feedback counts for each rating from 1 to 5')}
+                />
+              </figure>
+              {trendRows.length > 0 && (
                 <figure className="border border-neutral-200 rounded-xl p-4" data-testid="feedback-chart-trend">
                   <figcaption className="font-semibold text-sm mb-3">
                     {bilingual(language, 'حجم التقييمات والسلبيات حسب يوم الزيارة', 'Feedback volume and negative share by visit day')}
@@ -298,8 +318,8 @@ export default function StaffFeedbackDashboard() {
                   <LineChart
                     categories={trendCategories}
                     series={[
-                      { key: 'submissions', label: bilingual(language, 'كل التقييمات', 'All submissions'), color: COLOR_SUBMISSIONS, values: report.issues.trend.map((d) => d.submissions) },
-                      { key: 'negative', label: bilingual(language, 'سلبيات', 'Negative'), color: COLOR_NEGATIVE, values: report.issues.trend.map((d) => d.negative) },
+                      { key: 'submissions', label: bilingual(language, 'كل التقييمات', 'All submissions'), color: COLOR_SUBMISSIONS, values: trendRows.map((d) => d.submissions) },
+                      { key: 'negative', label: bilingual(language, 'سلبيات', 'Negative'), color: COLOR_NEGATIVE, values: trendRows.map((d) => d.negative) },
                     ]}
                     tableCaption={bilingual(language, 'القيم الدقيقة - حجم التقييمات اليومي', 'Exact values - daily feedback volume')}
                     ariaLabel={bilingual(language, 'مخطط خطي: حجم التقييمات اليومي', 'Line chart: daily feedback volume')}
@@ -342,7 +362,7 @@ export default function StaffFeedbackDashboard() {
                           </span>
                           <span className="text-neutral-600">
                             {bilingual(language, 'التقييمات', 'Submissions')} {d.submissions} ·
-                            {bilingual(language, 'المتوسط', 'Average')} {d.average_rating ?? bilingual(language, 'لا يوجد', 'None')}
+                            {bilingual(language, 'المتوسط من 5', 'Average out of 5')} {d.average_rating == null ? bilingual(language, 'لا يوجد', 'None') : `${d.average_rating}/5`}
                           </span>
                         </div>
                         <p className="mt-2 text-neutral-600">
@@ -392,7 +412,7 @@ export default function StaffFeedbackDashboard() {
                           </span>
                           <span className="text-neutral-600">
                             {bilingual(language, 'التقييمات', 'Submissions')} {s.submissions} ·
-                            {bilingual(language, 'المتوسط', 'Average')} {s.average_rating ?? bilingual(language, 'لا يوجد', 'None')}
+                            {bilingual(language, 'المتوسط من 5', 'Average out of 5')} {s.average_rating == null ? bilingual(language, 'لا يوجد', 'None') : `${s.average_rating}/5`}
                           </span>
                         </div>
                         <p className="mt-2 text-neutral-600">
@@ -455,8 +475,8 @@ export default function StaffFeedbackDashboard() {
                     <LineChart
                       categories={trendCategories}
                       series={[
-                        { key: 'submissions', label: bilingual(language, 'كل التقييمات', 'All submissions'), color: COLOR_SUBMISSIONS, values: report.issues.trend.map((d) => d.submissions) },
-                        { key: 'negative', label: bilingual(language, 'سلبيات', 'Negative'), color: COLOR_NEGATIVE, values: report.issues.trend.map((d) => d.negative) },
+                        { key: 'submissions', label: bilingual(language, 'كل التقييمات', 'All submissions'), color: COLOR_SUBMISSIONS, values: trendRows.map((d) => d.submissions) },
+                        { key: 'negative', label: bilingual(language, 'سلبيات', 'Negative'), color: COLOR_NEGATIVE, values: trendRows.map((d) => d.negative) },
                       ]}
                       tableCaption={bilingual(language, 'القيم الدقيقة - اتجاه السلبيات', 'Exact values - negative-feedback trend')}
                       ariaLabel={bilingual(language, 'مخطط خطي: اتجاه السلبيات', 'Line chart: negative-feedback trend')}
