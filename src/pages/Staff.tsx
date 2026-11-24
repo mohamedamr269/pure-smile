@@ -2602,11 +2602,19 @@ export default function Staff() {
                         className="input-field py-1.5 text-xs"
                       >
                         <option value="closed">{bilingual(language, 'إغلاق كامل (إجازة)', 'Full Day Closure')}</option>
-                        <option value="hours">{bilingual(language, 'ساعات مخصصة لهذا اليوم', 'Custom Adjusted Hours')}</option>
+                        <option value="hours">{bilingual(language, 'ساعات العمل المتاحة لهذا اليوم', 'Available working hours for this day')}</option>
                       </select>
                     </div>
 
                     {newExKind === 'hours' && (
+                      <div className="space-y-2 sm:col-span-3">
+                      <p className="text-xs text-amber-800">
+                        {bilingual(
+                          language,
+                          'أدخل الفترة التي سيعمل فيها الطبيب فعلًا، وليس فترة غيابه. الحجوزات خارج ساعات العمل المحددة ستظهر كمتأثرة. مثال: إذا كان غائبًا من 10:00 إلى 15:00 وسيعود بعدها، أدخل وقت عودته حتى نهاية دوامه.',
+                          'Enter the hours the doctor will actually be available, not the absence window. Bookings outside these hours are marked as affected. Example: for absence from 10:00 to 15:00 with work resuming afterward, enter the return time through the end of the workday.',
+                        )}
+                      </p>
                       <div className="grid grid-cols-2 gap-2">
                         <div>
                           <label className="text-xs text-neutral-500 mb-1 block">
@@ -2632,6 +2640,7 @@ export default function Staff() {
                             className="input-field py-1.5 text-xs"
                           />
                         </div>
+                      </div>
                       </div>
                     )}
                   </div>
@@ -2687,8 +2696,8 @@ export default function Staff() {
                         {scheduleExceptionPreview.kind === 'closed'
                           ? bilingual(language, 'إغلاق كامل لليوم', 'Full-day closure')
                           : bilingual(language,
-                            `ساعات العمل المقترحة: ${scheduleExceptionPreview.starts_at_local}–${scheduleExceptionPreview.ends_at_local} بتوقيت القاهرة`,
-                            `Proposed hours: ${scheduleExceptionPreview.starts_at_local}–${scheduleExceptionPreview.ends_at_local} Cairo time`)}
+                            `ساعات العمل المتاحة المقترحة: ${scheduleExceptionPreview.starts_at_local}–${scheduleExceptionPreview.ends_at_local} بتوقيت القاهرة`,
+                            `Proposed available working hours: ${scheduleExceptionPreview.starts_at_local}–${scheduleExceptionPreview.ends_at_local} Cairo time`)}
                       </p>
                       {(scheduleExceptionPreview.reason_ar || scheduleExceptionPreview.reason_en) && (
                         <p className="text-xs text-amber-900 mt-1">{scheduleExceptionPreview.reason_ar || scheduleExceptionPreview.reason_en}</p>
