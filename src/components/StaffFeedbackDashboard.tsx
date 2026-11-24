@@ -250,8 +250,19 @@ export default function StaffFeedbackDashboard() {
             )}
           </p>
 
+          <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4" aria-label={bilingual(language, 'تقييمات سلبية للمراجعة', 'Negative feedback for review')} data-testid="feedback-priority-work">
+            <div>
+              <p className="text-xs font-medium text-rose-800">{bilingual(language, 'أحدث التقييمات السلبية المتاحة', 'Latest available negative feedback')}</p>
+              <p className="text-[11px] text-rose-700">{bilingual(language, 'يعرض التقرير حتى 10 عناصر حديثة ضمن الفلاتر الحالية.', 'The report supplies up to 10 recent items under the current filters.')}</p>
+              <strong className="text-2xl tabular-nums text-rose-900">{negativeRows.length}</strong>
+            </div>
+            <button type="button" className="btn-outline text-xs" onClick={() => setTab('recent')}>
+              {bilingual(language, 'مراجعة التقييمات', 'Review feedback')}
+            </button>
+          </section>
+
           {/* The five inner tabs; the filters above apply to every one. */}
-          <div className="flex gap-1 border-b border-neutral-200 overflow-x-auto" role="tablist" aria-label={bilingual(language, 'أقسام لوحة التقييمات', 'Feedback dashboard sections')}>
+          <div className="flex flex-wrap gap-1 border-b border-neutral-200" role="tablist" aria-label={bilingual(language, 'أقسام لوحة التقييمات', 'Feedback dashboard sections')}>
             {TAB_KEYS.map((key) => (
               <button
                 key={key}

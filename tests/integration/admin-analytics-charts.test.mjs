@@ -482,6 +482,37 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
     assert.deepEqual(otherDoctor.value.charts.booked_value_daily, []);
   });
 
+  test('period comparison uses equal adjacent ranges and the same server filters', async () => {
+    const fromDate = bookedAppointments[0].day;
+    const toDate = bookedAppointments[1].day;
+    const previous = appAnalyticsDashboard.previousEquivalentDateRange(fromDate, toDate);
+    assert.ok(previous);
+    const filters = { doctor: DOCTOR, service: SERVICE, status: '' };
+    const currentReport = await load({ fromDate, toDate, ...filters });
+    const previousReport = await load({ fromDate: previous.fromDate, toDate: previous.toDate, ...filters });
+    assert.equal(currentReport.ok, true);
+    assert.equal(previousReport.ok, true);
+
+    const comparison = await appClinicOperations.fetchClinicAnalyticsPeriodComparison({
+      fromDate, toDate, previousFromDate: previous.fromDate, previousToDate: previous.toDate, ...filters,
+    });
+    assert.equal(comparison.ok, true, `comparison must succeed, got ${comparison.code ?? ''}`);
+    assert.deepEqual(comparison.value.current_range, { from: fromDate, to: toDate });
+    assert.deepEqual(comparison.value.previous_range, { from: previous.fromDate, to: previous.toDate });
+    assert.equal(comparison.value.current.appointments, currentReport.value.summary.total_appointments);
+    assert.equal(comparison.value.previous.appointments, previousReport.value.summary.total_appointments);
+    assert.equal(Number(comparison.value.current.booked_value), Number(currentReport.value.booked_value.total_booked));
+    assert.equal(Number(comparison.value.current.recorded_revenue), Number(currentReport.value.finance.total_revenue));
+
+    const refused = await reception.rpc('admin_analytics_period_comparison', {
+      p_from_date: fromDate, p_to_date: toDate,
+      p_previous_from_date: previous.fromDate, p_previous_to_date: previous.toDate,
+      p_doctor: DOCTOR, p_service: SERVICE, p_status: null,
+    });
+    assert.ifError(refused.error);
+    assert.deepEqual(refused.data, { ok: false, code: 'forbidden' });
+  });
+
   test('booked value comes from saved snapshots and resists catalog edits', async () => {
     const full = await load();
     assert.equal(full.ok, true);
@@ -689,14 +720,14 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
         import('react-dom/client'),
         appServer.ssrLoadModule('/src/lib/language.tsx'),
       ]);
-      const checkPanel = async ({ path, session, testId, chartTestId }) => {
+      const checkPanel = async ({ path, session, testId, chartTestId, panelProps = {} }) => {
         assert.ifError((await appSupabase.supabase.auth.setSession({
           access_token: session.access_token,
           refresh_token: session.refresh_token,
         })).error);
         const component = await appServer.ssrLoadModule(path);
         root = createRoot(browser.window.document.getElementById('root'));
-        root.render(React.createElement(languageModule.LanguageProvider, null, React.createElement(component.default)));
+        root.render(React.createElement(languageModule.LanguageProvider, null, React.createElement(component.default, panelProps)));
         const waitFor = async (predicate, label) => {
           const deadline = Date.now() + 10000;
           while (!predicate()) {
@@ -705,11 +736,29 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
           }
         };
         await waitFor(() => browser.window.document.querySelector(`[data-testid="${testId}"]`), `${testId} panel`);
+        if (testId === 'admin-analytics-panel') {
+          await waitFor(() => browser.window.document.querySelector('[data-testid="admin-period-comparison"]'), 'server-backed prior-period comparison');
+          const statusChart = browser.window.document.querySelector('[data-testid="admin-chart-status-trend"]');
+          assert.ok(statusChart?.querySelector('[data-testid="chart-range-brush"]'), 'long daily charts expose a range brush');
+          let seriesToggles = [...statusChart.querySelectorAll('button[aria-pressed]')];
+          assert.ok(seriesToggles.length >= 2, 'status chart exposes keyboard-operable series controls');
+          seriesToggles[0].click();
+          assert.equal(seriesToggles[0].getAttribute('aria-pressed'), 'false');
+          for (const toggle of seriesToggles.slice(1)) toggle.click();
+          seriesToggles = [...statusChart.querySelectorAll('button[aria-pressed]')];
+          assert.ok(seriesToggles.every((toggle) => toggle.getAttribute('aria-pressed') === 'false'));
+          seriesToggles[0].click();
+          assert.equal(seriesToggles[0].getAttribute('aria-pressed'), 'true', 'legend remains available to restore a hidden series');
+        }
         if (chartTestId) {
           await waitFor(() => browser.window.document.querySelector(`[data-testid="${chartTestId}"]`), `${chartTestId} chart`);
           const chart = browser.window.document.querySelector(`[data-testid="${chartTestId}"]`);
-          const categories = [...chart.querySelectorAll('svg g[role="group"]')]
-            .map((group) => group.getAttribute('aria-label')?.split(' — ')[0]);
+          const disclosure = chart.querySelector('details summary');
+          assert.ok(disclosure, `${chartTestId} exposes an exact-values table`);
+          disclosure.click();
+          const categories = [...chart.querySelectorAll('table thead th')]
+            .slice(1)
+            .map((heading) => heading.textContent);
           assert.deepEqual(categories, ['1', '2', '3', '4', '5']);
         }
         const last7 = [...browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] button')]
@@ -718,6 +767,20 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
         last7.click();
         await waitFor(() => browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[0]?.value === appAnalyticsDashboard.analyticsDateRange('last7').fromDate, `${testId} date preset`);
         assert.equal(browser.window.document.querySelectorAll('[data-testid="analytics-date-filter"] input[type="date"]')[1].value, appAnalyticsDashboard.analyticsDateRange('last7').toDate);
+        if (testId === 'reception-dashboard-panel') {
+          const priority = browser.window.document.querySelector('[data-testid="reception-priority-work"]');
+          assert.ok(priority, 'reception dashboard places urgent appointment work before general metrics');
+          const shortcuts = [...priority.querySelectorAll('button')];
+          assert.equal(shortcuts.length, 2);
+          shortcuts[1].click();
+          assert.equal(openedAppointmentsStatus, 'reschedule_required');
+        }
+        if (testId === 'feedback-dashboard-panel') {
+          const priority = browser.window.document.querySelector('[data-testid="feedback-priority-work"]');
+          assert.ok(priority, 'feedback dashboard places recent negative work before its overview metrics');
+          priority.querySelector('button').click();
+          await waitFor(() => browser.window.document.querySelector('[data-testid="feedback-tab-recent"]'), 'recent negative feedback tab');
+        }
         root.unmount();
         root = null;
         browser.window.document.getElementById('root').replaceChildren();
@@ -728,10 +791,12 @@ describeHelper('interactive administrator analytics charts (issue #87) on isolat
         session: adminSession,
         testId: 'admin-analytics-panel',
       });
+      let openedAppointmentsStatus = null;
       await checkPanel({
         path: '/src/components/StaffReceptionDashboard.tsx',
         session: receptionSession,
         testId: 'reception-dashboard-panel',
+        panelProps: { onOpenAppointments: (status) => { openedAppointmentsStatus = status; } },
       });
       await checkPanel({
         path: '/src/components/StaffFeedbackDashboard.tsx',

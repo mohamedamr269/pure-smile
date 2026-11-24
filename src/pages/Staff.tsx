@@ -1827,7 +1827,10 @@ export default function Staff() {
 
             {activeTab === 'dashboard' && (
               <div className="card p-6 rounded-t-none animate-fade-in">
-                <StaffReceptionDashboard />
+                <StaffReceptionDashboard onOpenAppointments={(status, fromDate, toDate) => {
+                  setCurrentTab('appointments');
+                  patchRosterFilters({ status, allDates: false, dateFrom: fromDate, dateTo: toDate });
+                }} />
               </div>
             )}
 

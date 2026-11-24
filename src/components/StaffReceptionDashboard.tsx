@@ -40,7 +40,11 @@ const statusLabel = (status: ReceptionDashboardStatus, language: 'ar' | 'en') =>
     { pending: 'Pending', confirmed: 'Confirmed', reschedule_required: 'Reschedule required', cancelled: 'Cancelled', completed: 'Completed' }[status],
   );
 
-export default function StaffReceptionDashboard() {
+export default function StaffReceptionDashboard({
+  onOpenAppointments,
+}: {
+  onOpenAppointments?: (status: 'pending' | 'reschedule_required', fromDate: string, toDate: string) => void;
+} = {}) {
   const { language } = useLanguage();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [datePreset, setDatePreset] = useState<AnalyticsDatePreset>('today');
@@ -196,6 +200,23 @@ export default function StaffReceptionDashboard() {
               `Period: ${localizedCairoDate(report.date_range.from, language)} – ${localizedCairoDate(report.date_range.to, language)} · Cairo today: ${localizedCairoDate(report.cairo_today, language)}`,
             )}
           </p>
+
+          <section className="grid gap-3 sm:grid-cols-2" aria-label={bilingual(language, 'أعمال تتطلب إجراء', 'Work requiring action')} data-testid="reception-priority-work">
+            {(['pending', 'reschedule_required'] as const).map((priorityStatus) => {
+              const value = Number(report.summary.status_breakdown?.[priorityStatus] ?? 0);
+              return (
+                <article key={priorityStatus} className={`flex items-center justify-between gap-3 rounded-xl border p-4 ${value > 0 ? STATUS_STYLE[priorityStatus] : 'border-neutral-200 bg-neutral-50 text-neutral-500'}`}>
+                  <div>
+                    <p className="text-xs">{priorityStatus === 'pending' ? bilingual(language, 'تأكيدات تنتظر المتابعة', 'Pending confirmations') : bilingual(language, 'مواعيد تحتاج إعادة جدولة', 'Appointments requiring rescheduling')}</p>
+                    <strong className="text-2xl tabular-nums">{value}</strong>
+                  </div>
+                  <button type="button" className="btn-outline shrink-0 text-xs" onClick={() => onOpenAppointments?.(priorityStatus, report.date_range.from, report.date_range.to)}>
+                    {bilingual(language, 'فتح قائمة المواعيد', 'Open appointments')}
+                  </button>
+                </article>
+              );
+            })}
+          </section>
 
           {report.summary.total_appointments === 0 ? (
             <p className="rounded-xl border border-neutral-200 bg-neutral-50 p-6 text-center text-sm text-neutral-500" data-testid="reception-dashboard-empty">

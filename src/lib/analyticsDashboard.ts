@@ -24,6 +24,17 @@ export function analyticsDateRange(
   return { fromDate: `${today.slice(0, 7)}-01`, toDate: today };
 }
 
+/** Previous inclusive date window with the same number of calendar days. */
+export function previousEquivalentDateRange(fromDate: string, toDate: string): { fromDate: string; toDate: string } | null {
+  if (!validDay(fromDate) || !validDay(toDate) || fromDate > toDate) return null;
+  const day = 24 * 60 * 60 * 1000;
+  const start = Date.parse(`${fromDate}T00:00:00.000Z`);
+  const end = Date.parse(`${toDate}T00:00:00.000Z`);
+  const span = Math.round((end - start) / day) + 1;
+  const asDate = (value: number) => new Date(value).toISOString().slice(0, 10);
+  return { fromDate: asDate(start - span * day), toDate: asDate(start - day) };
+}
+
 export function analyticsAxisTicks(max: number, integerValues: boolean): number[] {
   const safeMax = Math.max(1, max);
   const middle = integerValues ? Math.ceil(safeMax / 2) : safeMax / 2;

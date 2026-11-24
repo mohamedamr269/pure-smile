@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { analyticsAxisTicks, analyticsDateRange, completeDailySeries, localizedCairoDate } from '../../src/lib/analyticsDashboard.ts';
+import { analyticsAxisTicks, analyticsDateRange, completeDailySeries, localizedCairoDate, previousEquivalentDateRange } from '../../src/lib/analyticsDashboard.ts';
 
 test('date presets use Cairo calendar days and custom dates stay explicit', () => {
   const now = new Date('2026-11-24T22:30:00.000Z'); // Nov 25 in Cairo
@@ -20,6 +20,16 @@ test('daily series is chronological and fills absent dates with zero without mut
     { day: '2026-11-04', count: 0 },
   ]);
   assert.deepEqual(input, [{ day: '2026-11-03', count: 4 }, { day: '2026-11-01', count: 2 }]);
+});
+
+test('period comparison uses the immediately preceding inclusive range of equal length', () => {
+  assert.deepEqual(previousEquivalentDateRange('2026-11-01', '2026-11-07'), {
+    fromDate: '2026-10-25', toDate: '2026-10-31',
+  });
+  assert.deepEqual(previousEquivalentDateRange('2026-11-10', '2026-11-10'), {
+    fromDate: '2026-11-09', toDate: '2026-11-09',
+  });
+  assert.equal(previousEquivalentDateRange('2026-11-12', '2026-11-10'), null);
 });
 
 test('count axes use whole-number ticks while continuous axes retain fractional ticks', () => {
