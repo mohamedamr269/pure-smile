@@ -1129,11 +1129,35 @@ export function makeHandler(deps = {}) {
         }),
         signal: AbortSignal.timeout(5000),
       }))
-      .then(() => undefined, () => undefined);
+      .then(async (response) => {
+        let payload;
+        try {
+          payload = await response.json();
+        } catch {
+          payload = undefined;
+        }
+
+        const reason = typeof payload?.reason === 'string'
+          && /^[a-z_]{1,48}$/.test(payload.reason)
+          ? payload.reason
+          : undefined;
+        if (!response.ok || payload?.sent !== true) {
+          console.error('verification_webhook_dispatch_failed', {
+            status: response.status,
+            ...(reason ? { reason } : {}),
+          });
+          return;
+        }
+        console.info('verification_webhook_dispatch_succeeded', { status: response.status });
+      }, () => {
+        // Do not log the thrown error: fetch errors can contain internal URLs.
+        console.error('verification_webhook_dispatch_failed', { reason: 'request_failed' });
+      });
     try {
       waitUntil(delivery);
     } catch {
       // The request answer is already fixed; delivery is best-effort.
+      console.error('verification_webhook_dispatch_failed', { reason: 'wait_until_failed' });
     }
   };
 
