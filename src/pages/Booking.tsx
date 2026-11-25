@@ -609,7 +609,7 @@ ${bilingual(language, 'الوقت', 'Time')}: ${form.appointment_time || '-'}`;
                   </p>
                 </div>
               </div>
-            ) : (
+            ) : bookingResult?.status === 'pending' && (bookingResult.depositAmount ?? 0) > 0 ? null : (
               <div className="p-4 mb-6 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-900 text-left rtl:text-right flex items-start gap-3">
                 <AlertCircle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
                 <div>

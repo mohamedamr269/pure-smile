@@ -104,6 +104,24 @@ describe('attemptBooking: success is surfaced before the optional webhook settle
     assert.equal(await webhookFollowup, 'notified');
     assert.equal(dispatches, 1, 'an email-less booking still posts its booking event');
   });
+
+  test('deposit-pending booking leaves delivery to the payment queue and skips the creation webhook', async () => {
+    let dispatches = 0;
+    const { outcome, webhookFollowup } = await attemptBooking({
+      input: INPUT,
+      book: async () => ({
+        ok: true, code: null, id: 'appt-deposit', booking_reference: 'QVFTDJWJ',
+        status: 'pending', deposit_payment_state: 'awaiting_payment', deposit_amount_egp: 175,
+      }),
+      send: () => { dispatches += 1; return true; },
+    });
+
+    assert.equal(outcome.confirmed, true, 'the pending reservation still succeeds');
+    assert.equal(outcome.appointmentStatus, 'pending');
+    assert.equal(outcome.depositPaymentState, 'awaiting_payment');
+    assert.equal(webhookFollowup, null, 'no creation webhook is dispatched before deposit approval');
+    assert.equal(dispatches, 0);
+  });
 });
 
 describe('attemptBooking: conflicts stay retryable; refusal dispatches nothing', () => {

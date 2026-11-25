@@ -229,7 +229,7 @@ describe('appointment-webhook handler (Node 22, mocked HTTP)', () => {
     assert.equal(fetchImpl.calls.length, 1, 'only the lookup happened');
   });
 
-  test('deposit-pending appointment directs payment instructions to the retry-safe notification queue', async () => {
+  test('deposit-pending appointment is not sent to the booking webhook; the payment queue owns it', async () => {
     const pending = {
       ...APPOINTMENT,
       status: 'pending',
@@ -244,13 +244,93 @@ describe('appointment-webhook handler (Node 22, mocked HTTP)', () => {
     const fetchImpl = mockFetch(successRoutes({ appointments: [pending] }));
     const handler = makeHandler({ env: ENV, fetchImpl, randomToken: () => 't'.repeat(43), nowMs: () => NOW });
     const res = await handler(postRequest({ appointmentId: APPOINTMENT.id }));
-    assert.equal((await res.json()).sent, true);
-    const [call] = webhookCalls(fetchImpl);
-    const event = JSON.parse(call.init.body);
-    assert.equal(event.status, 'pending');
-    assert.equal(event.payment_instructions_delivery, 'notification_queue');
-    assert.equal(event.deposit, undefined, 'payment instructions must not be sent twice via appointment.created');
-    assert.equal(event.self_service.cancel_until, 'anytime before deposit approval (Africa/Cairo)');
+    assert.deepEqual(await res.json(), { sent: false, reason: 'payment_instructions_queued' });
+    assert.equal(webhookCalls(fetchImpl).length, 0);
+    assert.equal(fetchImpl.calls.some((call) => call.url.includes('appointment_access_tokens')), false,
+      'the payment-instructions notification creates the patient link, not this handler');
+  });
+
+  test('deposit confirmation requires the service role and delivers one durable confirmed event with a secure link', async () => {
+    const cycleId = '11111111-1111-4111-8111-111111111111';
+    const eventRow = {
+      id: 'event-confirmed-1',
+      appointment_id: APPOINTMENT.id,
+      event_type: 'appointment.confirmed',
+      deposit_payment_cycle_id: cycleId,
+      payload: {
+        event_id: `appointment.confirmed:${APPOINTMENT.booking_reference}:${cycleId}`,
+        event: 'appointment.confirmed',
+        type: 'appointment.confirmed',
+        booking_reference: APPOINTMENT.booking_reference,
+        status: 'confirmed',
+        schedule: { starts_at: APPOINTMENT.starts_at, timezone: 'Africa/Cairo' },
+      },
+      attempts: 0,
+      status: 'pending',
+      claimed_at: null,
+      self_service_token_envelope: null,
+    };
+    const tokenRows = [];
+    const webhookEvents = [];
+    const fetchImpl = async (url, init = {}) => {
+      const target = String(url);
+      const method = String(init.method ?? 'GET').toUpperCase();
+      if (target.includes('/rest/v1/appointment_webhook_events?')) {
+        if (method === 'GET') return new Response(JSON.stringify([eventRow]), { status: 200 });
+        const body = JSON.parse(init.body);
+        Object.assign(eventRow, body);
+        if (body.status === 'processing') eventRow.attempts = body.attempts;
+        return new Response(JSON.stringify([{ id: eventRow.id }]), { status: 200 });
+      }
+      if (target.includes('/rest/v1/appointment_access_tokens?token_hash=')) {
+        const hash = new URL(target).searchParams.get('token_hash')?.replace(/^eq\./, '');
+        return new Response(JSON.stringify(tokenRows.filter((row) => row.token_hash === hash)), { status: 200 });
+      }
+      if (target.endsWith('/rest/v1/appointment_access_tokens') && method === 'POST') {
+        tokenRows.push(JSON.parse(init.body));
+        return new Response('{}', { status: 201 });
+      }
+      if (target.startsWith(ENV.APPOINTMENT_WEBHOOK_URL)) {
+        webhookEvents.push(JSON.parse(init.body));
+        return new Response('{}', { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${target}`);
+    };
+    const handler = makeHandler({
+      env: ENV,
+      fetchImpl,
+      nowMs: () => NOW,
+      randomToken: () => 'confirmed-link-0123456789abcdefghijklmnop',
+    });
+    const internalRequest = (authorization) => new Request('https://edge.appointment-webhook.invalid', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(authorization ? { authorization } : {}) },
+      body: JSON.stringify({ delivery: 'deposit-confirmed', appointmentId: APPOINTMENT.id, depositPaymentCycleId: cycleId }),
+    });
+
+    const denied = await handler(internalRequest('Bearer wrong-service-key'));
+    assert.equal(denied.status, 401);
+    assert.equal(webhookEvents.length, 0);
+
+    const response = await handler(internalRequest(`Bearer ${ENV.SUPABASE_SERVICE_ROLE_KEY}`));
+    assert.deepEqual(await response.json(), { sent: true, delivered: 1, failed: 0 });
+    assert.equal(eventRow.status, 'sent');
+    assert.equal(eventRow.claimed_at, null);
+    assert.equal(webhookEvents.length, 1);
+    assert.equal(webhookEvents[0].event, 'appointment.confirmed');
+    assert.equal(webhookEvents[0].event_id, eventRow.payload.event_id);
+    assert.equal(webhookEvents[0].self_service.url,
+      `${ENV.PUBLIC_APP_URL}/appointment/confirmed-link-0123456789abcdefghijklmnop`);
+    assert.equal(webhookEvents[0].self_service.cancel_until, '3 hours before visit start (Africa/Cairo)');
+    assert.deepEqual(tokenRows, [{
+      token_hash: sha256Hex('confirmed-link-0123456789abcdefghijklmnop'),
+      appointment_id: APPOINTMENT.id,
+      is_primary: false,
+    }]);
+
+    const replay = await handler(internalRequest(`Bearer ${ENV.SUPABASE_SERVICE_ROLE_KEY}`));
+    assert.deepEqual(await replay.json(), { sent: true, delivered: 0, failed: 0 });
+    assert.equal(webhookEvents.length, 1, 'a replay recognizes the committed event without sending twice');
   });
 
   test('abuse guard: only recent bookings may trigger delivery', async () => {

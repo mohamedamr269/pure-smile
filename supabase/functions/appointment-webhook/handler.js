@@ -127,6 +127,17 @@ const json = (body, status = 200) =>
 /** Outbound POST budget: a hung webhook endpoint can never wedge delivery. */
 export const WEBHOOK_TIMEOUT_MS = 8000;
 
+const constantTimeEqual = (left, right) => {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  const a = new TextEncoder().encode(left);
+  const b = new TextEncoder().encode(right);
+  let difference = a.length ^ b.length;
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    difference |= (a[index] ?? 0) ^ (b[index] ?? 0);
+  }
+  return difference === 0;
+};
+
 /** Plain HTTP is allowed only for local development endpoints. */
 const isLocalDevelopmentHost = (hostname) => {
   const normalized = hostname.toLowerCase();
@@ -245,6 +256,7 @@ export function makeHandler(deps = {}) {
     let appointmentId;
     let delivery;
     let patientToken;
+    let depositPaymentCycleId;
     let verificationId;
     let verificationCode;
     let verificationExpiresAt;
@@ -253,6 +265,7 @@ export function makeHandler(deps = {}) {
       appointmentId = body?.appointmentId;
       delivery = body?.delivery;
       patientToken = body?.token;
+      depositPaymentCycleId = body?.depositPaymentCycleId;
       verificationId = body?.verificationId;
       verificationCode = body?.code;
       verificationExpiresAt = body?.expiresAt;
@@ -292,6 +305,34 @@ export function makeHandler(deps = {}) {
       });
     }
 
+    if (delivery === 'deposit-confirmed') {
+      const authorization = req.headers.get('authorization') ?? '';
+      const internalKey = /^Bearer\s+(.+)$/i.exec(authorization.trim())?.[1];
+      if (!constantTimeEqual(internalKey, SUPABASE_SERVICE_ROLE_KEY)) {
+        return json({ sent: false, reason: 'unauthorized' }, 401);
+      }
+      if (typeof appointmentId !== 'string' || appointmentId.length === 0 || appointmentId.length > 100
+          || typeof depositPaymentCycleId !== 'string'
+          || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(depositPaymentCycleId)) {
+        return json({ sent: false, reason: 'bad_request' }, 400);
+      }
+      return deliverChangeEvents({
+        appointmentId,
+        patientToken: null,
+        req,
+        env,
+        fetchImpl,
+        nowMs,
+        webhookUrl,
+        authHeader,
+        authValue: APPOINTMENT_WEBHOOK_AUTH_VALUE,
+        webhookTimeoutMs,
+        makeToken,
+        systemEventType: 'appointment.confirmed',
+        depositPaymentCycleId,
+      });
+    }
+
     if (!appointmentId || typeof appointmentId !== 'string') {
       return json({ sent: false, reason: 'bad_request' }, 400);
     }
@@ -309,6 +350,9 @@ export function makeHandler(deps = {}) {
         && appointment.deposit_payment_state === 'awaiting_payment'
         && Number(appointment.deposit_amount_egp) > 0
         && appointment.deposit_due_at;
+      if (depositPending) {
+        return json({ sent: false, reason: 'payment_instructions_queued' });
+      }
       if (appointment.status !== 'confirmed' && !depositPending) {
         return json({ sent: false, reason: 'not_confirmable' });
       }
@@ -385,7 +429,6 @@ export function makeHandler(deps = {}) {
         type: 'appointment.created',
         booking_reference: appointment.booking_reference ?? null,
         status: appointment.status,
-        ...(depositPending ? { payment_instructions_delivery: 'notification_queue' } : {}),
         patient: {
           name: appointment.full_name ?? null,
           phone: appointment.phone ?? null,
@@ -406,9 +449,7 @@ export function makeHandler(deps = {}) {
         self_service: {
           url: selfServiceUrl,
           reschedule_until: 'visit start (Africa/Cairo)',
-          cancel_until: depositPending
-            ? 'anytime before deposit approval (Africa/Cairo)'
-            : '3 hours before visit start (Africa/Cairo)',
+          cancel_until: '3 hours before visit start (Africa/Cairo)',
         },
         occurred_at: new Date(nowMs()).toISOString(),
       };
@@ -621,6 +662,8 @@ async function deliverChangeEvents({
   authValue,
   webhookTimeoutMs,
   makeToken,
+  systemEventType = null,
+  depositPaymentCycleId = null,
 }) {
   const serviceHeaders = {
     apikey: env.SUPABASE_SERVICE_ROLE_KEY,
@@ -628,7 +671,14 @@ async function deliverChangeEvents({
   };
   const filters = [];
 
-  if (typeof patientToken === 'string' && patientToken.length >= 20 && patientToken.length <= 4096) {
+  if (systemEventType === 'appointment.confirmed') {
+    if (typeof appointmentId !== 'string' || typeof depositPaymentCycleId !== 'string') {
+      return json({ sent: false, reason: 'bad_request' }, 400);
+    }
+    filters.push(`appointment_id=eq.${encodeURIComponent(appointmentId)}`);
+    filters.push(`event_type=eq.${encodeURIComponent(systemEventType)}`);
+    filters.push(`deposit_payment_cycle_id=eq.${encodeURIComponent(depositPaymentCycleId)}`);
+  } else if (typeof patientToken === 'string' && patientToken.length >= 20 && patientToken.length <= 4096) {
     const tokenHash = await sha256Hex(patientToken);
     filters.push(`authorization_hash=eq.${encodeURIComponent(tokenHash)}`);
   } else {
@@ -648,17 +698,22 @@ async function deliverChangeEvents({
     }
   }
 
-  if (typeof appointmentId === 'string' && appointmentId.length <= 100) {
+  if (!systemEventType && typeof appointmentId === 'string' && appointmentId.length <= 100) {
     filters.push(`appointment_id=eq.${encodeURIComponent(appointmentId)}`);
   }
 
   const query = new URLSearchParams({
-    select: 'id,appointment_id,event_type,payload,attempts,self_service_token_envelope',
-    status: 'in.(pending,failed)',
-    attempts: 'lt.5',
+    select: 'id,appointment_id,event_type,payload,attempts,self_service_token_envelope,status,deposit_payment_cycle_id,claimed_at',
     order: 'created_at.asc',
     limit: '20',
   });
+  if (!systemEventType) query.set('attempts', 'lt.5');
+  const now = new Date(nowMs()).toISOString();
+  const leaseCutoff = new Date(nowMs() - 10 * 60 * 1000).toISOString();
+  query.set('or', `(and(status.in.(pending,failed)),and(status.eq.processing,claimed_at.lt.${leaseCutoff}))`);
+  if (systemEventType) {
+    query.set('or', `(and(status.in.(pending,failed)),and(status.eq.processing,claimed_at.lt.${leaseCutoff}),status.eq.sent)`);
+  }
   for (const filter of filters) {
     const [key, value] = filter.split('=');
     query.set(key, value);
@@ -677,6 +732,19 @@ async function deliverChangeEvents({
   }
 
   if (!Array.isArray(events)) return json({ sent: false, reason: 'event_lookup_failed' });
+  if (systemEventType) {
+    if (events.length === 0) return json({ sent: false, reason: 'event_not_found' });
+    if (events.some((row) => row.status === 'sent')) {
+      return json({ sent: true, delivered: 0, failed: 0 });
+    }
+    const activeClaims = events.filter((row) => row.status === 'processing'
+      && row.claimed_at && new Date(row.claimed_at).getTime() > nowMs() - 10 * 60 * 1000);
+    if (activeClaims.length > 0) {
+      return json({ sent: false, reason: 'delivery_in_progress' });
+    }
+    events = events.filter((row) => Number(row.attempts ?? 0) < 5);
+    if (events.length === 0) return json({ sent: false, reason: 'event_not_retryable' });
+  }
   let delivered = 0;
   let failed = 0;
 
@@ -687,13 +755,22 @@ async function deliverChangeEvents({
     // the same event twice. The receiver should still dedupe by event_id for
     // the unavoidable timeout-after-acceptance case.
     let claim;
+    const previousStatus = eventRow.status;
+    const previousAttempts = Number(eventRow.attempts ?? 0);
+    const claimUrl = new URL(`${env.SUPABASE_URL}/rest/v1/appointment_webhook_events`);
+    claimUrl.searchParams.set('id', `eq.${eventRow.id}`);
+    claimUrl.searchParams.set('status', `eq.${previousStatus}`);
+    claimUrl.searchParams.set('attempts', `eq.${previousAttempts}`);
+    if (previousStatus === 'processing') {
+      claimUrl.searchParams.set('claimed_at', `lt.${leaseCutoff}`);
+    }
     try {
       claim = await fetchImpl(
-        `${env.SUPABASE_URL}/rest/v1/appointment_webhook_events?id=eq.${encodeURIComponent(eventRow.id)}&status=in.(pending,failed)&attempts=lt.5`,
+        claimUrl.toString(),
         {
           method: 'PATCH',
           headers: { ...serviceHeaders, 'content-type': 'application/json', Prefer: 'return=representation' },
-          body: JSON.stringify({ status: 'processing', attempts: Number(eventRow.attempts ?? 0) + 1 }),
+          body: JSON.stringify({ status: 'processing', attempts: previousAttempts + 1, claimed_at: now }),
         },
       );
       if (!claim.ok || (await claim.json()).length === 0) continue;
@@ -706,6 +783,7 @@ async function deliverChangeEvents({
     try {
       let deliveryPayload = eventRow.payload;
       if (eventRow.event_type === 'appointment.rescheduled'
+        || eventRow.event_type === 'appointment.confirmed'
         || eventRow.payload.event === 'appointment.rescheduled') {
         try {
           deliveryPayload = await reschedulePayloadWithLink({
@@ -728,7 +806,7 @@ async function deliverChangeEvents({
             {
               method: 'PATCH',
               headers: { ...serviceHeaders, 'content-type': 'application/json', Prefer: 'return=minimal' },
-              body: JSON.stringify({ status: 'failed', sent_at: null }),
+              body: JSON.stringify({ status: 'failed', sent_at: null, claimed_at: null }),
             },
           );
         } catch {
@@ -759,6 +837,7 @@ async function deliverChangeEvents({
           body: JSON.stringify({
             status: sent ? 'sent' : 'failed',
             sent_at: sent ? new Date(nowMs()).toISOString() : null,
+            claimed_at: null,
             ...(sent ? { self_service_token_envelope: null } : {}),
           }),
         },
