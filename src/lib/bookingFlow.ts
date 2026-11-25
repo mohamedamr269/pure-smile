@@ -167,10 +167,15 @@ export async function attemptBooking(options: AttemptBookingOptions): Promise<Bo
   const appointmentId = result.id ?? null;
   const bookingReference = result.booking_reference ?? null;
   const totalPriceEgp = result.total_price_egp ?? null;
-  // EVERY confirmed booking is dispatched (phone-based WhatsApp workflow);
-  // the patient's e-mail is optional and unrelated to delivery.
-  const webhookFollowup =
-    appointmentId ? dispatchBookingWebhook(send, appointmentId, webhookBudgetMs) : null;
+  // Deposit-pending bookings are announced by the notification queue only.
+  // The appointment webhook is sent after approval; calling it now would be a
+  // known no-op and incorrectly show the patient a delivery-failure warning.
+  const awaitsDeposit = result.status === 'pending'
+    && result.deposit_payment_state === 'awaiting_payment';
+  // The patient's e-mail is optional and unrelated to webhook delivery.
+  const webhookFollowup = appointmentId && !awaitsDeposit
+    ? dispatchBookingWebhook(send, appointmentId, webhookBudgetMs)
+    : null;
 
   return {
     outcome: {

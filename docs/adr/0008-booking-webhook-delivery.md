@@ -49,8 +49,9 @@ Unchanged guarantees, reverified by tests:
   business-safe reason codes (`webhook_not_configured`, `webhook_failed`,
   `token_failed`, …); the endpoint URL, its auth header, the service-role
   key, and raw provider error text never appear in logs, responses, or events.
-- **Lifecycle events.** A new receptionist booking triggers
-  `appointment.created`; a successful patient or staff reschedule emits
+- **Lifecycle events.** A new no-deposit booking triggers
+  `appointment.created`; deposit-pending bookings wait for payment
+  instructions, then emit `appointment.confirmed` after approval. A successful patient or staff reschedule emits
   `appointment.rescheduled` with the new secure self-service URL and the same
   Cairo-local cutoff policy; cancellation emits `appointment.cancelled`
   without a self-service URL.
@@ -59,3 +60,14 @@ Unchanged guarantees, reverified by tests:
   stored separately from the event payload until delivery succeeds, so retry
   sends the same URL. Only the authenticated clinic webhook receives the raw
   link.
+
+## Deposit notification routing addendum
+
+Deposit-pending bookings do not emit `appointment.created`. The notification
+queue owns the payment instructions, secure self-service URL, reminders,
+review requests, rejection, and expiry messages. Once a deposit is approved,
+the queue's `deposit_approved` row acts only as an internal dispatch signal;
+the appointment webhook outbox sends one durable `appointment.confirmed`
+event per payment cycle, including the secure self-service URL. Rejection and
+expiry do not also emit the generic `appointment.cancelled` webhook. The
+receiving workflow deduplicates using the stable event ID / `Idempotency-Key`.

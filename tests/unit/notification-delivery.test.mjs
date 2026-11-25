@@ -19,9 +19,13 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 
 const { makeHandler, RETURNS_FIELDS, ALLOWED_REASONS, encryptDisruptionTokenEnvelope } = await import(
   '../../supabase/functions/notification-delivery/handler.js'
+);
+const { encryptDepositLinkToken, decryptDepositLinkToken } = await import(
+  '../../supabase/functions/_shared/deposit-link-envelope.js'
 );
 
 const WORKER_TOKEN = 'test-worker-token';
@@ -30,6 +34,7 @@ const ENV = {
   SUPABASE_URL: 'https://test-project.supabase.co',
   SUPABASE_SERVICE_ROLE_KEY: SERVICE_KEY,
   N8N_DELIVERY_TOKEN: WORKER_TOKEN,
+  PUBLIC_APP_URL: 'https://clinic-test.local',
 };
 
 const NOTIFICATION_ID = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
@@ -63,7 +68,7 @@ const mockFetch = (routes) => {
     });
     for (const [selector, respond] of routes) {
       if (String(url).includes(selector)) {
-        const { status = 200, body = {} } = respond(calls.length) ?? {};
+        const { status = 200, body = {} } = respond(calls.length, calls) ?? {};
         return new Response(JSON.stringify(body), {
           status,
           headers: { 'content-type': 'application/json' },
@@ -236,12 +241,123 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
     assert.equal(rpcCalls(fetchImpl, 'report_appointment_notification').length, 0);
   });
 
+  test('deposit approval is dispatched to the appointment webhook and never returned as a patient queue item', async () => {
+    const cycleId = '11111111-1111-4111-8111-111111111111';
+    const notificationId = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c70';
+    const appointmentId = 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5f70';
+    const fetchImpl = mockFetch([
+      ['/rpc/claim_appointment_notifications', () => ({ status: 200, body: {
+        ok: true,
+        items: [{ id: notificationId, appointment_id: appointmentId, type: 'deposit_approved', deposit_payment_cycle_id: cycleId }],
+      } })],
+      ['/rest/v1/appointments?', () => ({ status: 200, body: [{
+        id: appointmentId, status: 'confirmed', deposit_payment_state: 'approved', deposit_payment_cycle_id: cycleId,
+      }] })],
+      ['/functions/v1/appointment-webhook', () => ({ status: 200, body: { sent: true } })],
+      ['/rpc/report_appointment_notification', () => ({ status: 200, body: {
+        ok: true, notification: { id: notificationId, status: 'sent' },
+      } })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const response = await boundaryRequest(handler, { op: 'claim' });
+    const { items } = await response.json();
+
+    assert.deepEqual(items, [], 'approval is a webhook confirmation, not a second queue message');
+    const dispatch = fetchImpl.calls.find((call) => call.url.includes('/functions/v1/appointment-webhook'));
+    assert.ok(dispatch);
+    assert.equal(dispatch.init.headers.Authorization, `Bearer ${SERVICE_KEY}`);
+    assert.deepEqual(dispatch.body, {
+      delivery: 'deposit-confirmed', appointmentId, depositPaymentCycleId: cycleId,
+    });
+    const report = rpcCalls(fetchImpl, 'report_appointment_notification').at(-1);
+    assert.equal(report.body.p_notification_id, notificationId);
+    assert.equal(report.body.p_ok, true);
+  });
+
+  test('deposit payment instructions carry one retry-stable secure self-service URL', async () => {
+    const TOKEN = 'deposit-link-token-0123456789abcdefghijklmnop';
+    const envelope = await encryptDepositLinkToken(TOKEN, SERVICE_KEY);
+    const cycleId = '11111111-1111-4111-8111-111111111111';
+    const event = {
+      ...CLAIM_ITEM,
+      type: 'deposit_payment_instructions',
+      deposit_payment_cycle_id: cycleId,
+      booking_reference: 'QVFTDJWJ',
+      deposit_amount_egp: 175,
+      deposit_due_at: '2026-11-22T12:00:00Z',
+      payment_method_name: 'InstaPay',
+      payment_method_account: 'clinic@example.test',
+      payment_instructions_ar: 'تعليمات الدفع',
+      payment_instructions_en: 'Payment instructions',
+    };
+    const fetchImpl = mockFetch([
+      ['/rpc/claim_appointment_notifications', () => ({ status: 200, body: { ok: true, items: [event] } })],
+      ['/rest/v1/appointments?', () => ({ status: 200, body: [{
+        id: APPOINTMENT_ID, status: 'pending', deposit_payment_state: 'awaiting_payment',
+        deposit_payment_cycle_id: cycleId,
+      }] })],
+      ['/rest/v1/appointment_notifications?', () => ({ status: 200, body: [{
+        self_service_token_envelope: envelope, self_service_token_hash: 'f'.repeat(64),
+      }] })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl });
+    const response = await boundaryRequest(handler, { op: 'claim' });
+    const { items } = await response.json();
+
+    assert.equal(items.length, 1);
+    assert.equal(items[0].event, 'appointment.deposit_payment_instructions');
+    assert.equal(items[0].self_service_url, `https://clinic-test.local/appointment/${TOKEN}`);
+    assert.ok(!JSON.stringify(items[0]).includes(envelope));
+    assert.equal(fetchImpl.calls.some((call) => call.url.includes('/rpc/store_deposit_payment_notification_link')), false,
+      'an existing encrypted token is reused on retries');
+  });
+
+  test('first deposit-instructions claim stores only a hash and encrypted link envelope', async () => {
+    const TOKEN = 'first-deposit-link-0123456789abcdefghijkl';
+    const cycleId = '11111111-1111-4111-8111-111111111111';
+    const event = {
+      ...CLAIM_ITEM,
+      type: 'deposit_payment_instructions',
+      deposit_payment_cycle_id: cycleId,
+      booking_reference: 'QVFTDJWJ',
+      deposit_amount_egp: 175,
+      deposit_due_at: '2026-11-22T12:00:00Z',
+    };
+    const fetchImpl = mockFetch([
+      ['/rpc/claim_appointment_notifications', () => ({ status: 200, body: { ok: true, items: [event] } })],
+      ['/rest/v1/appointments?', () => ({ status: 200, body: [{
+        id: APPOINTMENT_ID, status: 'pending', deposit_payment_state: 'awaiting_payment',
+        deposit_payment_cycle_id: cycleId,
+      }] })],
+      ['/rest/v1/appointment_notifications?', () => ({ status: 200, body: [{ self_service_token_envelope: null }] })],
+      ['/rpc/store_deposit_payment_notification_link', (_callCount, calls) => {
+        const call = calls.find((entry) => entry.url.includes('/rpc/store_deposit_payment_notification_link'));
+        return { status: 200, body: { ok: true, token_envelope: call.body.p_token_envelope } };
+      }],
+      ['/rpc/report_appointment_notification', () => ({ status: 200, body: {
+        ok: true, notification: { id: event.id, status: 'sent' },
+      } })],
+    ]);
+    const handler = makeHandler({ env: ENV, fetchImpl, randomToken: () => TOKEN });
+    const response = await boundaryRequest(handler, { op: 'claim' });
+    const { items } = await response.json();
+
+    assert.equal(items[0].self_service_url, `https://clinic-test.local/appointment/${TOKEN}`);
+    const stored = rpcCalls(fetchImpl, 'store_deposit_payment_notification_link')[0].body;
+    assert.equal(stored.p_notification_id, event.id);
+    assert.equal(stored.p_token_hash, createHash('sha256').update(TOKEN).digest('hex'));
+    assert.notEqual(stored.p_token_envelope, TOKEN);
+    assert.equal(await decryptDepositLinkToken(stored.p_token_envelope, SERVICE_KEY), TOKEN);
+    assert.ok(!JSON.stringify(stored).includes(TOKEN));
+  });
+
   test('deposit events use stable queue identity and expose only their approved message fields', async () => {
+    const instructionsToken = 'deposit-instructions-link-0123456789abcdef';
+    const instructionsEnvelope = await encryptDepositLinkToken(instructionsToken, SERVICE_KEY);
     const depositEvents = [
       ['deposit_payment_instructions', 'awaiting_payment'],
       ['deposit_payment_reminder', 'awaiting_payment'],
       ['deposit_review_request', 'awaiting_payment'],
-      ['deposit_approved', 'approved'],
       ['deposit_rejected', 'rejected'],
       ['deposit_expired', 'expired'],
     ].map(([type, paymentState], index) => ({
@@ -263,12 +379,16 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
     }));
     const statuses = depositEvents.map((item) => ({
       id: item.appointment_id,
-      status: item.type === 'deposit_approved' ? 'confirmed'
-        : ['deposit_rejected', 'deposit_expired'].includes(item.type) ? 'cancelled' : 'pending',
+      status: ['deposit_rejected', 'deposit_expired'].includes(item.type) ? 'cancelled' : 'pending',
       deposit_payment_state: item.deposit_payment_state,
       deposit_payment_cycle_id: item.deposit_payment_cycle_id,
+      phone: CLAIM_ITEM.appointment_phone,
     }));
-    const fetchImpl = mockFetch(claimRoutes({ claimItems: depositEvents, statuses }));
+    const routes = claimRoutes({ claimItems: depositEvents, statuses });
+    routes.push(['/rest/v1/appointment_notifications?', () => ({ status: 200, body: [
+      { self_service_token_envelope: instructionsEnvelope },
+    ] })]);
+    const fetchImpl = mockFetch(routes);
     const handler = makeHandler({ env: ENV, fetchImpl });
     const response = await boundaryRequest(handler, { op: 'claim' });
     const { items } = await response.json();
@@ -277,7 +397,7 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
     assert.deepEqual(items.map((item) => item.delivery_id), depositEvents.map((item) => item.id));
     assert.deepEqual(items.map((item) => item.event), [
       'appointment.deposit_payment_instructions', 'appointment.deposit_payment_reminder',
-      'appointment.deposit_review_requested', 'appointment.deposit_approved',
+      'appointment.deposit_review_requested',
       'appointment.deposit_rejected', 'appointment.deposit_expired',
     ]);
     assert.deepEqual(items[0], {
@@ -295,6 +415,7 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
         instructions_ar: 'تعليمات الدفع',
         instructions_en: 'Payment instructions',
       },
+      self_service_url: `https://clinic-test.local/appointment/${instructionsToken}`,
     });
     assert.deepEqual(items[2], {
       notification_id: depositEvents[2].id,
@@ -303,12 +424,16 @@ describe('notification-delivery boundary (Node 22, mocked HTTP)', () => {
       event: 'appointment.deposit_review_requested',
       booking_reference: 'QVFTDJWJ',
       patient_name: CLAIM_ITEM.patient_name,
+      patient: { name: CLAIM_ITEM.patient_name, phone: CLAIM_ITEM.appointment_phone },
       doctor: { slug: 'dr-example', name_en: 'Dr Example', name_ar: 'د. مثال' },
       deposit_amount_egp: 175,
       deadline: '2026-11-22T12:00:00Z',
     });
     assert.ok(items.every((item) => !JSON.stringify(item).includes('internal_review_reason')));
-    assert.equal(items[2].patient, undefined, 'payment group payload does not contain patient phone');
+    assert.deepEqual(items[2].patient, {
+      name: CLAIM_ITEM.patient_name,
+      phone: CLAIM_ITEM.appointment_phone,
+    });
   });
 
   test('deposit instructions, reminder, and review request are withheld after payment leaves awaiting state', async () => {

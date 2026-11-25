@@ -1,7 +1,7 @@
 # Supabase Edge Function: appointment-webhook
 
 Delivers confirmed booking lifecycle events as HTTP POST requests to a
-clinic-configured webhook endpoint. A new booking is sent after creation;
+clinic-configured webhook endpoint. A no-deposit booking is sent after creation;
 reschedules and cancellations are queued by a database trigger and sent after
 the successful patient or staff operation.
 The endpoint owner is the clinic — it is expected to feed the clinic's own
@@ -9,10 +9,10 @@ WhatsApp workflow builder (e.g. an n8n webhook node). **No workflow is created
 or configured by this repository**: the clinic builds and owns it.
 
 This is a deployment-only integration: the raw self-service token is never
-exposed through the website's public API. Initial and reschedule link tokens
-are stored as SHA-256 hashes; reschedule tokens are additionally encrypted
-inside the private webhook outbox until delivery completes, then delivered
-only inside the authenticated clinic webhook payload.
+exposed through the website's public API. Initial, reschedule, and deposit
+link tokens are stored as SHA-256 hashes; reschedule and deposit-confirmation tokens are
+additionally encrypted inside the private webhook outbox until delivery
+completes, then delivered only inside the authenticated clinic webhook payload.
 
 ## Event payload
 
@@ -95,16 +95,17 @@ the platform and must never be set manually in code.
 
 ## Lifecycle event types
 
-The webhook keeps the existing creation contract and adds two event types:
+The webhook keeps the existing creation contract and adds a deposit-confirmation
+event:
 
-- `appointment.created` — a newly created booking. A no-deposit booking has
-  `status: "confirmed"`; a deposit booking remains `pending` until review. Both
-  include the one-time secure `self_service.url` as before.
-- For a deposit-pending booking, `appointment.created` has `status: "pending"`
-  and `payment_instructions_delivery: "notification_queue"`; payment details
-  are intentionally omitted here to prevent duplicate delivery. The
-  `notification-delivery` claim contract is the retry-safe source for the
-  patient instructions and the separate payment-review group request.
+- `appointment.created` — a newly created no-deposit booking (`status:
+  "confirmed"`) with its secure `self_service.url`.
+- Deposit-pending bookings do not call the creation webhook. The
+  `notification-delivery` queue sends the payment instructions and secure
+  self-service URL. Once staff approves the deposit, the same durable webhook
+  outbox sends one `appointment.confirmed` event per payment cycle with the
+  secure self-service URL. The queue's `deposit_approved` row is only an
+  internal wake-up/retry signal and is never returned as a patient message.
 - `appointment.rescheduled` — emitted when a patient or staff member changes
   the appointment start. Includes `previous_schedule`, the new `schedule`,
   and `self_service` with a fresh valid URL plus the existing cutoff policy
@@ -112,12 +113,14 @@ The webhook keeps the existing creation contract and adds two event types:
   link-token rows.
 - `appointment.cancelled` — emitted when a patient or staff member cancels the
   appointment. Includes the appointment's last schedule and `status: cancelled`.
+  Deposit rejection and expiry are reported through their queue messages and
+  do not also emit this generic cancellation event.
 
 Every event includes `event_id`, `event`, and `type`. The receiving workflow
 should branch on `event` (or `type`) and deduplicate by `Idempotency-Key` /
 `event_id`. Change events contain the patient phone, optional email, doctor,
-services and schedule snapshot. Only reschedule events add the raw secure URL
-to the outbound authenticated webhook payload. The outbox stores its token
+services and schedule snapshot. Reschedule and deposit-confirmation events add
+the raw secure URL to the outbound authenticated webhook payload. The outbox stores its token
 encrypted in a separate column so a retry can reproduce the same URL; it does
 not store the token in plaintext in the event payload. Cancellation events
 contain no self-service URL.
@@ -157,8 +160,11 @@ supabase secrets set \
   PUBLIC_APP_URL='https://your-site'
 ```
 
-Verify once with a controlled test booking (never a real patient), then rely
-on the on-page confirmation as the source of truth. After applying the new
-migration and deploying this function, test one booking, one reschedule, and
-one cancellation with a controlled test appointment. The n8n workflow should
-branch on `event` and send the matching approved WhatsApp template.
+After applying the new migration and deploying both
+`appointment-webhook` and `notification-delivery`, test a no-deposit booking,
+a deposit-pending booking, deposit approval, reschedule, and cancellation with
+a controlled test appointment. The n8n workflow should branch on `event`,
+deduplicate by `event_id` / `Idempotency-Key`, and send the matching approved
+WhatsApp template. The deposit approval webhook is `appointment.confirmed`;
+the queue's `appointment.deposit_approved` is internal and must not be sent to
+the patient.

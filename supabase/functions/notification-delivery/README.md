@@ -56,23 +56,26 @@ Response:
 Only these fields are returned — no e-mail address, no tracking metadata, no
 clinical data. An empty `items` array means nothing is due.
 
-Deposit bookings use the same queue and `report` operation. The initial
-`appointment.created` webhook omits payment details and marks
-`payment_instructions_delivery: "notification_queue"`, avoiding a duplicate
-patient message. The queue returns minimal event objects with a stable
-`notification_id` / `delivery_id`:
+Deposit bookings use the same queue and `report` operation. They do not send an
+`appointment.created` webhook while awaiting payment. The queue returns minimal
+event objects with a stable `notification_id` / `delivery_id`:
 
 - `appointment.deposit_payment_instructions` — booking reference, patient
   name/phone, deposit amount/deadline, and payment terms snapshotted at booking.
 - `appointment.deposit_payment_reminder` — the same approved payment details,
   due 30 minutes after booking. It is suppressed after review, cancellation,
   expiry, or while disruption resolution is active.
-- `appointment.deposit_review_requested` — booking reference, patient name,
-  doctor, amount, deadline. It intentionally omits the patient's phone; the
-  workflow uses its configured payment-review group recipient.
-- `appointment.deposit_approved`, `appointment.deposit_rejected`, and
-  `appointment.deposit_expired` — minimal patient outcome events. Delivery
-  failures do not change payment state.
+- `appointment.deposit_review_requested` — booking reference, patient name and
+  phone, doctor with Arabic and English names, amount, and deadline. The
+  patient's phone is for payment staff review; the workflow still sends this
+  event to its configured payment-review group recipient.
+- `appointment.deposit_rejected` and `appointment.deposit_expired` — minimal
+  patient outcome events. Delivery failures do not change payment state.
+- Approval is not returned as a patient queue message. The `deposit_approved`
+  row wakes the internal dispatcher, which asks `appointment-webhook` to send
+  one durable `appointment.confirmed` webhook with the secure self-service URL
+  for that payment cycle. The dispatcher reports the result through the same
+  queue operation so retries retain one delivery identity.
 
 Supabase Cron runs the database-owned expiry routine every minute using the
 database clock. Review and expiry serialize on the appointment row; the first

@@ -37,6 +37,8 @@
 //                        `Authorization: Bearer <token>`
 // (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are provided by the platform.)
 
+import { decryptDepositLinkToken, encryptDepositLinkToken } from '../_shared/deposit-link-envelope.js';
+
 export const CLAIM_FIELD_MAP = {
   // What the tracking RPC returns -> what n8n may see.
   'id': 'id',
@@ -192,6 +194,7 @@ const bearerFrom = (authorizationHeader) => {
 export function makeHandler(deps = {}) {
   const env = deps.env ?? {};
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const makeToken = deps.randomToken ?? randomToken;
 
   const serviceHeaders = () => ({
     apikey: env.SUPABASE_SERVICE_ROLE_KEY,
@@ -211,6 +214,66 @@ export function makeHandler(deps = {}) {
     if (!parsed || parsed.ok !== true) return null;
     return parsed;
   };
+
+  const depositSelfServiceUrl = async (item) => {
+    const response = await fetchImpl(
+      `${env.SUPABASE_URL}/rest/v1/appointment_notifications?id=eq.${encodeURIComponent(item.id)}&select=self_service_token_envelope&limit=1`,
+      { headers: serviceHeaders() },
+    );
+    if (!response.ok) throw new Error('deposit_link_lookup_failed');
+    const rows = await response.json();
+    if (!Array.isArray(rows) || !rows[0]) throw new Error('deposit_link_not_found');
+
+    let envelope = rows[0].self_service_token_envelope;
+    if (!envelope) {
+      const token = makeToken();
+      const stored = await callRpc('store_deposit_payment_notification_link', {
+        p_notification_id: item.id,
+        p_token_hash: await sha256Hex(token),
+        p_token_envelope: await encryptDepositLinkToken(token, env.SUPABASE_SERVICE_ROLE_KEY),
+      });
+      if (!stored || typeof stored.token_envelope !== 'string') {
+        throw new Error('deposit_link_store_failed');
+      }
+      envelope = stored.token_envelope;
+    }
+
+    const token = await decryptDepositLinkToken(envelope, env.SUPABASE_SERVICE_ROLE_KEY);
+    const publicUrl = new URL(env.PUBLIC_APP_URL);
+    if (publicUrl.protocol !== 'https:'
+        && !['localhost', '127.0.0.1', '[::1]'].includes(publicUrl.hostname)) {
+      throw new Error('invalid_public_app_url');
+    }
+    return `${publicUrl.origin}/appointment/${encodeURIComponent(token)}`;
+  };
+
+  const dispatchDepositConfirmation = async (item) => {
+    const response = await fetchImpl(
+      `${String(env.SUPABASE_URL).replace(/\/+$/, '')}/functions/v1/appointment-webhook`,
+      {
+        method: 'POST',
+        headers: serviceHeaders(),
+        body: JSON.stringify({
+          delivery: 'deposit-confirmed',
+          appointmentId: item.appointment_id,
+          depositPaymentCycleId: item.deposit_payment_cycle_id,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    if (!response.ok) return false;
+    let result;
+    try { result = await response.json(); } catch { return false; }
+    return result?.sent === true;
+  };
+
+  const reportInternalDelivery = async (notificationId, ok) => callRpc('report_appointment_notification', {
+    p_notification_id: notificationId,
+    p_ok: ok,
+    p_reason: ok ? null : 'provider_unavailable',
+    p_max_attempts: 5,
+    p_now: null,
+  });
 
   /**
    * The claimed batch's rows are re-checked against the CURRENT appointment
@@ -252,7 +315,7 @@ export function makeHandler(deps = {}) {
     const ids = [...new Set(items.map((i) => i.appointment_id))];
     const query = new URLSearchParams({
       id: `in.(${ids.map((id) => `"${id}"`).join(',')})`,
-      select: 'id,status,disruption_cycle_id,deposit_payment_state,deposit_payment_cycle_id',
+      select: 'id,status,disruption_cycle_id,deposit_payment_state,deposit_payment_cycle_id,phone',
     });
     const response = await fetchImpl(
       `${env.SUPABASE_URL}/rest/v1/appointments?${query}`,
@@ -300,6 +363,12 @@ export function makeHandler(deps = {}) {
         item, appointment?.status, appointment?.disruption_cycle_id, appointment?.deposit_payment_state,
         appointment?.deposit_payment_cycle_id,
       )) {
+        if (item.type === 'deposit_approved') {
+          let sent = false;
+          try { sent = await dispatchDepositConfirmation(item); } catch { sent = false; }
+          await reportInternalDelivery(item.id, sent);
+          continue;
+        }
         if (item.type === 'schedule_disruption' || item.type === 'schedule_disruption_correction') {
           const common = {
             notification_id: item.id,
@@ -366,26 +435,39 @@ export function makeHandler(deps = {}) {
               ...common,
               event: 'appointment.deposit_review_requested',
               patient_name: item.patient_name,
+              patient: { name: item.patient_name, phone: appointment?.phone ?? null },
               doctor: item.doctor,
               deposit_amount_egp: item.deposit_amount_egp,
               deadline: item.deposit_due_at,
             });
           } else if (item.type === 'deposit_payment_instructions'
               || item.type === 'deposit_payment_reminder') {
-            deliverable.push({
-              ...common,
-              event: item.type === 'deposit_payment_instructions'
-                ? 'appointment.deposit_payment_instructions' : 'appointment.deposit_payment_reminder',
-              patient: { name: item.patient_name, phone: item.appointment_phone },
-              deposit: {
-                amount_egp: item.deposit_amount_egp,
-                due_at: item.deposit_due_at,
-                payment_method: item.payment_method_name,
-                payment_account: item.payment_method_account,
-                instructions_ar: item.payment_instructions_ar,
-                instructions_en: item.payment_instructions_en,
-              },
-            });
+            try {
+              deliverable.push({
+                ...common,
+                event: item.type === 'deposit_payment_instructions'
+                  ? 'appointment.deposit_payment_instructions' : 'appointment.deposit_payment_reminder',
+                patient: { name: item.patient_name, phone: item.appointment_phone },
+                deposit: {
+                  amount_egp: item.deposit_amount_egp,
+                  due_at: item.deposit_due_at,
+                  payment_method: item.payment_method_name,
+                  payment_account: item.payment_method_account,
+                  instructions_ar: item.payment_instructions_ar,
+                  instructions_en: item.payment_instructions_en,
+                },
+                ...(item.type === 'deposit_payment_instructions'
+                  ? { self_service_url: await depositSelfServiceUrl(item) } : {}),
+              });
+            } catch {
+              await callRpc('report_appointment_notification', {
+                p_notification_id: item.id,
+                p_ok: false,
+                p_reason: 'send_failed',
+                p_max_attempts: 5,
+                p_now: null,
+              });
+            }
           } else {
             deliverable.push({
               ...common,
