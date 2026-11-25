@@ -151,6 +151,10 @@ export const APPOINTMENT_ACTIONS = new Set(['booking', 'lookup', 'cancel', 'resc
 /** Readable Booking ID shape (the same alphabet the booking route returns;
  *  uppercase, 8 characters, no confusable digits). */
 export const BOOKING_REFERENCE_PATTERN = /^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{8}$/;
+// Patients may read or dictate the eight-character reference in either case.
+// Validate the same unambiguous alphabet case-insensitively, then canonicalize
+// before calling the database RPC (which stores uppercase references).
+const BOOKING_REFERENCE_INPUT_PATTERN = new RegExp(BOOKING_REFERENCE_PATTERN.source, 'i');
 
 /** Verification endpoints carry their own tighter IP budget (spec #122):
  *  the per-client fixed window is 20 requests/minute. */
@@ -710,6 +714,12 @@ export function makeHandler(deps = {}) {
     return trimmed;
   };
 
+  const requireBookingReference = (body) => requireString(body, 'booking_reference', {
+    pattern: BOOKING_REFERENCE_INPUT_PATTERN,
+    min: 8,
+    max: 8,
+  }).toUpperCase();
+
   /** A start time: the ISO instant shape the availability route answers. */
   const requireInstant = (body, field = 'start') => {
     const value = requireString(body, field, { max: 40 });
@@ -1040,9 +1050,7 @@ export function makeHandler(deps = {}) {
   const handleVerificationRequest = async (req) => {
     const body = await readJsonBody(req);
     checkBodyFields(body, ['booking_reference']);
-    const reference = requireString(body, 'booking_reference', {
-      pattern: BOOKING_REFERENCE_PATTERN, min: 8, max: 8,
-    });
+    const reference = requireBookingReference(body);
 
     const result = await restServiceRpc('appointment_verification_request', {
       p_booking_reference: reference,
@@ -1075,9 +1083,7 @@ export function makeHandler(deps = {}) {
   const handleVerificationConfirm = async (req) => {
     const body = await readJsonBody(req);
     checkBodyFields(body, ['booking_reference', 'code']);
-    const reference = requireString(body, 'booking_reference', {
-      pattern: BOOKING_REFERENCE_PATTERN, min: 8, max: 8,
-    });
+    const reference = requireBookingReference(body);
     const code = requireString(body, 'code', {
       pattern: /^\d{6}$/, min: 6, max: 6,
     });

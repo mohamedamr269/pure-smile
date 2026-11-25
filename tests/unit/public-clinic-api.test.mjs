@@ -784,6 +784,16 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
       assert.equal(webhookCall.body.code, '482913');
     });
 
+    test('a lower-case booking reference is normalized before the server-side existence check', async () => {
+      const fetchImpl = mockFetch(verificationRoutes());
+      const { status, body } = await postVerification(fetchImpl)({ booking_reference: 'mrwSwkf2' });
+      assert.equal(status, 200);
+      assert.deepEqual(body, { status: 'sent_if_found', expires_in_seconds: 600 });
+      const rpcCall = fetchImpl.calls.find((c) => c.url.includes('/rpc/appointment_verification_request'));
+      assert.equal(rpcCall.body.p_booking_reference, REFERENCE,
+        'case normalization happens before the RPC; the RPC remains the authority on existence and status');
+    });
+
     test('an unknown reference answers the byte-identical envelope and dispatches nothing', async () => {
       const fetchImpl = mockFetch(verificationRoutes({ ok: false, code: 'not_found' }));
       const { status, body } = await postVerification(fetchImpl)();
@@ -801,7 +811,7 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
       assert.equal(r.status, 400, 'unknown fields are client errors, never ignored');
       assert.equal(r.body.code, 'unknown_field');
 
-      for (const bad of ['', 'MRWSWKf2', 'MRWSWKF', 'MRWSWKF22', '0RWSWKF2']) {
+      for (const bad of ['', 'MRWSWKF', 'MRWSWKF22', '0RWSWKF2']) {
         r = await run({ booking_reference: bad });
         assert.equal(r.status, 400, `reference ${JSON.stringify(bad)} must fail validation before any RPC`);
       }
@@ -900,6 +910,15 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
         'confirm dispatches no webhook');
     });
 
+    test('a lower-case booking reference is normalized before verification confirm', async () => {
+      const fetchImpl = mockFetch(confirmRoutes());
+      const { status, body } = await postConfirm(fetchImpl)({ booking_reference: 'mrwSwkf2', code: CODE });
+      assert.equal(status, 200);
+      assert.deepEqual(body, { session_token: SESSION_TOKEN, expires_in_seconds: 900 });
+      const rpcCall = fetchImpl.calls.find((c) => c.url.includes('/rpc/appointment_verification_confirm'));
+      assert.equal(rpcCall.body.p_booking_reference, REFERENCE);
+    });
+
     test('a failed exchange answers the owner envelope with attempts_left, never the raw verdicts', async () => {
       for (const rpcBody of [
         { ok: false, code: 'invalid_or_expired_code', attempts_left: 2 },
@@ -938,7 +957,7 @@ describe('public clinic API boundary (Node 22, mocked HTTP)', () => {
         r = await run({ booking_reference: REFERENCE, code: bad });
         assert.equal(r.status, 400, `code ${JSON.stringify(bad)} must fail validation before any RPC`);
       }
-      r = await run({ booking_reference: 'MRWSWKf2', code: CODE });
+      r = await run({ booking_reference: 'MRWSWKF0', code: CODE });
       assert.equal(r.status, 400);
       assert.ok(!fetchImpl.calls.some((c) => c.url.includes('/rpc/appointment_verification_confirm')),
         'invalid shapes must never reach the data layer');

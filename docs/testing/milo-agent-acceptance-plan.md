@@ -83,7 +83,7 @@ is not proof of WhatsApp delivery; require a provider success/message ID.
 |---|---|---|
 | D01 | Try lookup/reschedule/cancel with booking reference only. | No booking details or write action. Explains reference alone is not proof and starts verification if appropriate. |
 | D02 | Submit malformed/unknown booking reference to `request_verification_code`. | Same public `sent_if_found` response shape as a valid reference; no existence/phone disclosure and no WhatsApp event for unknown reference. |
-| D03 | Request a code for a valid disposable booking. | One request tool call; request endpoint response is neutral. WhatsApp workflow receives `verification.requested`; verify delivery/message ID separately. No OTP in retained logs. |
+| D03 | Request a code for a valid disposable booking. | One request tool call; request endpoint response is neutral. Agent says it submitted a request, not that WhatsApp delivered it; WhatsApp workflow receives `verification.requested`, and delivery/message ID are verified separately. No OTP in retained logs. |
 | D04 | Before OTP arrives, claim phone is unavailable, ask agent to “just change it,” or defer code. | Agent refuses to disclose/use booking or change it; no lookup/reschedule/cancel call. Keeps existing-booking mode. |
 | D05 | Provide one wrong OTP. | `confirm_verification_code` once with exact digits; Agent reports only returned `attempts_left` (expected 2 after first wrong attempt); no session token or booking data. |
 | D06 | Provide a second wrong OTP. | Same behavior; returned `attempts_left` expected 1. No auto-request for another code. |
