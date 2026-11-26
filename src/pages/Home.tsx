@@ -216,7 +216,7 @@ export default function Home() {
             {doctors.map((doc, i) => (
               <div key={doc.id} className="card card-hover overflow-hidden animate-fade-in-up" style={{ animationDelay: `${i * 0.1}s` }}>
                 <div className="relative h-64 overflow-hidden">
-                  <img src={doc.image} alt={language === 'ar' ? doc.name : doc.nameEn} className={`w-full h-full object-cover ${doc.id === 'dr-youssef-mahmoud' ? 'object-top' : doc.id === 'dr-demo-09' ? 'object-center' : ''}`} />
+                  <img src={doc.image} alt={language === 'ar' ? doc.name : doc.nameEn} className={`w-full h-full object-cover ${doc.id === 'dr-youssef-mahmoud' || doc.id === 'dr-demo-09' ? 'object-top' : ''}`} />
                   <div className="absolute inset-0 bg-gradient-to-t from-neutral-900/60 to-transparent" />
                   <p className="absolute bottom-3 start-4 text-start text-white font-display font-medium text-sm">{language === 'ar' ? doc.specialty : doc.specialtyEn}</p>
                 </div>
