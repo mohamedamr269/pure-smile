@@ -161,6 +161,12 @@ const BOOKING_REFERENCE_INPUT_PATTERN = new RegExp(BOOKING_REFERENCE_PATTERN.sou
 export const VERIFICATION_RATE_LIMIT = 20;
 export const VERIFICATION_RATE_LIMIT_WINDOW_SECONDS = 60;
 
+// The per-booking verification-request budget (1/60 s, 3/rolling hour) is
+// enforced by the service-role RPC, which reports `retry_after_seconds`
+// (issue #172). The refusal's retry budget can never exceed the rolling
+// hour; anything outside 1..3600 is a malformed verdict and fails closed.
+export const VERIFICATION_REQUEST_MAX_RETRY_AFTER_SECONDS = 3600;
+
 export const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
 // A patient-supplied key is an opaque correlation marker, not data: bounded
 // length only (the server hashes it; its content never matters to logic).
@@ -397,8 +403,8 @@ export function makeHandler(deps = {}) {
   const restRpc = async (name, body) => postRpc(name, body, anonHeaders());
 
   /** One PostgREST RPC under the service role — strictly internal
-   *  operations (the rate-limit counters) that anonymous callers must not
-   *  be able to drive directly. */
+   *  operations (the rate-limit counters and the verification-code logic)
+   *  that anonymous callers must not be able to drive directly. */
   const restServiceRpc = async (name, body) => postRpc(name, body, serviceHeaders());
 
   const encodeSelect = (fields) => `select=${fields.map(encodeURIComponent).join(',')}`;
@@ -1042,11 +1048,16 @@ export function makeHandler(deps = {}) {
   /** A verification-code request (issue #123, spec #122): the patient
    *  supplies only the readable Booking ID. The service-role RPC resolves it,
    *  generates/stores the code hash-only, and answers the raw code ONLY to
-   *  this boundary — which forwards it into the webhook event while the
-   *  patient always sees the same indistinguishable envelope, whether the
-   *  reference exists, is not confirmable, or the per-booking throttles
-   *  (1/60s, 3/hour) silently suppress the send to protect the owner's
-   *  phone. No phone number, booking detail, or existence hint ever leaves. */
+   *  this boundary — which forwards it into the webhook event. Every
+   *  reference that is not a confirmed booking answers the same
+   *  indistinguishable `sent_if_found` envelope — existence never leaks.
+   *  The per-booking request budget (1/60 s, 3/rolling hour — issue #172,
+   *  spec #137 case `otp-request-throttling`) is enforced by the RPC, which
+   *  refuses with a distinguishable `rate_limited` verdict carrying the
+   *  exact `retry_after_seconds` until the next request could succeed; this
+   *  boundary maps it to 429 so a client (or the MCP tool) can surface the
+   *  refusal instead of silently spamming the clinic's phone. Any other
+   *  RPC verdict fails closed — never guessed into an envelope. */
   const handleVerificationRequest = async (req) => {
     const body = await readJsonBody(req);
     checkBodyFields(body, ['booking_reference']);
@@ -1068,8 +1079,32 @@ export function makeHandler(deps = {}) {
         code: result.code,
         expiresAt: typeof result.expires_at === 'string' ? result.expires_at : null,
       });
+      return { status: 200, body: { status: 'sent_if_found', expires_in_seconds: 600 } };
     }
-    return { status: 200, body: { status: 'sent_if_found', expires_in_seconds: 600 } };
+    if (result.ok === false && result.code === 'not_found') {
+      // Unknown, malformed, or non-confirmed references stay indistinguishable
+      // from each other and from a successful send (no existence oracle).
+      return { status: 200, body: { status: 'sent_if_found', expires_in_seconds: 600 } };
+    }
+    if (result.ok === false && result.code === 'rate_limited') {
+      // The data layer owns the budget and reports the exact retry instant
+      // (issue #172); the boundary validates the verdict shape and refuses
+      // with the established error envelope — never with a guessed budget.
+      const retryAfter = result.retry_after_seconds;
+      if (!Number.isInteger(retryAfter)
+        || retryAfter < 1
+        || retryAfter > VERIFICATION_REQUEST_MAX_RETRY_AFTER_SECONDS) {
+        throw new BackendUnavailable('verification verdict');
+      }
+      return {
+        status: 429,
+        body: { ok: false, code: 'rate_limited', retry_after_seconds: retryAfter },
+        headers: { 'retry-after': String(retryAfter) },
+      };
+    }
+    // Any other shape (including a malformed `ok` field and the retired
+    // `suppressed` verdict of the pre-#172 function) fails closed.
+    throw new BackendUnavailable('verification verdict');
   };
 
   /** A verification-code confirm (issue #124, spec #122): the patient
@@ -1244,11 +1279,13 @@ export function makeHandler(deps = {}) {
           });
           if (!verdict.allowed) return rateLimitRefusalResponse(verdict);
           // Verification executors answer their own status: 200 with the
-          // indistinguishable/owner envelope, or 401 with the failed-exchange
-          // envelope (issue #124). Only success carries the budget headers.
+          // indistinguishable/owner envelope, 401 with the failed-exchange
+          // envelope (issue #124), or 429 with the per-booking throttle
+          // verdict and its Retry-After (issue #172). Only success carries
+          // the budget headers.
           const result = await executor(req);
           return json(result.body, result.status,
-            result.status === 200 ? rateLimitSuccessHeaders(verdict) : {});
+            result.status === 200 ? rateLimitSuccessHeaders(verdict) : (result.headers ?? {}));
         }
         const action = segments[1];
         if (segments.length !== 2 || !APPOINTMENT_ACTIONS.has(action)) {
