@@ -287,7 +287,8 @@ export const doctors: Doctor[] = [
     certificationsEn: [],
     bio: 'ملف طبيب خيالي للتوضيح فقط؛ لا يمثل طبيبًا حقيقيًا أو مؤهلات معتمدة لدى العيادة.',
     bioEn: 'Fictional showcase profile only; this does not represent an actual clinic clinician or verified credentials.',
-    image: 'https://images.pexels.com/photos/32254660/pexels-photo-32254660/free-photo-of-young-female-doctor-holding-medical-book.jpeg?auto=compress&cs=tinysrgb&w=1000',
+    // Illustrative Pexels stock photo; not the actual clinician.
+    image: 'https://images.pexels.com/photos/4227069/pexels-photo-4227069.jpeg?auto=compress&cs=tinysrgb&w=1000',
   },
 ];
 
