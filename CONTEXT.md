@@ -337,7 +337,7 @@ and settled decisions below; the glossary holds the complete term list.
   the panel is `src/components/StaffFeedbackDashboard.tsx` wired as the
   staff-shared `feedback` tab in `Staff.tsx` (receptionists see it too).
 - [ADR-0001 â€" Confirm available appointments online](docs/adr/0001-confirm-available-appointments-online.md):
-  instant confirmation with per-doctor overlap prevention (15-minute grid,
+  instant confirmation with per-doctor overlap prevention (30-minute grid,
   `Africa/Cairo` clock, 2-hour lead, 30-day horizon); each online or staff
   booking displays its booking ID (random UUID, readable reference since
   issue #26) for staff-assisted tracking, while public self-service runs
