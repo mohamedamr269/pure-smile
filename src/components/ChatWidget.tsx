@@ -52,7 +52,7 @@ const welcomeMessage: Message = {
   id: 'welcome',
   role: 'agent',
   type: 'text',
-  text: "Hi! I'm your virtual dental assistant. I can help you book an appointment or answer questions about our services. How can I help?",
+  text: "Hi! I'm Milo, your virtual dental assistant. I can help you book an appointment or answer questions about our services. How can I help?",
   timestamp: Date.now(),
   source: 'typed',
 };
@@ -104,7 +104,7 @@ export default function ChatWidget() {
   const [messages, setMessages] = useState<Message[]>([{
     ...welcomeMessage,
     text: isArabic
-      ? 'أهلًا بك! أنا مساعد العيادة، أقدر أساعدك في حجز موعد أو الإجابة عن أسئلتك حول خدماتنا. كيف أقدر أساعدك؟'
+      ? 'أهلًا بك! أنا ميلو، مساعد العيادة. أقدر أساعدك في حجز موعد أو الإجابة عن أسئلتك حول خدماتنا. كيف أقدر أساعدك؟'
       : welcomeMessage.text,
   }]);
   const [input, setInput] = useState('');
@@ -551,7 +551,7 @@ export default function ChatWidget() {
             </button>
             <div className="flex items-center gap-2 mb-1">
               <MessageCircle className="w-4 h-4 text-neutral-500" />
-              <span className="font-semibold text-sm text-neutral-900">{isArabic ? 'مساعد العيادة' : 'Clinic Assistant'}</span>
+              <span className="font-semibold text-sm text-neutral-900">{isArabic ? 'ميلو، مساعد العيادة' : 'Milo, Clinic Assistant'}</span>
             </div>
             <p className="text-xs text-neutral-500 leading-relaxed">
               {isArabic ? 'أهلاً بك، هل تحتاج مساعدة بخصوص أسنانك؟' : 'Need help with a dental question? I’m here to chat.'}
@@ -613,7 +613,7 @@ export default function ChatWidget() {
               <span className="absolute bottom-0 end-0 w-3 h-3 bg-accent-400 rounded-full border-2 border-primary-700" />
             </div>
             <div className="flex-1">
-              <h3 className="font-display font-bold text-white text-base">{isArabic ? 'مساعد العيادة' : 'Clinic Assistant'}</h3>
+              <h3 className="font-display font-bold text-white text-base">{isArabic ? 'ميلو، مساعد العيادة' : 'Milo, Clinic Assistant'}</h3>
               <p className="text-xs text-primary-100 flex items-center gap-1">
                 <span className="w-1.5 h-1.5 bg-accent-400 rounded-full" />
                 {isArabic ? 'مساعد العيادة الإلكتروني' : 'Online — Virtual Dental Assistant'}
