@@ -16,7 +16,7 @@ function DoctorCard({ doctor, index, language }: { doctor: Doctor; index: number
         <img
           src={doctor.image}
           alt={bilingual(language, `صورة توضيحية للدكتور ${doctor.name}`, `Illustrative stock photo for ${doctor.nameEn}`)}
-          className={`w-full h-full object-cover ${doctor.id === 'dr-youssef-mahmoud' ? 'object-top' : ''}`}
+          className={`w-full h-full object-cover ${doctor.id === 'dr-youssef-mahmoud' ? 'object-top' : doctor.id === 'dr-demo-09' ? 'object-center' : ''}`}
         />
         <div className="absolute inset-0 bg-gradient-to-t from-neutral-900/70 via-neutral-900/10 to-transparent" />
         <div className="absolute bottom-0 inset-x-0 p-5 text-start">
