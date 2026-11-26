@@ -202,7 +202,7 @@ paths:
         Answers reuse the server-authoritative `public.available_slots`
         rules: Africa/Cairo date anchoring, published weekly schedule with
         schedule exceptions, each selected service's duration and buffer
-        (one contiguous interval per visit), 15-minute starts, 2-hour lead
+        (one contiguous interval per visit), 30-minute starts, 2-hour lead
         time, and the 30-day horizon. The range may span at most 7 dates.
       parameters:
         - name: doctor
