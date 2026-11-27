@@ -38,15 +38,30 @@ with runnable examples in [`docs/api/curl-examples.md`](../../docs/api/curl-exam
   service-role key, which never appears in any response, log, or client
   surface — so no anonymous caller can drive the counters directly with
   arbitrary fresh keys to bypass the endpoint limits.
+- **Per-booking verification-request budget (issues #123 and #172).** The
+  verification endpoints also run their own tighter per-IP budget
+  (20 requests/minute), and `POST /v1/appointments/verification/request`
+  additionally enforces the per-booking budget inside the service-role RPC:
+  one request per 60 seconds and at most three per rolling hour. A refused
+  request answers `429 {"ok": false, "code": "rate_limited",
+  "retry_after_seconds": N}` with a `Retry-After` header carrying the same
+  N — the exact time until the next request could succeed, computed from
+  the stored request timestamps (issue #172, spec #137 case
+  `otp-request-throttling`). Unknown or non-confirmed references keep the
+  byte-identical indistinguishable `sent_if_found` envelope; a malformed
+  RPC verdict fails closed (`503 unavailable`) instead of being guessed
+  into an envelope.
 - **Safe errors only.** Machine codes (`invalid_input`, `invalid_date_*`,
   `too_many_services`, `unknown_query_parameter`, `unavailable`,
-  `too_many_requests`, …); database/provider errors are never echoed.
+  `too_many_requests`, `rate_limited`, …); database/provider errors are
+  never echoed.
 
 ## Configuration
 
 - Platform-provided: `SUPABASE_URL` and `SUPABASE_ANON_KEY` for every
   catalog/availability read, plus `SUPABASE_SERVICE_ROLE_KEY` used strictly
-  for the internal rate-limit RPC (never returned or logged).
+  for the internal rate-limit and verification RPCs (never returned or
+  logged).
 - Optional tuning (clamped in the rate-limit RPC to 1–240 hits within
   10–3600 seconds): `PUBLIC_API_RATE_LIMIT`,
   `PUBLIC_API_RATE_LIMIT_GLOBAL`, `PUBLIC_API_RATE_LIMIT_WINDOW_SECONDS`.
@@ -58,7 +73,7 @@ Gateway JWT validation is off for this one function (`verify_jwt = false` in
 RLS + handler validation + server-side rate limiting. Visitors present only
 the already-public anon key (it may not read anything unpublished); the
 service-role key stays strictly inside the function and is used only for the
-service-role-only limiter RPC.
+service-role-only limiter and verification RPCs.
 
 ```sh
 supabase functions deploy public-clinic-api
@@ -66,4 +81,9 @@ supabase functions deploy public-clinic-api
 
 Migration prerequisites: `20261103120000_public_clinic_info_and_faqs.sql`
 (clinic info/FAQs), `20261103130000_public_api_rate_limiter.sql`
-(rate-limit counters + RPC).
+(rate-limit counters + RPC),
+`20261110130000_appointment_verification_request.sql` (verification-code
+storage + RPC; superseded in place by
+`20261127100000_verification_request_rate_limited.sql`, which must be
+applied BEFORE deploying a function build that answers the 429
+`rate_limited` envelope).
