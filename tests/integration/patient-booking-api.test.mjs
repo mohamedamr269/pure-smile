@@ -262,6 +262,12 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
           const del = await service.from('doctor_weekly_hours').delete().in('id', removeIds);
           assert.ifError(del.error);
         }
+        const existing = new Set((current.data ?? []).map((r) => r.id));
+        const missing = (snapshot?.weeklyHours ?? []).filter((r) => keep.has(r.id) && !existing.has(r.id));
+        if (missing.length > 0) {
+          const ins = await service.from('doctor_weekly_hours').insert(missing.map(({ id, ...rest }) => rest));
+          assert.ifError(ins.error);
+        }
       });
       await track('eligibility', async () => {
         const prior = new Set((snapshot?.eligibility ?? []).map((r) => `${r.doctor_slug}|${r.service_slug}`));
@@ -672,6 +678,7 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.ifError(secondMove.error);
     assert.deepEqual(secondMove.data, { ok: true, code: null },
       'the newly delivered link can reschedule the appointment again');
+
     const cancellation = await service.rpc('self_service_cancel', {
       p_token: newToken,
       p_session_token: null,
@@ -937,7 +944,7 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     const availability = await availabilityWithPatience(
       `/availability?doctor=${DOCTOR}&services=${SERVICE}&from=${from}&to=${to}`,
     );
-    assert.equal(availability.status, 200);
+    assert.equal(availability.status, 200, JSON.stringify(availability.body));
     const minInstant = Date.now() + 3 * 60 * 60 * 1000;
     const slot = availability.body.data.days
       .flatMap((day) => (day.code === null ? day.slots ?? [] : []))
@@ -1030,7 +1037,7 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
       'a refused cancellation leaves the unresolved state intact for staff follow-up');
   });
 
-  test('verification request (issue #123): a confirmed reference answers the indistinguishable envelope and stores the code hash-only', async () => {
+  test('verification request (issues #123 and #172): a confirmed reference answers the indistinguishable envelope, stores the code hash-only, and refuses over-budget requests distinguishably', async () => {
     // Fixture: a confirmed booking on an otherwise-unused late slot.
     const from = addDays(cairoToday(), 5);
     const to = addDays(cairoToday(), 7);
@@ -1090,13 +1097,24 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.ifError(unknownRows.error);
     assert.equal(unknownRows.count, 1, 'an unknown reference stores nothing');
 
-    // The 60-second per-booking throttle silently suppresses: the patient
-    // sees the same envelope, and no second row is minted.
+    // The 60-second per-booking throttle now answers a DISTINGUISHABLE
+    // refusal (issue #172): 429 `rate_limited` with the server-computed
+    // retry budget, and no second row is minted. The unknown-reference
+    // envelope above stays byte-identical — the throttle verdict exists
+    // exactly so the acceptance case can tell enforcement from silence.
     const repeat = await apiCall('/appointments/verification/request', {
       body: { booking_reference: reference },
     });
-    assert.equal(repeat.status, 200);
-    assert.deepEqual(repeat.body, body, 'throttled requests stay indistinguishable');
+    assert.equal(repeat.status, 429, JSON.stringify(repeat.body));
+    assert.equal(repeat.body.ok, false);
+    assert.equal(repeat.body.code, 'rate_limited');
+    assert.ok(
+      Number.isInteger(repeat.body.retry_after_seconds)
+        && repeat.body.retry_after_seconds >= 1
+        && repeat.body.retry_after_seconds <= 60,
+      `the cooldown refusal reports a retry budget within 60 seconds, got ${JSON.stringify(repeat.body)}`,
+    );
+    assert.ok(Number(repeat.headers.get('retry-after')) >= 1, 'the refusal carries Retry-After');
     const afterRepeat = await service.from('appointment_verifications')
       .select('id', { count: 'exact', head: true })
       .eq('appointment_id', appointmentRow.id);
@@ -1104,7 +1122,8 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     assert.equal(afterRepeat.count, 1, 'the 60-second throttle minted no second code');
 
     // The 3-per-rolling-hour cap: with two older rows added, the booking is
-    // at its hourly budget — the next request is silently suppressed too.
+    // at its hourly budget — the next request is refused with the hourly
+    // rate_limited verdict too (issue #172).
     const backdated = [1, 2].map((n) => ({
       appointment_id: appointmentRow.id,
       code_hash: 'a'.repeat(64),
@@ -1116,8 +1135,15 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
     const third = await apiCall('/appointments/verification/request', {
       body: { booking_reference: reference },
     });
-    assert.equal(third.status, 200);
-    assert.deepEqual(third.body, body, 'the hourly cap is equally silent');
+    assert.equal(third.status, 429, JSON.stringify(third.body));
+    assert.equal(third.body.ok, false);
+    assert.equal(third.body.code, 'rate_limited');
+    assert.ok(
+      Number.isInteger(third.body.retry_after_seconds)
+        && third.body.retry_after_seconds >= 1
+        && third.body.retry_after_seconds <= 3600,
+      `the hourly refusal reports a retry budget within the rolling hour, got ${JSON.stringify(third.body)}`,
+    );
     const afterHourly = await service.from('appointment_verifications')
       .select('id', { count: 'exact', head: true })
       .eq('appointment_id', appointmentRow.id);
@@ -1324,18 +1350,20 @@ describeHelper('patient booking & self-service API (issue #65, isolated Supabase
       'a 15-minute lockout is recorded');
     assert.equal(locked.data.attempts, 3);
 
-    // While locked, a fresh code request is silently suppressed: the
-    // patient envelope stays indistinguishable and no new row is minted
-    // (the lock cannot be walked around with a new code).
+    // While locked, a fresh code request is refused by the same per-booking
+    // budget (the minted code is seconds old): the distinguishable 429
+    // `rate_limited` verdict (issue #172) and no new row is minted (the
+    // lock cannot be walked around with a new code).
     const requestDuring = await apiCall('/appointments/verification/request', {
       body: { booking_reference: lockReference },
     });
-    assert.equal(requestDuring.status, 200);
-    assert.deepEqual(requestDuring.body, { status: 'sent_if_found', expires_in_seconds: 600 });
+    assert.equal(requestDuring.status, 429, JSON.stringify(requestDuring.body));
+    assert.equal(requestDuring.body.ok, false);
+    assert.equal(requestDuring.body.code, 'rate_limited');
     const rowsDuring = await service.from('appointment_verifications')
       .select('id', { count: 'exact', head: true }).eq('appointment_id', lockRow.id);
     assert.ifError(rowsDuring.error);
-    assert.equal(rowsDuring.count, 1, 'the lockout suppresses new codes silently');
+    assert.equal(rowsDuring.count, 1, 'the lockout suppresses new codes');
 
     // An unknown reference confirms to the identical failure envelope.
     const unknown = await confirmCall('444444');
