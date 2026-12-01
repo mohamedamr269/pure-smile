@@ -654,7 +654,7 @@ export default function ChatWidget() {
           <div className="bg-primary-700 px-5 py-4 flex items-center gap-3 flex-shrink-0">
             <div className="relative">
               <div className="w-11 h-11 rounded-full bg-white overflow-hidden flex items-center justify-center flex-shrink-0">
-                <img src="/milo-assistant-avatar.png" alt="" className="w-full h-full object-contain" />
+                <img src="/milo-assistant-avatar.webp" alt="" className="w-full h-full object-contain" />
               </div>
               <span className="absolute bottom-0 end-0 w-3 h-3 bg-accent-400 rounded-full border-2 border-primary-700" />
             </div>
@@ -678,7 +678,7 @@ export default function ChatWidget() {
             {typing && (
               <div className="flex items-end gap-2">
                 <div className="w-10 h-10 rounded-xl border border-primary-100 bg-white overflow-hidden flex items-center justify-center flex-shrink-0">
-                  <img src="/milo-assistant-avatar.png" alt="" className="w-full h-full object-contain" />
+                  <img src="/milo-assistant-avatar.webp" alt="" className="w-full h-full object-contain" />
                 </div>
                 <div className="chat-bubble-agent bg-white rounded-2xl px-4 py-3 border border-neutral-200">
                   <div className="flex gap-1">
@@ -889,7 +889,7 @@ function MessageBubble({ message, isArabic }: { message: Message; isArabic: bool
       {/* Avatar */}
       {!isUser && (
         <div className="w-10 h-10 rounded-xl border border-primary-100 bg-white overflow-hidden flex items-center justify-center flex-shrink-0" aria-label={isArabic ? 'رسالة من ميلو' : 'Message from Milo'}>
-          <img src="/milo-assistant-avatar.png" alt={isArabic ? 'ميلو' : 'Milo'} className="w-full h-full object-contain" />
+          <img src="/milo-assistant-avatar.webp" alt={isArabic ? 'ميلو' : 'Milo'} className="w-full h-full object-contain" />
         </div>
       )}
 
