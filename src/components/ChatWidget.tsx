@@ -52,15 +52,15 @@ const welcomeMessage: Message = {
   id: 'welcome',
   role: 'agent',
   type: 'text',
-  text: "Hi! I'm Milo, your virtual dental assistant. I can help you book an appointment or answer questions about our services. How can I help?",
+  text: "Hi! I'm Milo, the Pure Smile clinic assistant. I can help you book an appointment or answer questions about our services. How can I help?",
   timestamp: Date.now(),
   source: 'typed',
 };
 
 const quickReplies = [
-  { label: 'Book an appointment', icon: Calendar, action: 'booking' },
-  { label: 'See our services', icon: Stethoscope, action: 'services' },
-  { label: 'Clinic hours', icon: Clock, action: 'hours' },
+  { labelAr: 'احجز موعدًا', labelEn: 'Book an appointment', icon: Calendar, action: 'booking' },
+  { labelAr: 'تعرّف على خدماتنا', labelEn: 'See our services', icon: Stethoscope, action: 'services' },
+  { labelAr: 'مواعيد العيادة', labelEn: 'Clinic hours', icon: Clock, action: 'hours' },
 ];
 
 // Shared shape for the chat entry options (issue #135): both actions keep
@@ -68,33 +68,68 @@ const quickReplies = [
 const ENTRY_OPTION_BASE_CLASS =
   'flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors duration-150 text-start shadow-sm w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400';
 
-const botResponses: Record<string, string> = {
-  booking: "I'd be happy to help you book an appointment! You can reserve a slot right here on our booking page. Just tap the button below to get started.",
-  services: 'Please see the Services page for the current clinic service list, or use the booking page to choose an available service.',
-  hours: 'Clinic hours are Saturday to Thursday, 10:00 AM to 10:00 PM Cairo time. Fridays are by appointment.',
-  hello: "Hello! How can I help you with your dental care today?",
-  hi: "Hi there! What can I do for you today? You can ask me about our services, book an appointment, or check our opening hours.",
-  price: "Our pricing varies by treatment. For specific pricing, I'd recommend booking a consultation where our doctors can assess your needs and give you a personalized quote. Would you like to book?",
-  pain: 'For advice about symptoms or treatment, please contact the clinic or book an appointment so a clinician can assess your needs.',
-  whitening: 'Please see the Services page or ask the clinic for current teeth-whitening details and availability.',
-  implants: 'Please see the Services and Doctors pages for current implant information, or use the booking page to check availability.',
-  braces: 'Please see the Services and Doctors pages for current orthodontic information, or use the booking page to check availability.',
-  default: 'I can help you find the booking page, clinic hours, and service information on this website. For anything else, please contact the clinic.',
+const botResponses: Record<string, { ar: string; en: string }> = {
+  booking: {
+    ar: 'يسعدني مساعدتك في حجز موعد. يمكنك اختيار الطبيب والخدمة والوقت المتاح من صفحة الحجز.',
+    en: "I'd be happy to help you book an appointment. Choose a doctor, service, and available time on our booking page.",
+  },
+  services: {
+    ar: 'يمكنك الاطلاع على الخدمات المتاحة في صفحة الخدمات أو اختيار الخدمة المناسبة من صفحة الحجز.',
+    en: 'You can view the current services on the Services page or choose one from the booking page.',
+  },
+  hours: {
+    ar: 'مواعيد العيادة من السبت إلى الخميس، من 10 صباحًا إلى 10 مساءً بتوقيت القاهرة. ويوم الجمعة بالحجز المسبق.',
+    en: 'Clinic hours are Saturday to Thursday, 10:00 AM to 10:00 PM Cairo time. Fridays are by appointment.',
+  },
+  hello: {
+    ar: 'أهلًا بك! كيف أقدر أساعدك في خدمات العيادة أو حجز موعد؟',
+    en: 'Hello! How can I help you with our services or an appointment today?',
+  },
+  hi: {
+    ar: 'أهلًا بك! أقدر أساعدك في الخدمات أو حجز موعد أو معرفة مواعيد العيادة.',
+    en: 'Hi there! I can help with services, booking an appointment, or clinic hours.',
+  },
+  price: {
+    ar: 'تختلف الأسعار حسب الخدمة والطبيب. يمكنك مراجعة الأسعار الحالية واختيار الخدمة من صفحة الحجز.',
+    en: 'Prices vary by service and doctor. You can check current pricing and choose a service on the booking page.',
+  },
+  pain: {
+    ar: 'للاستفسار عن الأعراض أو العلاج، يُرجى التواصل مع العيادة أو حجز موعد ليقيّم الطبيب حالتك.',
+    en: 'For advice about symptoms or treatment, please contact the clinic or book an appointment for a clinician to assess your needs.',
+  },
+  whitening: {
+    ar: 'يمكنك معرفة تفاصيل تبييض الأسنان من صفحة الخدمات أو سؤال العيادة عن التفاصيل الحالية.',
+    en: 'Please see the Services page or ask the clinic for current teeth-whitening details.',
+  },
+  implants: {
+    ar: 'يمكنك الاطلاع على تفاصيل زراعة الأسنان والأطباء من صفحتي الخدمات والأطباء، أو فحص المواعيد من صفحة الحجز.',
+    en: 'See the Services and Doctors pages for implant information, or check availability on the booking page.',
+  },
+  braces: {
+    ar: 'يمكنك الاطلاع على خدمات تقويم الأسنان والأطباء من صفحات الخدمات والأطباء، أو فحص المواعيد من صفحة الحجز.',
+    en: 'See the Services and Doctors pages for orthodontic information, or check availability on the booking page.',
+  },
+  default: {
+    ar: 'أقدر أساعدك في معرفة مواعيد العيادة والخدمات والحجز من هذا الموقع. للاستفسارات الأخرى، يُرجى التواصل مع العيادة.',
+    en: 'I can help you find clinic hours, services, and the booking page. For anything else, please contact the clinic.',
+  },
 };
 
-function getBotResponse(text: string): string {
+function getBotResponse(text: string, language: 'ar' | 'en'): string {
   const lower = text.toLowerCase();
-  if (lower.includes('book') || lower.includes('appointment') || lower.includes('schedule')) return botResponses.booking;
-  if (lower.includes('service') || lower.includes('treatment')) return botResponses.services;
-  if (lower.includes('hour') || lower.includes('open') || lower.includes('time')) return botResponses.hours;
-  if (lower.includes('hi') && lower.length < 5) return botResponses.hi;
-  if (lower.includes('hello')) return botResponses.hello;
-  if (lower.includes('price') || lower.includes('cost') || lower.includes('how much')) return botResponses.price;
-  if (lower.includes('pain') || lower.includes('scared') || lower.includes('afraid') || lower.includes('anxious')) return botResponses.pain;
-  if (lower.includes('whiten')) return botResponses.whitening;
-  if (lower.includes('implant')) return botResponses.implants;
-  if (lower.includes('brace') || lower.includes('align') || lower.includes('straight')) return botResponses.braces;
-  return botResponses.default;
+  const has = (...terms: string[]) => terms.some((term) => lower.includes(term));
+  let response = 'default';
+  if (has('hour', 'open', 'time', 'مواعيد العيادة', 'مواعيد العمل', 'بتفتح', 'تفتح')) response = 'hours';
+  else if (has('book', 'appointment', 'schedule', 'حجز', 'موعد', 'مواعيد')) response = 'booking';
+  else if (has('service', 'treatment', 'خدمة', 'خدمات', 'علاج')) response = 'services';
+  else if (has('hi') && lower.length < 5) response = 'hi';
+  else if (has('hello', 'أهلا', 'أهلًا', 'مرحبا', 'مرحبًا')) response = 'hello';
+  else if (has('price', 'cost', 'how much', 'سعر', 'أسعار', 'بكام', 'تكلفة')) response = 'price';
+  else if (has('pain', 'scared', 'afraid', 'anxious', 'ألم', 'وجع', 'خايف', 'قلقان')) response = 'pain';
+  else if (has('whiten', 'تبييض')) response = 'whitening';
+  else if (has('implant', 'زراعة')) response = 'implants';
+  else if (has('brace', 'align', 'straight', 'تقويم')) response = 'braces';
+  return botResponses[response][language];
 }
 
 export default function ChatWidget() {
@@ -104,7 +139,7 @@ export default function ChatWidget() {
   const [messages, setMessages] = useState<Message[]>([{
     ...welcomeMessage,
     text: isArabic
-      ? 'أهلًا بك! أنا ميلو، مساعد العيادة. أقدر أساعدك في حجز موعد أو الإجابة عن أسئلتك حول خدماتنا. كيف أقدر أساعدك؟'
+      ? 'أهلًا بك! أنا ميلو، مساعد Pure Smile. أقدر أساعدك في حجز موعد أو الإجابة عن أسئلتك حول خدماتنا. كيف أقدر أساعدك؟'
       : welcomeMessage.text,
   }]);
   const [input, setInput] = useState('');
@@ -120,6 +155,9 @@ export default function ChatWidget() {
   const [voiceStatus, setVoiceStatus] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
   const [voiceError, setVoiceError] = useState(false);
   const entryCopy = voiceCallCopy[isArabic ? 'ar' : 'en'];
+  const welcomeText = isArabic
+    ? 'أهلًا بك! أنا ميلو، مساعد Pure Smile. أقدر أساعدك في حجز موعد أو الإجابة عن أسئلتك حول خدماتنا. كيف أقدر أساعدك؟'
+    : "Hi! I'm Milo, the Pure Smile clinic assistant. I can help you book an appointment or answer questions about our services. How can I help?";
   const sendingRef = useRef(false);
   const mediaObjectUrlsRef = useRef(new Set<string>());
   const voiceConversationRef = useRef<Awaited<ReturnType<typeof Conversation.startSession>> | null>(null);
@@ -134,6 +172,13 @@ export default function ChatWidget() {
   const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+
+  useEffect(() => {
+    setMessages((current) => {
+      if (current.length !== 1 || current[0]?.id !== 'welcome' || current[0].text === welcomeText) return current;
+      return [{ ...current[0], text: welcomeText }];
+    });
+  }, [welcomeText]);
 
   const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -358,7 +403,7 @@ export default function ChatWidget() {
         }
       } else {
         replyContent = type === 'text'
-          ? getBotResponse(cleanContent)
+          ? getBotResponse(cleanContent, language)
           : isArabic
             ? 'استقبلنا رسالتك. يمكنك التواصل مع العيادة إذا احتجت مساعدة إضافية.'
             : 'We received your message. Please contact the clinic if you need more help.';
@@ -451,7 +496,8 @@ export default function ChatWidget() {
   }, [isOpen]);
 
   const handleQuickReply = (action: string) => {
-    void sendChatMessage('text', quickReplies.find((reply) => reply.action === action)?.label ?? action);
+    const reply = quickReplies.find((item) => item.action === action);
+    void sendChatMessage('text', reply ? (isArabic ? reply.labelAr : reply.labelEn) : action);
   };
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -607,8 +653,8 @@ export default function ChatWidget() {
           {/* Header */}
           <div className="bg-primary-700 px-5 py-4 flex items-center gap-3 flex-shrink-0">
             <div className="relative">
-              <div className="w-11 h-11 rounded-full bg-white/15 flex items-center justify-center">
-                <MessageCircle className="w-5 h-5 text-white" strokeWidth={1.8} />
+              <div className="w-11 h-11 rounded-full bg-white overflow-hidden flex items-center justify-center flex-shrink-0">
+                <img src="/milo-assistant-avatar.png" alt="" className="w-full h-full object-contain" />
               </div>
               <span className="absolute bottom-0 end-0 w-3 h-3 bg-accent-400 rounded-full border-2 border-primary-700" />
             </div>
@@ -631,8 +677,8 @@ export default function ChatWidget() {
             ))}
             {typing && (
               <div className="flex items-end gap-2">
-                <div className="w-8 h-8 rounded-full bg-primary-100 flex items-center justify-center flex-shrink-0">
-                  <MessageCircle className="w-4 h-4 text-primary-600" strokeWidth={1.8} />
+                <div className="w-10 h-10 rounded-xl border border-primary-100 bg-white overflow-hidden flex items-center justify-center flex-shrink-0">
+                  <img src="/milo-assistant-avatar.png" alt="" className="w-full h-full object-contain" />
                 </div>
                 <div className="chat-bubble-agent bg-white rounded-2xl px-4 py-3 border border-neutral-200">
                   <div className="flex gap-1">
@@ -725,7 +771,7 @@ export default function ChatWidget() {
                     className="flex items-center gap-2 px-4 py-2.5 bg-white border border-neutral-200 rounded-xl text-sm font-medium text-primary-700 hover:bg-primary-50 hover:border-primary-300 transition-colors duration-150 text-start"
                   >
                     <qr.icon className="w-4 h-4 text-primary-500" />
-                    {qr.label}
+                    {isArabic ? qr.labelAr : qr.labelEn}
                   </button>
                 ))}
               </div>
@@ -842,8 +888,8 @@ function MessageBubble({ message, isArabic }: { message: Message; isArabic: bool
     <div className={`flex items-end gap-2 ${isUser ? 'justify-end' : 'justify-start'}`}>
       {/* Avatar */}
       {!isUser && (
-        <div className="w-8 h-8 rounded-full bg-primary-100 flex items-center justify-center flex-shrink-0">
-          <MessageCircle className="w-4 h-4 text-primary-600" strokeWidth={1.8} />
+        <div className="w-10 h-10 rounded-xl border border-primary-100 bg-white overflow-hidden flex items-center justify-center flex-shrink-0" aria-label={isArabic ? 'رسالة من ميلو' : 'Message from Milo'}>
+          <img src="/milo-assistant-avatar.png" alt={isArabic ? 'ميلو' : 'Milo'} className="w-full h-full object-contain" />
         </div>
       )}
 
