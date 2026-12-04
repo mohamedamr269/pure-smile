@@ -49,7 +49,8 @@ The DEPI project materials are collected in [`docs/DEPI-Submission/`](docs/DEPI-
 - [Infographic PDF](docs/DEPI-Submission/Pure-Smile-Infographic.pdf)
 - [Project proposal (Word)](docs/DEPI-Submission/Pure-Smile-Project-Proposal.docx)
 - [Graduation presentation (PDF)](docs/DEPI-Submission/Pure-Smile-Graduation-Project.pdf)
-- [Complete submission package (combined PDF and separate files)](docs/DEPI-Submission/Complete-Package/README.md)
+- [Pure Smile Complete Submission (combined PDF)](docs/DEPI-Submission/Complete-Package/Pure-Smile-Complete-Submission.pdf)
+  - [Complete submission package (combined PDF and separate files)](docs/DEPI-Submission/Complete-Package/README.md)
 - [Watch the project overview video](https://notebooklm.link.google/S6SpjpThOTkY) (NotebookLM)
 ## Main user journeys
 
@@ -172,6 +173,7 @@ Pure Smile N8N Workflows/    n8n workflow export artifacts
 [![Watch the Pure Smile project overview video](docs/DEPI-Submission/assets/project-video-preview.jpg)](https://notebooklm.link.google/S6SpjpThOTkY)
 
 [▶ Watch the project overview video on NotebookLM](https://notebooklm.link.google/S6SpjpThOTkY)
+
 
 
 
