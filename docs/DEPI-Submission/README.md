@@ -17,4 +17,6 @@ This folder collects the project presentation materials and the public project o
 
 ## Project overview video
 
-[Watch the public NotebookLM project overview video](https://notebooklm.link.google/S6SpjpThOTkY).
+[![Watch the Pure Smile project overview video](assets/project-video-preview.jpg)](https://notebooklm.link.google/S6SpjpThOTkY)
+
+[▶ Watch the project overview video on NotebookLM](https://notebooklm.link.google/S6SpjpThOTkY)
