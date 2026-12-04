@@ -4,6 +4,8 @@ This folder collects the project presentation materials and the public project o
 
 ## Infographic
 
+![Pure Smile project infographic](assets/pure-smile-infographic.webp)
+
 - [Single-slide infographic (PDF, 16:9)](Pure-Smile-Infographic.pdf)
 
 ## Proposal and presentation
