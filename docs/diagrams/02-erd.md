@@ -2,6 +2,8 @@
 
 This is a logical subset of the PostgreSQL schema, centered on appointments, patients, schedules, and deposit review. It omits many audit, notification, feedback, verification, configuration, and idempotency tables. Confirm the deployed schema against migrations before using it as a physical ERD.
 
+See the [migration-derived full table and column inventory](../database/SCHEMA.md).
+
 ```mermaid
 erDiagram
   AUTH_USER ||--o| STAFF_MEMBER : has_role
