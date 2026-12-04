@@ -23,9 +23,10 @@ Pure Smile brings the patient website, appointment and staff APIs, Supabase data
 ## Documentation
 
 - [Complete project and feature overview](docs/PROJECT_OVERVIEW.md)
+- [Arabic project plan](docs/PROJECT_PLAN_AR.md)
+- [DEPI documentation and remaining deliverables (Arabic)](docs/DEPI-PROJECT-DOCUMENTATION-AR.md)
 - [n8n workflow catalog and handling guide](docs/n8n/WORKFLOW_CATALOG.md)
 - [Sanitized n8n workflow templates](workflows/n8n/README.md)
-- [Workflow catalog](docs/n8n/WORKFLOW_CATALOG.md)
 - [OpenAPI contract](docs/api/openapi.yaml)
 - [API curl examples](docs/api/curl-examples.md)
 - [Product context and business rules](CONTEXT.md)
@@ -164,3 +165,4 @@ Pure Smile N8N Workflows/    n8n workflow export artifacts
 [![Watch the Pure Smile project overview video](docs/DEPI-Submission/assets/project-video-preview.jpg)](https://notebooklm.link.google/S6SpjpThOTkY)
 
 [▶ Watch the project overview video on NotebookLM](https://notebooklm.link.google/S6SpjpThOTkY)
+
