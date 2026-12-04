@@ -41,7 +41,7 @@ The DEPI project materials are collected in [`docs/DEPI-Submission/`](docs/DEPI-
 
 - [Infographic PDF](docs/DEPI-Submission/Pure-Smile-Infographic.pdf)
 - [Project proposal (Word)](docs/DEPI-Submission/Pure-Smile-Project-Proposal.docx)
-- [Graduation presentation (PDF)](docs/DEPI-Submission/Pure-Smile-Graduation-Project.pdf) · [PowerPoint](docs/DEPI-Submission/Pure-Smile-Graduation-Project.pptx)
+- [Graduation presentation (PDF)](docs/DEPI-Submission/Pure-Smile-Graduation-Project.pdf)
 - [Watch the project overview video](https://notebooklm.link.google/S6SpjpThOTkY) (NotebookLM)
 ## Main user journeys
 

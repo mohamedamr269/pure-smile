@@ -14,7 +14,6 @@ This folder collects the project presentation materials and the public project o
 
 - [Project proposal (Word)](Pure-Smile-Project-Proposal.docx)
 - [Graduation presentation (PDF)](Pure-Smile-Graduation-Project.pdf)
-- [Editable graduation presentation (PowerPoint)](Pure-Smile-Graduation-Project.pptx)
 
 ## Project overview video
 
