@@ -159,3 +159,8 @@ Pure Smile N8N Workflows/    n8n workflow export artifacts
 
 - Website: [pure-smile-clinic-egypt.vercel.app](https://pure-smile-clinic-egypt.vercel.app)
 - API base: [pure-smile-clinic-egypt.vercel.app/api](https://pure-smile-clinic-egypt.vercel.app/api)
+## Project overview video
+
+[![Watch the Pure Smile project overview video](docs/DEPI-Submission/assets/project-video-preview.jpg)](https://notebooklm.link.google/S6SpjpThOTkY)
+
+[▶ Watch the project overview video on NotebookLM](https://notebooklm.link.google/S6SpjpThOTkY)
