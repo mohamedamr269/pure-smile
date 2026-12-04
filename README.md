@@ -33,6 +33,16 @@ Pure Smile brings the patient website, appointment and staff APIs, Supabase data
 - [Architecture decisions](docs/adr/)
 - [Milo acceptance scenarios](docs/testing/milo-agent-acceptance-plan.md)
 
+## Project submission
+
+The DEPI project materials are collected in [`docs/DEPI-Submission/`](docs/DEPI-Submission/README.md).
+
+[![Pure Smile project infographic](docs/DEPI-Submission/assets/pure-smile-infographic.webp)](docs/DEPI-Submission/Pure-Smile-Infographic.pdf)
+
+- [Infographic PDF](docs/DEPI-Submission/Pure-Smile-Infographic.pdf)
+- [Project proposal (Word)](docs/DEPI-Submission/Pure-Smile-Project-Proposal.docx)
+- [Graduation presentation (PDF)](docs/DEPI-Submission/Pure-Smile-Graduation-Project.pdf) · [PowerPoint](docs/DEPI-Submission/Pure-Smile-Graduation-Project.pptx)
+- [Watch the project overview video](https://notebooklm.link.google/S6SpjpThOTkY) (NotebookLM)
 ## Main user journeys
 
 ### Patient booking
